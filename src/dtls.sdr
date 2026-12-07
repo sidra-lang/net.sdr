@@ -37,6 +37,7 @@ extern "SSL_is_init_finished" def c_SSL_is_init_finished(ssl: Ptr): Int32
 extern "SSL_read" def c_SSL_read(ssl: Ptr, buf: Ptr, num: Int32): Int32
 extern "SSL_write" def c_SSL_write(ssl: Ptr, buf: ScopedPtr, num: Int32): Int32
 extern "SSL_get_error" def c_SSL_get_error(ssl: Ptr, ret: Int32): Int32
+extern "SSL_shutdown" def c_SSL_shutdown(ssl: Ptr): Int32
 extern "SSL_get1_peer_certificate" def c_SSL_get1_peer_certificate(ssl: Ptr): Option Ptr
 
 extern "BIO_s_mem" def c_BIO_s_mem(): Option Ptr
@@ -397,6 +398,22 @@ pub def dtlsSetExpectedFingerprint(sess: DtlsSession, expectedFp: String): Void 
 }
 
 /// Idempotently close a `DtlsSession`.
+/// Queue a DTLS `close_notify` alert for clean transport teardown (drain via `dtlsDrainChecked`).
+pub def dtlsShutdown(sess: DtlsSession): Void = {
+    let st = mvarTake(sess.inner);
+    if (!st.closed) {
+        match ptrFromInt(st.sslAddr) {
+            Some(ssl) ->
+                if (i32ToInt(c_SSL_is_init_finished(ssl)) != 0) {
+                    let _ = c_SSL_shutdown(ssl);
+                    ()
+                },
+            None -> (),
+        }
+    };
+    mvarPut(sess.inner, st)
+}
+
 pub def dtlsClose(sess: DtlsSession): Void = {
     let st = mvarTake(sess.inner);
     if (!st.closed) {

@@ -15,7 +15,7 @@ use net.udp.{UdpSocket, udpBind, udpLocalPort, udpSendTo, udpRecvTimeout, udpClo
 use net.dtls.{
     DtlsContext, DtlsSession, DtlsStep, DtlsHandshaking, DtlsReady, DtlsFailed,
     dtlsRandomBytes, dtlsCreateContext, dtlsFreeContext, dtlsContextFingerprint,
-    dtlsNewAuthenticatedSession, dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated,
+    dtlsNewAuthenticatedSession, dtlsShutdown, dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated,
     dtlsRead, dtlsWrite, dtlsDrainChecked, dtlsHandleTimeout
 }
 use net.ice.{
@@ -25,8 +25,9 @@ use net.ice.{
 }
 use net.sctp.{
     SctpEndpoint, SctpSeed, SctpEvent, SctpEstablished, SctpChannelOpen, SctpMessage, SctpChannelClosed, SctpClosed,
-    sctpNewSeed, sctpFromSeed, sctpIsEstablished, sctpSupportsReconfig, sctpSendInit, sctpShutdown,
-    sctpResetOutgoingStream, sctpOnPacket, sctpSendMessage, sctpDrainOutgoing, sctpTick, sctpTakeAckedAppStats,
+    sctpNewSeed, sctpFromSeed, sctpIsEstablished, sctpIsShutdownReceived, sctpSentShutdownComplete,
+    sctpSetUpperTxPending, sctpSupportsReconfig, sctpSendInit, sctpShutdown, sctpResetOutgoingStream,
+    sctpOnPacket, sctpSendMessage, sctpEnqueuePreAdmitted, sctpDrainOutgoing, sctpTick, sctpTakeAckedAppStats,
     ppidBinary, ppidString
 }
 
@@ -35,6 +36,7 @@ def maxTxPendingBytes(): Int = 524288
 def maxRxPendingMsgs(): Int = 256
 def consentTimeoutMs(): Int = 30000
 def shutdownGraceMs(): Int = 15000
+def closeLingerMs(): Int = 450
 
 pub data WebRtcConfig {
     stunServers: Vec String,
@@ -162,7 +164,8 @@ pub def dcSendText(dc: DataChannel, text: String): Result Void String =
     dcEnqueueSend(dc, ppidString(), text)
 
 /// Close ONLY this DataChannel via RFC 6525 SCTP stream reset, returning `Err` if the peer
-/// did not negotiate RFC 6525 `RE-CONFIG` or if the channel is already closed.
+/// did not negotiate RFC 6525 `RE-CONFIG` or if the peer is already closed.
+/// Calling this again on an already-closed channel is idempotent and returns `Ok(())`.
 pub def dcCloseChecked(dc: DataChannel): Result Void String =
     if (!dc.peerSupportsReconfig) {
         Err("peer did not negotiate RFC 6525 stream reset")
@@ -214,7 +217,7 @@ def nextConsentIntervalMs(): Int =
         Err(_) -> 5000,
     }
 
-def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendingBytes: AtomicInt): Void = {
+def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendingBytes: AtomicInt): Int = {
     let (m, b) = sctpTakeAckedAppStats(sctp);
     if (m > 0) {
         let _ = atomicAdd(txPendingMsgs, 0 - m);
@@ -223,7 +226,8 @@ def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendin
     if (b > 0) {
         let _ = atomicAdd(txPendingBytes, 0 - b);
         ()
-    }
+    };
+    m
 }
 
 def drainDtlsToUdp(sock: UdpSocket, dtls: DtlsSession, peerIp: String, peerPort: Int): Bool =
@@ -520,6 +524,9 @@ pub def webrtcAcceptOfferWithClose(
                                     let lastTickMs = cell startMs;
                                     let shuttingDown = cell false;
                                     let shutdownStartMs = cell 0;
+                                    let txClosedByProto = cell false;
+                                    let upperTxDrainedDone = cell false;
+                                    let localShutdownWanted = cell false;
                                     let running = cell true;
                                     let channels: Vec DataChannel = vecNew();
 
@@ -550,6 +557,105 @@ pub def webrtcAcceptOfferWithClose(
                                     let consentValid = (nowTs: Int) ->
                                         @pairConsentGranted && (nowTs - @lastConsentMs <= effConsentTimeout);
 
+                                    let drainOutCommands = (nowTs: Int, maxBatch: Int) -> {
+                                        let processed = cell 0;
+                                        let keepDrain = cell true;
+                                        while (@keepDrain && @running && !@upperTxDrainedDone && @processed < maxBatch) {
+                                            let nextCmd = match @deferredCmd {
+                                                Some(c) -> { deferredCmd <- None; Some(c) },
+                                                None -> chanTryRecv(txCh),
+                                            };
+                                            match nextCmd {
+                                                None -> {
+                                                    if (@txClosedByProto) {
+                                                        // txCh is closed & empty: every pre-admitted Ok(()) send is now in SCTP!
+                                                        upperTxDrainedDone <- true;
+                                                        sctpSetUpperTxPending(sctp, false, nowTs);
+                                                        if (@localShutdownWanted && !@shuttingDown) {
+                                                            shuttingDown <- true;
+                                                            shutdownStartMs <- nowTs;
+                                                            if (dtlsIsAuthenticated(dtls) && consentValid(nowTs)) {
+                                                                sctpShutdown(sctp, nowTs)
+                                                            } else {
+                                                                running <- false
+                                                            }
+                                                        };
+                                                        if (@running && dtlsIsAuthenticated(dtls) && consentValid(nowTs)) {
+                                                            if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                                running <- false
+                                                            }
+                                                        }
+                                                    };
+                                                    keepDrain <- false
+                                                },
+                                                Some(DcShutdownPeer) -> {
+                                                    localShutdownWanted <- true;
+                                                    atomicStore(peerClosedFlag, 1);
+                                                    if (!@txClosedByProto) {
+                                                        txClosedByProto <- true;
+                                                        chanClose(txCh)
+                                                    };
+                                                    if (!dtlsIsAuthenticated(dtls) || !consentValid(nowTs)) {
+                                                        running <- false;
+                                                        keepDrain <- false
+                                                    }
+                                                },
+                                                Some(DcCloseStream(sid)) ->
+                                                    if (@txClosedByProto) {
+                                                        // Association is already shutting down; skip per-stream reset
+                                                        processed <- @processed + 1
+                                                    } else if (dtlsIsAuthenticated(dtls) && sctpIsEstablished(sctp) && consentValid(nowTs)) {
+                                                        match sctpResetOutgoingStream(sctp, sid, nowTs) {
+                                                            Ok(()) ->
+                                                                if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                                    running <- false
+                                                                },
+                                                            Err(_) -> (),
+                                                        };
+                                                        processed <- @processed + 1
+                                                    } else {
+                                                        deferredCmd <- Some(DcCloseStream(sid));
+                                                        keepDrain <- false
+                                                    },
+                                                Some(DcSend(sid, ppid, rawStr)) -> {
+                                                    let canSend = dtlsIsAuthenticated(dtls) && consentValid(nowTs)
+                                                        && (sctpIsEstablished(sctp) || (@txClosedByProto && sctpIsShutdownReceived(sctp)));
+                                                    if (!canSend) {
+                                                        if (@txClosedByProto && !dtlsIsAuthenticated(dtls)) {
+                                                            running <- false;
+                                                            keepDrain <- false
+                                                        } else {
+                                                            deferredCmd <- Some(DcSend(sid, ppid, rawStr));
+                                                            keepDrain <- false
+                                                        }
+                                                    } else {
+                                                        let sendRes = if (@txClosedByProto) {
+                                                            sctpEnqueuePreAdmitted(sctp, sid, ppid, bytesFromString(rawStr), nowTs)
+                                                        } else {
+                                                            sctpSendMessage(sctp, sid, ppid, bytesFromString(rawStr), nowTs)
+                                                        };
+                                                        match sendRes {
+                                                            Ok(()) -> {
+                                                                if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                                    running <- false
+                                                                };
+                                                                processed <- @processed + 1
+                                                            },
+                                                            Err(e) if (e == "SCTP transmit queue full") -> {
+                                                                deferredCmd <- Some(DcSend(sid, ppid, rawStr));
+                                                                keepDrain <- false
+                                                            },
+                                                            Err(_) -> {
+                                                                running <- false;
+                                                                keepDrain <- false
+                                                            },
+                                                        }
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    };
+
                                     let drainDtlsSctp = (nowTs: Int) -> {
                                         let reading = cell true;
                                         while (@reading && @running && atomicLoad(rxPendingMsgs) < maxRxPendingMsgs()) {
@@ -557,9 +663,30 @@ pub def webrtcAcceptOfferWithClose(
                                                 Err(_) -> running <- false,
                                                 Ok(None) -> reading <- false,
                                                 Ok(Some(sctpPkt)) -> {
+                                                    // Hold SCTP in SHUTDOWN-RECEIVED until upper txCh is closed & drained
+                                                    if (!@upperTxDrainedDone) {
+                                                        sctpSetUpperTxPending(sctp, true, nowTs)
+                                                    };
                                                     let evs = sctpOnPacket(sctp, sctpPkt, nowTs);
-                                                    releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
-                                                    if (!consentValid(nowTs) || !flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                    let ackedNow = releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
+                                                    if (ackedNow > 0 && @shuttingDown) {
+                                                        shutdownStartMs <- nowTs
+                                                    };
+                                                    // Exact shutdown boundary: on peer-initiated SHUTDOWN, close txCh atomically so
+                                                    // every prior Ok(()) send drains before SHUTDOWN-ACK and later sends return Err.
+                                                    if (!@txClosedByProto && sctpIsShutdownReceived(sctp)) {
+                                                        txClosedByProto <- true;
+                                                        atomicStore(peerClosedFlag, 1);
+                                                        chanClose(txCh);
+                                                        if (!@shuttingDown) {
+                                                            shuttingDown <- true;
+                                                            shutdownStartMs <- nowTs
+                                                        }
+                                                    };
+                                                    if (@txClosedByProto && !@upperTxDrainedDone) {
+                                                        drainOutCommands(nowTs, 64)
+                                                    };
+                                                    if (@running && (!consentValid(nowTs) || !flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort))) {
                                                         running <- false
                                                     };
                                                     let en = vecLen(evs);
@@ -679,72 +806,13 @@ pub def webrtcAcceptOfferWithClose(
                                             running <- false
                                         };
 
-                                        // Process up to 16 outbound commands per iteration (FIFO-preserving, zero drops)
-                                        let processed = cell 0;
-                                        let keepDrain = cell true;
-                                        while (@keepDrain && @running && !@shuttingDown && @processed < 16) {
-                                            let nextCmd = match @deferredCmd {
-                                                Some(c) -> { deferredCmd <- None; Some(c) },
-                                                None -> chanTryRecv(txCh),
-                                            };
-                                            match nextCmd {
-                                                None -> keepDrain <- false,
-                                                Some(DcShutdownPeer) -> {
-                                                    shuttingDown <- true;
-                                                    shutdownStartMs <- now;
-                                                    if (dtlsIsAuthenticated(dtls) && consentValid(now)) {
-                                                        // RFC 9260 §9.2: enters SHUTDOWN-PENDING to drain queued data before SHUTDOWN
-                                                        sctpShutdown(sctp, now);
-                                                        if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
-                                                            running <- false
-                                                        }
-                                                    } else {
-                                                        running <- false
-                                                    };
-                                                    keepDrain <- false
-                                                },
-                                                Some(DcCloseStream(sid)) -> {
-                                                    if (dtlsIsAuthenticated(dtls) && sctpIsEstablished(sctp) && consentValid(now)) {
-                                                        match sctpResetOutgoingStream(sctp, sid, now) {
-                                                            Ok(()) ->
-                                                                if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
-                                                                    running <- false
-                                                                },
-                                                            Err(_) -> (),
-                                                        };
-                                                        processed <- @processed + 1
-                                                    } else {
-                                                        deferredCmd <- Some(DcCloseStream(sid));
-                                                        keepDrain <- false
-                                                    }
-                                                },
-                                                Some(DcSend(sid, ppid, rawStr)) ->
-                                                    if (!dtlsIsAuthenticated(dtls) || !sctpIsEstablished(sctp) || !consentValid(now)) {
-                                                        deferredCmd <- Some(DcSend(sid, ppid, rawStr));
-                                                        keepDrain <- false
-                                                    } else {
-                                                        match sctpSendMessage(sctp, sid, ppid, bytesFromString(rawStr), now) {
-                                                            Ok(()) -> {
-                                                                if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
-                                                                    running <- false
-                                                                };
-                                                                processed <- @processed + 1
-                                                            },
-                                                            Err(e) if (e == "SCTP transmit queue full") -> {
-                                                                deferredCmd <- Some(DcSend(sid, ppid, rawStr));
-                                                                keepDrain <- false
-                                                            },
-                                                            Err(_) -> {
-                                                                running <- false;
-                                                                keepDrain <- false
-                                                            },
-                                                        }
-                                                    },
-                                            }
-                                        };
+                                        // Process outbound commands (FIFO-preserving, zero drops, linearized with shutdown)
+                                        drainOutCommands(now, 64);
 
                                         if (@running) {
-                                            let pollMs = if (dtlsIsAuthenticated(dtls)) 10 else 25;
+                                            let pollMs = if (@txClosedByProto && !@upperTxDrainedDone) 2
+                                                else if (dtlsIsAuthenticated(dtls)) 10
+                                                else 25;
                                             match udpRecvTimeout(sock, 2048, pollMs) {
                                                 Err(_) -> running <- false,
                                                 Ok(None) ->
@@ -860,7 +928,10 @@ pub def webrtcAcceptOfferWithClose(
                                                 lastTickMs <- tNow;
                                                 if (dtlsIsAuthenticated(dtls) && consentValid(tNow)) {
                                                     let tickEvs = sctpTick(sctp, tNow);
-                                                    releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
+                                                    let ackedTick = releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
+                                                    if (ackedTick > 0 && @shuttingDown) {
+                                                        shutdownStartMs <- tNow
+                                                    };
                                                     if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
                                                         running <- false
                                                     };
@@ -887,8 +958,73 @@ pub def webrtcAcceptOfferWithClose(
 
                                     // If server closed abruptly, send SCTP SHUTDOWN best-effort if consent is valid
                                     if (atomicLoad(srvClosed) != 0 && dtlsIsAuthenticated(dtls) && consentValid(monotonicMs()) && !@shuttingDown) {
+                                        sctpSetUpperTxPending(sctp, false, monotonicMs());
                                         sctpShutdown(sctp, monotonicMs());
                                         let _ = flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort);
+                                        ()
+                                    };
+
+                                    // RFC 9260 §8.4 Rule 5 + DTLS close_notify:
+                                    // If we sent the final SHUTDOWN-COMPLETE, keep DTLS/UDP open briefly (up to 450ms)
+                                    // to answer any retransmitted SHUTDOWN-ACK with OOTB reflected-VTag SHUTDOWN-COMPLETE (T-bit),
+                                    // exiting early on DTLS close_notify or server close, then emit DTLS close_notify.
+                                    if (atomicLoad(srvClosed) == 0 && dtlsIsAuthenticated(dtls) && consentValid(monotonicMs())) {
+                                        if (sctpSentShutdownComplete(sctp)) {
+                                            let lingerEnd = monotonicMs() + closeLingerMs();
+                                            let lingering = cell true;
+                                            while (@lingering && atomicLoad(srvClosed) == 0) {
+                                                let lNow = monotonicMs();
+                                                if (lNow >= lingerEnd || !consentValid(lNow)) {
+                                                    lingering <- false
+                                                } else {
+                                                    let rem = lingerEnd - lNow;
+                                                    let waitMs = if (rem < 25) rem else 25;
+                                                    match udpRecvTimeout(sock, 2048, waitMs) {
+                                                        Err(_) -> lingering <- false,
+                                                        Ok(None) -> (),
+                                                        Ok(Some(dg)) -> {
+                                                            let plen = bytesLen(dg.payload);
+                                                            if (!dg.truncated && plen > 0 && dg.ip == @peerIp && dg.port == @peerPort) {
+                                                                let b0 = bytesGet(dg.payload, 0);
+                                                                if (b0 <= 3) {
+                                                                    match stunParsePacket(dg.payload) {
+                                                                        Some(sp) if (sp.msgType == 0x0001) ->
+                                                                            if (stunVerifyIncomingRequest(dg.payload, sp, localUfrag, remoteUfrag, localPwd)) {
+                                                                                let resp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, localPwd);
+                                                                                let _ = udpSendTo(sock, dg.ip, dg.port, resp);
+                                                                                ()
+                                                                            },
+                                                                        _ -> (),
+                                                                    }
+                                                                } else if (b0 >= 20 && b0 <= 63) {
+                                                                    match dtlsFeed(dtls, dg.payload) {
+                                                                        DtlsFailed -> lingering <- false,
+                                                                        _ -> {
+                                                                            let _ = drainDtlsToUdp(sock, dtls, @peerIp, @peerPort);
+                                                                            let rd = cell true;
+                                                                            while (@rd && @lingering) {
+                                                                                match dtlsRead(dtls) {
+                                                                                    Err(_) -> { rd <- false; lingering <- false },
+                                                                                    Ok(None) -> rd <- false,
+                                                                                    Ok(Some(ootbPkt)) -> {
+                                                                                        let _ = sctpOnPacket(sctp, ootbPkt, lNow);
+                                                                                        if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                                                            lingering <- false
+                                                                                        }
+                                                                                    },
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        dtlsShutdown(dtls);
+                                        let _ = drainDtlsToUdp(sock, dtls, @peerIp, @peerPort);
                                         ()
                                     };
 

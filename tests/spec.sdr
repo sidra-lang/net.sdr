@@ -814,6 +814,45 @@ def testSctpProtocolAndSecurity(): Result Void String = {
     let _ = pumpSctp(xB, xA, 225);
     assertTrue("Crossed/simultaneous SHUTDOWN closes both endpoints cleanly", sctpIsClosed(xA) && sctpIsClosed(xB))?;
 
+    // 10. RFC 9260 §8.4 Rule 5: drop SHUTDOWN-COMPLETE (14); closed initiator answers retransmitted
+    // SHUTDOWN-ACK (8) with OOTB reflected-VTag SHUTDOWN-COMPLETE (T-bit=1) -> peer closes with 0 ABORT!
+    let cA = sctpNew(5000)?;
+    let cB = sctpNew(5000)?;
+    sctpSendInit(cA, 100);
+    let _ = pumpSctp(cA, cB, 105);
+    let _ = pumpSctp(cB, cA, 110);
+    let _ = pumpSctp(cA, cB, 115);
+    let _ = pumpSctp(cB, cA, 120);
+    assertTrue("Lost-COMPLETE pair established", sctpIsEstablished(cA) && sctpIsEstablished(cB))?;
+    sctpShutdown(cA, 200);
+    let _ = pumpSctp(cA, cB, 205); // SHUTDOWN -> cB sends SHUTDOWN-ACK
+    let _ = pumpSctp(cB, cA, 210); // SHUTDOWN-ACK -> cA sends SHUTDOWN-COMPLETE & closes
+    assertTrue("cA closed after emitting SHUTDOWN-COMPLETE", sctpIsClosed(cA))?;
+    let droppedComplete = sctpDrainOutgoing(cA);
+    assertTrue("cA emitted initial SHUTDOWN-COMPLETE (14) which we drop", vecLen(droppedComplete) == 1 && bytesGet(vecGetOr(droppedComplete, 0, bytesNew()), 12) == 14)?;
+    assertTrue("cB still waiting in SHUTDOWN-ACK-SENT after COMPLETE dropped", !sctpIsClosed(cB))?;
+
+    // Advance clock so cB retransmits SHUTDOWN-ACK (8) -> cA (already closed!) replies OOTB SHUTDOWN-COMPLETE (T-bit=1)
+    let _ = sctpTick(cB, 600);
+    let bRetrans = sctpDrainOutgoing(cB);
+    assertTrue("cB retransmitted SHUTDOWN-ACK (8)", vecLen(bRetrans) == 1 && bytesGet(vecGetOr(bRetrans, 0, bytesNew()), 12) == 8)?;
+    let _ = sctpOnPacket(cA, vecGetOr(bRetrans, 0, bytesNew()), 605);
+    let aOotb = sctpDrainOutgoing(cA);
+    assertTrue("Closed cA emitted OOTB SHUTDOWN-COMPLETE (14) with T-bit=1",
+        vecLen(aOotb) == 1
+        && bytesGet(vecGetOr(aOotb, 0, bytesNew()), 12) == 14
+        && (bytesGet(vecGetOr(aOotb, 0, bytesNew()), 13) & 1) == 1)?;
+    let _ = sctpOnPacket(cB, vecGetOr(aOotb, 0, bytesNew()), 610);
+    let bFinalOut = sctpDrainOutgoing(cB);
+    let bSentAbort = cell false;
+    let bi = cell 0;
+    while (@bi < vecLen(bFinalOut)) {
+        let bp = vecGetOr(bFinalOut, @bi, bytesNew());
+        if (bytesLen(bp) >= 16 && bytesGet(bp, 12) == 6) bSentAbort <- true;
+        bi <- @bi + 1
+    };
+    assertTrue("cB closed cleanly on OOTB T-bit SHUTDOWN-COMPLETE with 0 ABORT", sctpIsClosed(cB) && !@bSentAbort)?;
+
     printLn("  [PASS] net.sctp: simultaneous open, OOO hole-fill, stale-RECONFIG immunity, PR-SCTP & full RFC 9260 SHUTDOWN");
     Ok(())
 }
@@ -1153,6 +1192,232 @@ def testLiveWebRtcLoopback(): Result Void String = {
     Ok(())
 }
 
+// Regression test for P1: 192 dcSendText Ok(()) calls linearized against immediate peer-initiated SHUTDOWN.
+def testWebRtcRemoteShutdownDrain(): Result Void String = {
+    let srv = webrtcServerNew()?;
+    let cliCtx = dtlsCreateContext()?;
+    let cliSock = udpBind("127.0.0.1", 0)?;
+    let cliPort = udpLocalPort(cliSock);
+    let cliUfrag = "cliUfrag2";
+    let cliPwd = "cliPasswordLongEnough0002";
+
+    let offerSdp = "v=0\r\n"
+        + "o=- 2 2 IN IP4 127.0.0.1\r\n"
+        + "s=-\r\n"
+        + "t=0 0\r\n"
+        + "a=group:BUNDLE 0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "c=IN IP4 127.0.0.1\r\n"
+        + "a=ice-ufrag:" + cliUfrag + "\r\n"
+        + "a=ice-pwd:" + cliPwd + "\r\n"
+        + "a=fingerprint:sha-256 " + dtlsContextFingerprint(cliCtx) + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:262144\r\n"
+        + "a=candidate:1 1 udp 2122260223 127.0.0.1 " + intToStr(cliPort) + " typ host\r\n";
+
+    let cfg = WebRtcConfig {
+        stunServers: vecNew(),
+        iceGatherTimeoutMs: 50,
+        idleTimeoutMs: 15000,
+        maxPeers: 4,
+    };
+
+    let totalMsgs = 192;
+    let sentOkBox = std.conc.atomicNew(0);
+    let postCloseErrBox = std.conc.atomicNew(0);
+    let peerClosedBox = std.conc.atomicNew(0);
+    let savedDcCh: std.conc.Chan DataChannel = std.conc.chanUnbounded();
+    let ans = webrtcAcceptOffer(
+        srv,
+        offerSdp,
+        cfg,
+        (dc: DataChannel) -> {
+            let okCount = cell 0;
+            let k = cell 0;
+            while (@k < totalMsgs) {
+                match dcSendText(dc, "m" + intToStr(@k)) {
+                    Ok(()) -> okCount <- @okCount + 1,
+                    Err(_) -> (),
+                };
+                k <- @k + 1
+            };
+            std.conc.atomicStore(sentOkBox, @okCount);
+            let _ = std.conc.chanSend(savedDcCh, dc);
+            ()
+        },
+        (_dc: DataChannel, _msg: String) -> (),
+        (_pid: String) -> std.conc.atomicStore(peerClosedBox, 1),
+    )?;
+
+    let parsedAns = parseWebRtcOffer(ans.sdp)?;
+    let srvPort = ans.hostPort;
+    let cliDtls = dtlsNewAuthenticatedSession(cliCtx, false, parsedAns.fingerprint)?;
+    let cliSctp = sctpNew(5000)?;
+    let _ = dtlsFeed(cliDtls, bytesNew());
+
+    let txId = stunRandomTxId()?;
+    let stunReq = stunBuildIceCheckRequest(txId, parsedAns.iceUfrag, cliUfrag, parsedAns.icePwd, 1853824767, 22222);
+    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, stunReq)?;
+
+    let sctpStarted = cell false;
+    let dcepSent = cell false;
+    let shutdownSent = cell false;
+    let recvCount = cell 0;
+    let orderOk = cell true;
+    let cliClosed = cell false;
+    let nowMs = cell 0;
+
+    let step = cell 0;
+    while (@step < 400 && (!@cliClosed || std.conc.atomicLoad(peerClosedBox) == 0)) {
+        if (@dcepSent && !@shutdownSent && std.conc.atomicLoad(sentOkBox) == totalMsgs) {
+            shutdownSent <- true;
+            sctpShutdown(cliSctp, @nowMs);
+            let spkts0 = sctpDrainOutgoing(cliSctp);
+            let s0 = cell 0;
+            while (@s0 < vecLen(spkts0)) {
+                let _ = dtlsWrite(cliDtls, vecGetOr(spkts0, @s0, bytesNew()));
+                let d0 = dtlsDrain(cliDtls);
+                let j0 = cell 0;
+                while (@j0 < vecLen(d0)) {
+                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(d0, @j0, bytesNew()));
+                    j0 <- @j0 + 1
+                };
+                s0 <- @s0 + 1
+            }
+        };
+        match udpRecvTimeout(cliSock, 2048, 20) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> {
+                            let cResp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, cliPwd);
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp);
+                            let initDtls = dtlsDrain(cliDtls);
+                            let ii = cell 0;
+                            while (@ii < vecLen(initDtls)) {
+                                let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(initDtls, @ii, bytesNew()));
+                                ii <- @ii + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    let ds = dtlsFeed(cliDtls, dg.payload);
+                    let dout = dtlsDrain(cliDtls);
+                    let di = cell 0;
+                    while (@di < vecLen(dout)) {
+                        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(dout, @di, bytesNew()));
+                        di <- @di + 1
+                    };
+                    match ds {
+                        DtlsReady if (dtlsIsAuthenticated(cliDtls)) -> {
+                            if (!@sctpStarted) {
+                                sctpStarted <- true;
+                                sctpSendInit(cliSctp, @nowMs)
+                            };
+                            let rd = cell true;
+                            while (@rd) {
+                                match dtlsRead(cliDtls) {
+                                    Ok(Some(spkt)) -> {
+                                        let evs = sctpOnPacket(cliSctp, spkt, @nowMs);
+                                        let ei = cell 0;
+                                        while (@ei < vecLen(evs)) {
+                                            match vecGetOr(evs, @ei, SctpEstablished) {
+                                                SctpEstablished ->
+                                                    if (!@dcepSent) {
+                                                        dcepSent <- true;
+                                                        let _ = sctpSendMessage(cliSctp, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "drain-192"), @nowMs);
+                                                        ()
+                                                    },
+                                                SctpMessage(0, _, raw) -> {
+                                                    let expected = "m" + intToStr(@recvCount);
+                                                    if (bytesToString(raw) != expected) orderOk <- false;
+                                                    recvCount <- @recvCount + 1
+                                                },
+                                                SctpClosed -> cliClosed <- true,
+                                                _ -> (),
+                                            };
+                                            ei <- @ei + 1
+                                        }
+                                    },
+                                    _ -> rd <- false,
+                                }
+                            };
+                            let spkts = sctpDrainOutgoing(cliSctp);
+                            let si = cell 0;
+                            while (@si < vecLen(spkts)) {
+                                let _ = dtlsWrite(cliDtls, vecGetOr(spkts, @si, bytesNew()));
+                                let out2 = dtlsDrain(cliDtls);
+                                let oi2 = cell 0;
+                                while (@oi2 < vecLen(out2)) {
+                                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out2, @oi2, bytesNew()));
+                                    oi2 <- @oi2 + 1
+                                };
+                                si <- @si + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                }
+            },
+            _ -> {
+                nowMs <- @nowMs + 20;
+                if (@sctpStarted && !@cliClosed) {
+                    let tevs = sctpTick(cliSctp, @nowMs);
+                    let ti = cell 0;
+                    while (@ti < vecLen(tevs)) {
+                        match vecGetOr(tevs, @ti, SctpEstablished) {
+                            SctpClosed -> cliClosed <- true,
+                            _ -> (),
+                        };
+                        ti <- @ti + 1
+                    };
+                    let spktsT = sctpDrainOutgoing(cliSctp);
+                    let st = cell 0;
+                    while (@st < vecLen(spktsT)) {
+                        let _ = dtlsWrite(cliDtls, vecGetOr(spktsT, @st, bytesNew()));
+                        let outT = dtlsDrain(cliDtls);
+                        let ot = cell 0;
+                        while (@ot < vecLen(outT)) {
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(outT, @ot, bytesNew()));
+                            ot <- @ot + 1
+                        };
+                        st <- @st + 1
+                    }
+                }
+            },
+        };
+        step <- @step + 1
+    };
+
+    // Verify sending after shutdown boundary returns Err
+    match std.conc.chanTryRecv(savedDcCh) {
+        Some(dc) ->
+            match dcSendText(dc, "after-close") {
+                Err(_) -> std.conc.atomicStore(postCloseErrBox, 1),
+                Ok(()) -> (),
+            },
+        None -> (),
+    };
+    std.conc.chanClose(savedDcCh);
+
+    dtlsClose(cliDtls);
+    dtlsFreeContext(cliCtx);
+    udpClose(cliSock);
+    webrtcServerClose(srv);
+
+    assertTrue("Server admitted all 192 dcSendText calls as Ok(())", std.conc.atomicLoad(sentOkBox) == totalMsgs)?;
+    assertTrue("Client received all 192/192 messages in exact order despite immediate peer SHUTDOWN", @recvCount == totalMsgs && @orderOk)?;
+    assertTrue("Client completed SHUTDOWN-ACK -> SHUTDOWN-COMPLETE cleanly", @cliClosed)?;
+    assertTrue("Server fired onPeerClose after draining all 192 messages", std.conc.atomicLoad(peerClosedBox) == 1)?;
+    assertTrue("dcSendText after shutdown boundary returns Err", std.conc.atomicLoad(postCloseErrBox) == 1)?;
+    printLn("  [PASS] net.webrtc: 192/192 pre-admitted dcSendText drained in order under immediate remote SHUTDOWN");
+    Ok(())
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
@@ -1161,6 +1426,7 @@ def runAllTests(): Result Void String = {
     testSctpProtocolAndSecurity()?;
     testDtlsHandshakeAndWebRtcLifecycle()?;
     testLiveWebRtcLoopback()?;
+    testWebRtcRemoteShutdownDrain()?;
     testLiveHttps()?;
     Ok(())
 }

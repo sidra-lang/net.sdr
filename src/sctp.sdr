@@ -406,6 +406,11 @@ pub opaque data SctpEndpoint {
     pendingReconfigs: Cell (Vec PendingReconfig),
     deferredPeerResets: Cell (Vec DeferredPeerReset),
 
+    // Upper-layer shutdown drain coordination & RFC 9260 §8.4 OOTB SHUTDOWN-COMPLETE recovery
+    upperTxDrained: Cell Bool,
+    sentShutdownComplete: Cell Bool,
+    ootbShutdownCompleteCount: Cell Int,
+
     outPackets: Cell (Vec Bytes),
 }
 
@@ -492,6 +497,10 @@ pub def sctpFromSeed(seed: SctpSeed, localPort: Int, remotePort: Int, peerMaxMsg
         pendingReconfigs: cell vecNew(),
         deferredPeerResets: cell vecNew(),
 
+        upperTxDrained: cell true,
+        sentShutdownComplete: cell false,
+        ootbShutdownCompleteCount: cell 0,
+
         outPackets: cell vecNew(),
     }
 }
@@ -509,6 +518,12 @@ pub def sctpIsEstablished(ep: SctpEndpoint): Bool =
 
 pub def sctpIsClosed(ep: SctpEndpoint): Bool =
     @(ep.closed)
+
+pub def sctpIsShutdownReceived(ep: SctpEndpoint): Bool =
+    !@(ep.closed) && @(ep.assocState) == stateShutdownReceived()
+
+pub def sctpSentShutdownComplete(ep: SctpEndpoint): Bool =
+    @(ep.sentShutdownComplete)
 
 pub def sctpSupportsReconfig(ep: SctpEndpoint): Bool =
     @(ep.peerSupportsReconfig)
@@ -871,13 +886,24 @@ def sendShutdownAckChunk(ep: SctpEndpoint, nowMs: Int): Void = {
 }
 
 def maybeTransitionShutdownPending(ep: SctpEndpoint, nowMs: Int): Void =
-    if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn)) {
+    if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
         if (@(ep.assocState) == stateShutdownPending()) {
             sendShutdownChunk(ep, nowMs)
         } else if (@(ep.assocState) == stateShutdownReceived()) {
             sendShutdownAckChunk(ep, nowMs)
         }
     }
+
+/// Coordinate an upper-layer pre-admitted transmit queue with RFC 9260 §9.2 shutdown draining.
+/// While `pending` is `true`, SCTP stays in `SHUTDOWN-PENDING` / `SHUTDOWN-RECEIVED` instead of
+/// prematurely sending `SHUTDOWN` / `SHUTDOWN-ACK`. Once `pending` flips to `false`, any pending
+/// transition completes immediately if SCTP's own transmit queue is already empty.
+pub def sctpSetUpperTxPending(ep: SctpEndpoint, pending: Bool, nowMs: Int): Void = {
+    ep.upperTxDrained <- !pending;
+    if (!pending) {
+        maybeTransitionShutdownPending(ep, nowMs)
+    }
+}
 
 /// Gracefully initiate RFC 9260 §9.2 association shutdown:
 /// enters `SHUTDOWN-PENDING` to drain all queued reliable data before sending `SHUTDOWN`,
@@ -886,7 +912,7 @@ pub def sctpShutdown(ep: SctpEndpoint, nowMs: Int): Void =
     if (!@(ep.closed)) {
         let st = @(ep.assocState);
         if (st == stateEstablished()) {
-            if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn)) {
+            if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
                 sendShutdownChunk(ep, nowMs)
             } else {
                 ep.assocState <- stateShutdownPending()
@@ -1363,77 +1389,92 @@ def pumpTxWindow(ep: SctpEndpoint, nowMs: Int): Void = {
     }
 }
 
+def enqueueSctpAppMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String = {
+    let total = bytesLen(payload);
+    if (total > @(ep.peerMaxMessageSize)) {
+        Err("SCTP message exceeds peer max-message-size")
+    } else if (@(ep.txQueuedBytes) + total > maxTxQueueBytes()) {
+        Err("SCTP transmit queue full")
+    } else {
+        let isDcep = ppid == ppidDcep();
+        let (unordered, prMode, prParam) = if (isDcep) {
+            (false, 0, 0)
+        } else {
+            match findChannelMeta(ep, streamId) {
+                Some(cm) -> (cm.unordered, cm.prMode, cm.prParam),
+                None -> (false, 0, 0),
+            }
+        };
+        let ssn = if (unordered) 0 else nextTxStreamSsn(ep, streamId);
+        let maxFrag = maxFragBytes();
+        let effPpid = if (total == 0 && ppid == ppidBinary()) ppidBinaryEmpty()
+            else if (total == 0 && ppid == ppidString()) ppidStringEmpty()
+            else ppid;
+        let effPayload = if (total == 0) {
+            let z = bytesNew();
+            bytesPushByte(z, 0);
+            z
+        } else payload;
+        let plen = bytesLen(effPayload);
+        let uFlag = if (unordered) 4 else 0;
+        let off = cell 0;
+        let first = cell true;
+        while (@off < plen) {
+            let end = if (@off + maxFrag < plen) @off + maxFrag else plen;
+            let last = end >= plen;
+            let flags = uFlag | (if (@first) 2 else 0) | (if (last) 1 else 0);
+            let tsn = @(ep.nextTsn);
+            ep.nextTsn <- u32(tsn + 1);
+            let seg = bytesSlice(effPayload, @off, end);
+            let chunk = OutChunk {
+                tsn: tsn,
+                streamId: streamId,
+                ssn: ssn,
+                ppid: effPpid,
+                flags: flags,
+                payload: seg,
+                appMsgBytes: if (last && !isDcep) total else 0,
+                isAppEnd: last && !isDcep,
+                prMode: prMode,
+                prParam: prParam,
+                createdMs: nowMs,
+                sent: cell false,
+                gapAcked: cell false,
+                abandoned: cell false,
+                sentMs: cell 0,
+                retries: cell 0,
+                rtoMs: cell @(ep.baseRtoMs),
+                missCount: cell 0,
+            };
+            vecPush(@(ep.txQueue), chunk);
+            ep.txQueuedBytes <- @(ep.txQueuedBytes) + bytesLen(seg);
+            first <- false;
+            off <- end
+        };
+        pumpTxWindow(ep, nowMs);
+        Ok(())
+    }
+}
+
 /// Queue a message on `streamId` with `ppid`, honoring per-channel DCEP ordering/reliability,
 /// `peerMaxMessageSize`, and bounded transmit queue backpressure.
 pub def sctpSendMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String =
     if (@(ep.closed) || @(ep.assocState) != stateEstablished()) {
         Err("SCTP association not established")
     } else {
-        let total = bytesLen(payload);
-        if (total > @(ep.peerMaxMessageSize)) {
-            Err("SCTP message exceeds peer max-message-size")
-        } else if (@(ep.txQueuedBytes) + total > maxTxQueueBytes()) {
-            Err("SCTP transmit queue full")
-        } else {
-            let isDcep = ppid == ppidDcep();
-            let (unordered, prMode, prParam) = if (isDcep) {
-                (false, 0, 0)
-            } else {
-                match findChannelMeta(ep, streamId) {
-                    Some(cm) -> (cm.unordered, cm.prMode, cm.prParam),
-                    None -> (false, 0, 0),
-                }
-            };
-            let ssn = if (unordered) 0 else nextTxStreamSsn(ep, streamId);
-            let maxFrag = maxFragBytes();
-            let effPpid = if (total == 0 && ppid == ppidBinary()) ppidBinaryEmpty()
-                else if (total == 0 && ppid == ppidString()) ppidStringEmpty()
-                else ppid;
-            let effPayload = if (total == 0) {
-                let z = bytesNew();
-                bytesPushByte(z, 0);
-                z
-            } else payload;
-            let plen = bytesLen(effPayload);
-            let uFlag = if (unordered) 4 else 0;
-            let off = cell 0;
-            let first = cell true;
-            while (@off < plen) {
-                let end = if (@off + maxFrag < plen) @off + maxFrag else plen;
-                let last = end >= plen;
-                let flags = uFlag | (if (@first) 2 else 0) | (if (last) 1 else 0);
-                let tsn = @(ep.nextTsn);
-                ep.nextTsn <- u32(tsn + 1);
-                let seg = bytesSlice(effPayload, @off, end);
-                let chunk = OutChunk {
-                    tsn: tsn,
-                    streamId: streamId,
-                    ssn: ssn,
-                    ppid: effPpid,
-                    flags: flags,
-                    payload: seg,
-                    appMsgBytes: if (last && !isDcep) total else 0,
-                    isAppEnd: last && !isDcep,
-                    prMode: prMode,
-                    prParam: prParam,
-                    createdMs: nowMs,
-                    sent: cell false,
-                    gapAcked: cell false,
-                    abandoned: cell false,
-                    sentMs: cell 0,
-                    retries: cell 0,
-                    rtoMs: cell @(ep.baseRtoMs),
-                    missCount: cell 0,
-                };
-                vecPush(@(ep.txQueue), chunk);
-                ep.txQueuedBytes <- @(ep.txQueuedBytes) + bytesLen(seg);
-                first <- false;
-                off <- end
-            };
-            pumpTxWindow(ep, nowMs);
-            Ok(())
-        }
+        enqueueSctpAppMessage(ep, streamId, ppid, payload, nowMs)
     }
+
+/// Drain a message that was ALREADY admitted by the upper layer prior to a shutdown boundary
+/// (allowed in `ESTABLISHED`, `SHUTDOWN-PENDING`, and `SHUTDOWN-RECEIVED`).
+pub def sctpEnqueuePreAdmitted(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String = {
+    let st = @(ep.assocState);
+    if (@(ep.closed) || (st != stateEstablished() && st != stateShutdownPending() && st != stateShutdownReceived())) {
+        Err("SCTP association not accepting pre-admitted drain")
+    } else {
+        enqueueSctpAppMessage(ep, streamId, ppid, payload, nowMs)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SACK generation (with Gap Ack Blocks + Duplicate TSNs) & SACK handling
@@ -2084,11 +2125,53 @@ def validateWholePacket(ep: SctpEndpoint, pkt: Bytes, vtag: Int): Bool = {
     @ok && @count > 0 && (!@hasUnbundleable || @count == 1)
 }
 
+// RFC 9260 §8.4 Rule 5: check if an OOTB packet contains a valid SHUTDOWN-ACK (8) chunk.
+def ootbContainsShutdownAck(pkt: Bytes): Bool = {
+    let total = bytesLen(pkt);
+    let pos = cell 12;
+    let ok = cell true;
+    let hasAck = cell false;
+    while (@pos < total && @ok) {
+        if (@pos + 4 > total) {
+            ok <- false
+        } else {
+            let ctype = bytesGet(pkt, @pos);
+            let clen = readU16Be(pkt, @pos + 2);
+            if (clen < 4 || @pos + clen > total) {
+                ok <- false
+            } else {
+                let padded = (clen + 3) & 0xFFFFFFFC;
+                if (@pos + padded > total && @pos + clen != total) {
+                    ok <- false
+                } else {
+                    if (ctype == 8) hasAck <- true;
+                    pos <- @pos + padded
+                }
+            }
+        }
+    };
+    @ok && @hasAck
+}
+
 /// Process one decrypted SCTP packet from DTLS and return any resulting application events.
 pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = {
     let events: Vec SctpEvent = vecNew();
     let total = bytesLen(pkt);
-    if (@(ep.closed) || total < 16 || !sctpVerifyChecksum(pkt)) {
+    if (total < 16 || !sctpVerifyChecksum(pkt)) {
+        events
+    } else if (@(ep.closed)) {
+        // RFC 9260 §8.4 Rule 5: respond to OOTB SHUTDOWN-ACK (e.g. lost SHUTDOWN-COMPLETE)
+        // with a reflected-VTag SHUTDOWN-COMPLETE carrying the T-bit (bounded to prevent amplification).
+        let srcPort = readU16Be(pkt, 0);
+        let dstPort = readU16Be(pkt, 2);
+        let vtag = readU32Be(pkt, 4);
+        if (dstPort == ep.localPort && srcPort == ep.remotePort && vtag != 0
+            && @(ep.ootbShutdownCompleteCount) < 16 && ootbContainsShutdownAck(pkt)) {
+            ep.ootbShutdownCompleteCount <- @(ep.ootbShutdownCompleteCount) + 1;
+            let chunks = bytesNew();
+            appendChunk(chunks, 14, 1, bytesNew()); // T-bit (0x01) set: Verification Tag reflected
+            queuePacket(ep, vtag, chunks)
+        };
         events
     } else {
         let srcPort = readU16Be(pkt, 0);
@@ -2215,7 +2298,7 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                     let sdCumAck = readU32Be(pkt, bStart);
                     if (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownReceived()) {
                         applyCumAckOnly(ep, sdCumAck, nowMs);
-                        if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn)) {
+                        if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
                             sendShutdownAckChunk(ep, nowMs)
                         } else {
                             ep.assocState <- stateShutdownReceived()
@@ -2235,6 +2318,7 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                     let chunks = bytesNew();
                     appendChunk(chunks, 14, 0, bytesNew());
                     queuePacket(ep, @(ep.peerVtag), chunks);
+                    ep.sentShutdownComplete <- true;
                     ep.assocState <- stateShutdownComplete();
                     ep.closed <- true;
                     vecPush(events, SctpClosed)
