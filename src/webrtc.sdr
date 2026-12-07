@@ -25,8 +25,8 @@ use net.ice.{
 }
 use net.sctp.{
     SctpEndpoint, SctpSeed, SctpEvent, SctpEstablished, SctpChannelOpen, SctpMessage, SctpChannelClosed, SctpClosed,
-    sctpNewSeed, sctpFromSeed, sctpIsEstablished, sctpSendInit, sctpShutdown, sctpResetOutgoingStream,
-    sctpOnPacket, sctpSendMessage, sctpDrainOutgoing, sctpTick, sctpTakeAckedAppStats,
+    sctpNewSeed, sctpFromSeed, sctpIsEstablished, sctpSupportsReconfig, sctpSendInit, sctpShutdown,
+    sctpResetOutgoingStream, sctpOnPacket, sctpSendMessage, sctpDrainOutgoing, sctpTick, sctpTakeAckedAppStats,
     ppidBinary, ppidString
 }
 
@@ -100,6 +100,7 @@ pub opaque data DataChannel {
     streamId: Int,
     label: String,
     peerMaxMsgSize: Int,
+    peerSupportsReconfig: Bool,
     txCh: Chan DcOutCmd,
     txPendingMsgs: AtomicInt,
     txPendingBytes: AtomicInt,
@@ -160,12 +161,25 @@ pub def dcSendBinary(dc: DataChannel, payload: Bytes): Result Void String =
 pub def dcSendText(dc: DataChannel, text: String): Result Void String =
     dcEnqueueSend(dc, ppidString(), text)
 
-/// Close ONLY this DataChannel via RFC 6525 SCTP stream reset without affecting sibling channels or the Peer.
-pub def dcClose(dc: DataChannel): Void =
-    if (atomicCas(dc.chClosed, 0, 1)) {
-        let _ = chanSend(dc.txCh, DcCloseStream(dc.streamId));
-        ()
+/// Close ONLY this DataChannel via RFC 6525 SCTP stream reset, returning `Err` if the peer
+/// did not negotiate RFC 6525 `RE-CONFIG` or if the channel is already closed.
+pub def dcCloseChecked(dc: DataChannel): Result Void String =
+    if (!dc.peerSupportsReconfig) {
+        Err("peer did not negotiate RFC 6525 stream reset")
+    } else if (atomicLoad(dc.peerClosed) != 0) {
+        Err("peer closed")
+    } else if (atomicCas(dc.chClosed, 0, 1)) {
+        if (chanSend(dc.txCh, DcCloseStream(dc.streamId))) Ok(())
+        else Err("datachannel command queue closed")
+    } else {
+        Ok(())
     }
+
+/// Close ONLY this DataChannel via RFC 6525 SCTP stream reset without affecting sibling channels or the Peer.
+pub def dcClose(dc: DataChannel): Void = {
+    let _ = dcCloseChecked(dc);
+    ()
+}
 
 /// Gracefully shut down the entire WebRTC Peer connection associated with `dc`.
 pub def dcClosePeer(dc: DataChannel): Void =
@@ -360,7 +374,7 @@ def findChannelBySid(channels: Vec DataChannel, sid: Int): Option DataChannel = 
     let found = cell None;
     while (@i < cn && match @found { Some(_) -> false, None -> true }) {
         let d = vecGetOr(channels, @i, DataChannel {
-            peerId: "", streamId: -1, label: "", peerMaxMsgSize: 0,
+            peerId: "", streamId: -1, label: "", peerMaxMsgSize: 0, peerSupportsReconfig: false,
             txCh: chanUnbounded(), txPendingMsgs: atomicNew(0), txPendingBytes: atomicNew(0),
             chClosed: atomicNew(1), peerClosed: atomicNew(1),
         });
@@ -560,6 +574,7 @@ pub def webrtcAcceptOfferWithClose(
                                                                     streamId: sid,
                                                                     label: label,
                                                                     peerMaxMsgSize: peerMaxMsgSize,
+                                                                    peerSupportsReconfig: sctpSupportsReconfig(sctp),
                                                                     txCh: txCh,
                                                                     txPendingMsgs: txPendingMsgs,
                                                                     txPendingBytes: txPendingBytes,
@@ -585,6 +600,7 @@ pub def webrtcAcceptOfferWithClose(
                                                                         streamId: sid,
                                                                         label: "",
                                                                         peerMaxMsgSize: peerMaxMsgSize,
+                                                                        peerSupportsReconfig: sctpSupportsReconfig(sctp),
                                                                         txCh: txCh,
                                                                         txPendingMsgs: txPendingMsgs,
                                                                         txPendingBytes: txPendingBytes,
@@ -881,7 +897,7 @@ pub def webrtcAcceptOfferWithClose(
                                     let ci2 = cell 0;
                                     while (@ci2 < cn) {
                                         let dc = vecGetOr(channels, @ci2, DataChannel {
-                                            peerId: peerId, streamId: -1, label: "", peerMaxMsgSize: 0,
+                                            peerId: peerId, streamId: -1, label: "", peerMaxMsgSize: 0, peerSupportsReconfig: false,
                                             txCh: txCh, txPendingMsgs: txPendingMsgs, txPendingBytes: txPendingBytes,
                                             chClosed: atomicNew(1), peerClosed: peerClosedFlag,
                                         });

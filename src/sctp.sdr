@@ -236,14 +236,17 @@ pub data SctpEvent {
 }
 
 // Association states (RFC 9260 §4 / §9.2):
-// 0=CLOSED, 1=COOKIE_WAIT, 2=COOKIE_ECHOED, 3=ESTABLISHED, 4=SHUTDOWN_PENDING, 5=SHUTDOWN_SENT, 6=SHUTDOWN_COMPLETE
+// 0=CLOSED, 1=COOKIE_WAIT, 2=COOKIE_ECHOED, 3=ESTABLISHED,
+// 4=SHUTDOWN_PENDING, 5=SHUTDOWN_SENT, 6=SHUTDOWN_RECEIVED, 7=SHUTDOWN_ACK_SENT, 8=SHUTDOWN_COMPLETE
 def stateClosed(): Int = 0
 def stateCookieWait(): Int = 1
 def stateCookieEchoed(): Int = 2
 def stateEstablished(): Int = 3
 def stateShutdownPending(): Int = 4
 def stateShutdownSent(): Int = 5
-def stateShutdownComplete(): Int = 6
+def stateShutdownReceived(): Int = 6
+def stateShutdownAckSent(): Int = 7
+def stateShutdownComplete(): Int = 8
 
 // Limits
 def maxFragBytes(): Int = 1020      // 12B SCTP + 16B DATA + 1020B = 1048B <= 1120B DTLS MTU
@@ -398,6 +401,7 @@ pub opaque data SctpEndpoint {
     nextChannelGen: Cell Int,
     myReconfigSeq: Cell Int,
     peerReconfigSeq: Cell Int,
+    expectedPeerReconfigSeq: Cell Int,
     hasPeerReconfigSeq: Cell Bool,
     pendingReconfigs: Cell (Vec PendingReconfig),
     deferredPeerResets: Cell (Vec DeferredPeerReset),
@@ -483,6 +487,7 @@ pub def sctpFromSeed(seed: SctpSeed, localPort: Int, remotePort: Int, peerMaxMsg
         nextChannelGen: cell 1,
         myReconfigSeq: cell seed.initTsn,
         peerReconfigSeq: cell 0,
+        expectedPeerReconfigSeq: cell 0,
         hasPeerReconfigSeq: cell false,
         pendingReconfigs: cell vecNew(),
         deferredPeerResets: cell vecNew(),
@@ -504,6 +509,9 @@ pub def sctpIsEstablished(ep: SctpEndpoint): Bool =
 
 pub def sctpIsClosed(ep: SctpEndpoint): Bool =
     @(ep.closed)
+
+pub def sctpSupportsReconfig(ep: SctpEndpoint): Bool =
+    @(ep.peerSupportsReconfig)
 
 pub def sctpTxQueuedBytes(ep: SctpEndpoint): Int =
     @(ep.txQueuedBytes)
@@ -852,11 +860,23 @@ def sendShutdownChunk(ep: SctpEndpoint, nowMs: Int): Void = {
     ep.shutdownRtoMs <- @(ep.baseRtoMs)
 }
 
+def sendShutdownAckChunk(ep: SctpEndpoint, nowMs: Int): Void = {
+    let chunks = bytesNew();
+    appendChunk(chunks, 8, 0, bytesNew());
+    queuePacket(ep, @(ep.peerVtag), chunks);
+    ep.assocState <- stateShutdownAckSent();
+    ep.shutdownSentMs <- nowMs;
+    ep.shutdownRetries <- 0;
+    ep.shutdownRtoMs <- @(ep.baseRtoMs)
+}
+
 def maybeTransitionShutdownPending(ep: SctpEndpoint, nowMs: Int): Void =
-    if (@(ep.assocState) == stateShutdownPending()
-        && vecLen(@(ep.txQueue)) == 0
-        && !@(ep.hasFwdTsn)) {
-        sendShutdownChunk(ep, nowMs)
+    if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn)) {
+        if (@(ep.assocState) == stateShutdownPending()) {
+            sendShutdownChunk(ep, nowMs)
+        } else if (@(ep.assocState) == stateShutdownReceived()) {
+            sendShutdownAckChunk(ep, nowMs)
+        }
     }
 
 /// Gracefully initiate RFC 9260 §9.2 association shutdown:
@@ -871,7 +891,8 @@ pub def sctpShutdown(ep: SctpEndpoint, nowMs: Int): Void =
             } else {
                 ep.assocState <- stateShutdownPending()
             }
-        } else if (st == stateShutdownPending() || st == stateShutdownSent()) {
+        } else if (st == stateShutdownPending() || st == stateShutdownSent()
+            || st == stateShutdownReceived() || st == stateShutdownAckSent()) {
             ()
         } else {
             if (@(ep.peerVtag) != 0) {
@@ -1078,11 +1099,12 @@ def handleReconfigChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, ev
             pos <- end
         } else {
             if (ptype == 13 && plen >= 16) {
-                // Outgoing SSN Reset Request from peer (RFC 6525 §5.2.2)
+                // Outgoing SSN Reset Request from peer (RFC 6525 §5.2.1 & §5.2.2):
+                // Strictly validate against expected 32-bit sequence number so delayed old requests NEVER affect reused SIDs!
                 let reqSeq = readU32Be(pkt, @pos + 4);
                 let senderLastTsn = readU32Be(pkt, @pos + 12);
                 if (@(ep.hasPeerReconfigSeq) && reqSeq == @(ep.peerReconfigSeq)) {
-                    // Retransmitted request: reply In-Progress if still deferred, else Success
+                    // Exact retransmission of the last processed request: replay response without mutating stream state
                     let stillDeferred = {
                         let dcur = @(ep.deferredPeerResets);
                         let di = cell 0;
@@ -1095,8 +1117,9 @@ def handleReconfigChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, ev
                         @hit
                     };
                     sendReconfigResponse(ep, reqSeq, if (stillDeferred) 6 else 1)
-                } else {
+                } else if (reqSeq == @(ep.expectedPeerReconfigSeq)) {
                     ep.peerReconfigSeq <- reqSeq;
+                    ep.expectedPeerReconfigSeq <- u32(reqSeq + 1);
                     ep.hasPeerReconfigSeq <- true;
                     let sCount = (plen - 16) / 2;
                     let sids: Vec Int = vecNew();
@@ -1106,7 +1129,6 @@ def handleReconfigChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, ev
                         si <- @si + 1
                     };
                     if (@(ep.peerTsnInit) && tsnDiff(senderLastTsn, @(ep.peerCumTsn)) > 0) {
-                        // Peer still has unreceived DATA chunks <= senderLastTsn: defer reset cleanly
                         vecPush(@(ep.deferredPeerResets), DeferredPeerReset {
                             reqSeq: reqSeq, senderLastTsn: senderLastTsn, sids: sids,
                         });
@@ -1115,21 +1137,31 @@ def handleReconfigChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, ev
                         executePeerOutgoingReset(ep, sids, events, nowMs);
                         sendReconfigResponse(ep, reqSeq, 1) // Success - Performed
                     }
+                } else {
+                    // Stale delayed older request or out-of-window sequence number: NEVER mutate any stream!
+                    sendReconfigResponse(ep, reqSeq, 5) // Error - Bad Sequence Number
                 }
             } else if (ptype == 14 && plen >= 8) {
                 let reqSeq = readU32Be(pkt, @pos + 4);
-                ep.peerReconfigSeq <- reqSeq;
-                ep.hasPeerReconfigSeq <- true;
-                let sCount = (plen - 8) / 2;
-                let si = cell 0;
-                while (@si < sCount) {
-                    let sid = readU16Be(pkt, @pos + 8 + @si * 2);
-                    let cm = markLocalResetSent(ep, sid);
-                    resetTxStreamSsn(ep, sid);
-                    sendReconfigOutgoingReset(ep, sid, cm.generation, nowMs);
-                    si <- @si + 1
-                };
-                sendReconfigResponse(ep, reqSeq, 1)
+                if (@(ep.hasPeerReconfigSeq) && reqSeq == @(ep.peerReconfigSeq)) {
+                    sendReconfigResponse(ep, reqSeq, 1)
+                } else if (reqSeq == @(ep.expectedPeerReconfigSeq)) {
+                    ep.peerReconfigSeq <- reqSeq;
+                    ep.expectedPeerReconfigSeq <- u32(reqSeq + 1);
+                    ep.hasPeerReconfigSeq <- true;
+                    let sCount = (plen - 8) / 2;
+                    let si = cell 0;
+                    while (@si < sCount) {
+                        let sid = readU16Be(pkt, @pos + 8 + @si * 2);
+                        let cm = markLocalResetSent(ep, sid);
+                        resetTxStreamSsn(ep, sid);
+                        sendReconfigOutgoingReset(ep, sid, cm.generation, nowMs);
+                        si <- @si + 1
+                    };
+                    sendReconfigResponse(ep, reqSeq, 1)
+                } else {
+                    sendReconfigResponse(ep, reqSeq, 5) // Error - Bad Sequence Number
+                }
             } else if (ptype == 16 && plen >= 12) {
                 // Re-configuration Response: match reqSeq & channel generation so stale responses never affect reused SIDs
                 let respSeq = readU32Be(pkt, @pos + 4);
@@ -1300,7 +1332,7 @@ def sweepAbandonedAndEmitForwardTsn(ep: SctpEndpoint, nowMs: Int): Void =
 
 def pumpTxWindow(ep: SctpEndpoint, nowMs: Int): Void = {
     let st = @(ep.assocState);
-    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending())) {
+    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownReceived())) {
         // Never transmit already-expired timed PR-SCTP chunks
         sweepAbandonedAndEmitForwardTsn(ep, nowMs);
         let cw = @(ep.cwnd);
@@ -1409,7 +1441,7 @@ pub def sctpSendMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Byt
 
 def sendSack(ep: SctpEndpoint): Void = {
     let st = @(ep.assocState);
-    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending())) {
+    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownSent() || st == stateShutdownReceived())) {
         let cum = @(ep.peerCumTsn);
         let seen = @(ep.rxSeenTsns);
         let sn = vecLen(seen);
@@ -1478,6 +1510,42 @@ def isTsnInGapBlocks(tsn: Int, cumAck: Int, gapStarts: Vec Int, gapEnds: Vec Int
             i <- @i + 1
         };
         @hit
+    }
+}
+
+// Apply cumulative TSN acknowledgement carried by an incoming SHUTDOWN (7) chunk (RFC 9260 §9.2).
+def applyCumAckOnly(ep: SctpEndpoint, cumAck: Int, nowMs: Int): Void = {
+    let upperBoundOk = if (@(ep.hasSentOrFwd)) {
+        tsnDiff(cumAck, @(ep.highestSentOrFwdTsn)) <= 0
+    } else {
+        cumAck == @(ep.lastPeerCumAck)
+    };
+    if (upperBoundOk && tsnDiff(cumAck, @(ep.lastPeerCumAck)) >= 0) {
+        ep.lastPeerCumAck <- cumAck;
+        if (@(ep.hasFwdTsn) && tsnDiff(cumAck, @(ep.fwdCumTsn)) >= 0) {
+            ep.hasFwdTsn <- false;
+            ep.fwdStreamSids <- vecNew();
+            ep.fwdStreamSsns <- vecNew()
+        };
+        let cur = @(ep.txQueue);
+        let n = vecLen(cur);
+        let keep: Vec OutChunk = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(cur, @i, dummyOutChunk());
+            if (tsnDiff(item.tsn, cumAck) <= 0) {
+                if (item.isAppEnd) {
+                    ep.ackedAppMsgs <- @(ep.ackedAppMsgs) + 1;
+                    ep.ackedAppBytes <- @(ep.ackedAppBytes) + item.appMsgBytes
+                }
+            } else {
+                vecPush(keep, item)
+            };
+            i <- @i + 1
+        };
+        ep.txQueue <- keep;
+        recalcTxAccounting(ep);
+        pumpTxWindow(ep, nowMs)
     }
 }
 
@@ -2077,6 +2145,8 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                                 ep.peerCumTsn <- u32(pInitTsn - 1);
                                 ep.peerTsnInit <- true;
                                 ep.peerReconfigSeq <- u32(pInitTsn - 1);
+                                ep.expectedPeerReconfigSeq <- pInitTsn;
+                                ep.hasPeerReconfigSeq <- false;
                                 ep.pendingCookie <- cookie;
                                 ep.assocState <- stateCookieEchoed();
                                 ep.hsSentMs <- nowMs;
@@ -2101,6 +2171,8 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                                 ep.peerCumTsn <- u32(pInitTsn - 1);
                                 ep.peerTsnInit <- true;
                                 ep.peerReconfigSeq <- u32(pInitTsn - 1);
+                                ep.expectedPeerReconfigSeq <- pInitTsn;
+                                ep.hasPeerReconfigSeq <- false;
                                 ep.pendingCookie <- bytesNew();
                                 ep.assocState <- stateEstablished();
                                 vecPush(events, SctpEstablished)
@@ -2115,12 +2187,12 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                     ep.pendingCookie <- bytesNew();
                     ep.assocState <- stateEstablished();
                     vecPush(events, SctpEstablished)
-                } else if (ctype == 4 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
+                } else if (ctype == 4 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownReceived() || @(ep.assocState) == stateShutdownAckSent())) {
                     let hbBody = bytesSlice(pkt, bStart, bStart + bLen);
                     let chunks = bytesNew();
                     appendChunk(chunks, 5, 0, hbBody);
                     queuePacket(ep, @(ep.peerVtag), chunks)
-                } else if (ctype == 3 && bLen >= 12 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending())) {
+                } else if (ctype == 3 && bLen >= 12 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived())) {
                     handleSackChunk(ep, pkt, bStart, bLen, nowMs)
                 } else if (ctype == 0 && bLen >= 12 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
                     let tsn = readU32Be(pkt, bStart);
@@ -2135,23 +2207,42 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
                 } else if (ctype == 192 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
                     sawData <- true;
                     handleForwardTsnChunk(ep, pkt, bStart, bLen, events, nowMs)
-                } else if (ctype == 130 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending())) {
+                } else if (ctype == 130 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived())) {
                     handleReconfigChunk(ep, pkt, bStart, bLen, events, nowMs)
-                } else if (ctype == 7 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
-                    let chunks = bytesNew();
-                    appendChunk(chunks, 8, 0, bytesNew());
-                    queuePacket(ep, @(ep.peerVtag), chunks);
-                    ep.assocState <- stateShutdownComplete();
-                    ep.closed <- true;
-                    vecPush(events, SctpClosed)
-                } else if (ctype == 8 && @(ep.assocState) == stateShutdownSent()) {
+                } else if (ctype == 7 && bLen >= 4) {
+                    // RFC 9260 §9.2: SHUTDOWN carries peer's Cumulative TSN Ack; drain our TX queue before sending SHUTDOWN-ACK!
+                    let st = @(ep.assocState);
+                    let sdCumAck = readU32Be(pkt, bStart);
+                    if (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownReceived()) {
+                        applyCumAckOnly(ep, sdCumAck, nowMs);
+                        if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn)) {
+                            sendShutdownAckChunk(ep, nowMs)
+                        } else {
+                            ep.assocState <- stateShutdownReceived()
+                        }
+                    } else if (st == stateShutdownSent()) {
+                        // Crossed/simultaneous shutdown: reply SHUTDOWN-ACK and await SHUTDOWN-COMPLETE (or peer's SHUTDOWN-ACK)
+                        applyCumAckOnly(ep, sdCumAck, nowMs);
+                        sendShutdownAckChunk(ep, nowMs)
+                    } else if (st == stateShutdownAckSent()) {
+                        // Peer retransmitted SHUTDOWN because our SHUTDOWN-ACK was lost: re-send SHUTDOWN-ACK!
+                        let chunks = bytesNew();
+                        appendChunk(chunks, 8, 0, bytesNew());
+                        queuePacket(ep, @(ep.peerVtag), chunks);
+                        ep.shutdownSentMs <- nowMs
+                    }
+                } else if (ctype == 8 && (@(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownAckSent())) {
                     let chunks = bytesNew();
                     appendChunk(chunks, 14, 0, bytesNew());
                     queuePacket(ep, @(ep.peerVtag), chunks);
                     ep.assocState <- stateShutdownComplete();
                     ep.closed <- true;
                     vecPush(events, SctpClosed)
-                } else if (ctype == 6 || ctype == 14) {
+                } else if (ctype == 6) {
+                    ep.assocState <- stateShutdownComplete();
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                } else if (ctype == 14 && @(ep.assocState) == stateShutdownAckSent()) {
                     ep.assocState <- stateShutdownComplete();
                     ep.closed <- true;
                     vecPush(events, SctpClosed)
@@ -2161,12 +2252,18 @@ pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = 
             };
             if (@sawData && !@(ep.closed)) {
                 if (@(ep.assocState) == stateShutdownSent()) {
-                    // RFC 9260 §9.2: in SHUTDOWN-SENT, re-send SHUTDOWN with updated cumulative TSN
+                    // RFC 9260 §9.2: in SHUTDOWN-SENT, respond to DATA with SHUTDOWN (+ SACK if gaps/dups) and restart T2-shutdown
+                    if (vecLen(@(ep.rxSeenTsns)) > 0 || vecLen(@(ep.dupTsns)) > 0) {
+                        sendSack(ep)
+                    };
                     let body = bytesNew();
                     pushU32Be(body, @(ep.peerCumTsn));
                     let chunks = bytesNew();
                     appendChunk(chunks, 7, 0, body);
-                    queuePacket(ep, @(ep.peerVtag), chunks)
+                    queuePacket(ep, @(ep.peerVtag), chunks);
+                    ep.shutdownSentMs <- nowMs;
+                    ep.shutdownRetries <- 0;
+                    ep.shutdownRtoMs <- @(ep.baseRtoMs)
                 } else {
                     sendSack(ep)
                 }
@@ -2216,8 +2313,8 @@ pub def sctpTick(ep: SctpEndpoint, nowMs: Int): Vec SctpEvent = {
             }
         };
         events
-    } else if (@(ep.assocState) == stateShutdownSent()) {
-        // RFC 9260 §9.2: retransmit SHUTDOWN with exponential backoff until SHUTDOWN-ACK arrives
+    } else if (@(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownAckSent()) {
+        // RFC 9260 §9.2: retransmit SHUTDOWN or SHUTDOWN-ACK with exponential backoff until peer completes
         if (nowMs - @(ep.shutdownSentMs) >= @(ep.shutdownRtoMs)) {
             if (@(ep.shutdownRetries) >= maxRetransmits()) {
                 abortAssociation(ep, events)
@@ -2226,15 +2323,19 @@ pub def sctpTick(ep: SctpEndpoint, nowMs: Int): Vec SctpEvent = {
                 let nextRto = @(ep.shutdownRtoMs) * 2;
                 ep.shutdownRtoMs <- if (nextRto > 10000) 10000 else nextRto;
                 ep.shutdownSentMs <- nowMs;
-                let body = bytesNew();
-                pushU32Be(body, @(ep.peerCumTsn));
                 let chunks = bytesNew();
-                appendChunk(chunks, 7, 0, body);
+                if (@(ep.assocState) == stateShutdownSent()) {
+                    let body = bytesNew();
+                    pushU32Be(body, @(ep.peerCumTsn));
+                    appendChunk(chunks, 7, 0, body)
+                } else {
+                    appendChunk(chunks, 8, 0, bytesNew())
+                };
                 queuePacket(ep, @(ep.peerVtag), chunks)
             }
         };
         events
-    } else if (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending()) {
+    } else if (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived()) {
         let failed = cell false;
 
         // 1. PR-SCTP abandonment + persistent FORWARD-TSN retransmission (RFC 3758 §3.5)
