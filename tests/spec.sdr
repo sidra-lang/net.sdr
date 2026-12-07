@@ -1,11 +1,12 @@
 // Verification suite for `net.sdr` (`tests/spec.sdr`).
 
-use std.option.{Some, None}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushStr, bufToString}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strIndexOfByte}
 use std.task.{spawn, await}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener}
+use sys.time.{monotonicMs}
 use sys.io.eprintLn
 use sys.proc.exit
 
@@ -19,9 +20,65 @@ use net.http.{
     HttpHeader, httpsGet, httpHeaderGet, urlEncode, decodeChunkedBody,
     parseUrl, parseStatusLine, parseHeadersList, buildHttpRequest
 }
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesSet, bytesPushByte, bytesPushBytes,
+    bytesFromString, bytesToString
+}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use net.udp.{
+    udpBind, udpLocalPort, udpIsCloseOnExec, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4
+}
+use net.dtls.{
+    DtlsReady, DtlsFailed, dtlsRandomBytes, dtlsMaxAppPayload, dtlsCreateContext,
+    dtlsFreeContext, dtlsContextFingerprint, dtlsNewSession, dtlsNewAuthenticatedSession,
+    dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated, dtlsRead, dtlsWrite, dtlsDrain,
+    dtlsDrainChecked, dtlsPeerFingerprint
+}
+use net.ice.{
+    crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildBindingSuccessResponse,
+    stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
+    stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
+}
+use net.sctp.{
+    SctpEndpoint, SctpEvent, SctpEstablished, SctpChannelOpen, SctpMessage,
+    SctpChannelClosed, SctpClosed, crc32c, sctpVerifyChecksum, sctpNew, sctpIsEstablished,
+    sctpIsClosed, sctpSetPeerMaxMessageSize, sctpSendInit, sctpShutdown,
+    sctpResetOutgoingStream, sctpSendMessage, sctpOnPacket, sctpTick, sctpDrainOutgoing,
+    sctpTakeAckedAppStats, sctpTakeShutdownProgress, dcepBuildAck, ppidDcep, ppidString, ppidBinary
+}
+use net.webrtc.{
+    DataChannel, WebRtcConfig, webrtcDefaultConfig, webrtcServerNew, webrtcServerClose,
+    webrtcServerFingerprint, webrtcAcceptOffer, webrtcAcceptOfferWithClose,
+    dcSendText, dcClosePeer
+}
 
 def assertTrue(label: String, ok: Bool): Result Void String =
     if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
+
+def strContains(haystack: String, needle: String): Bool = {
+    let hn = strLen(haystack);
+    let nn = strLen(needle);
+    if (nn == 0) {
+        true
+    } else if (nn > hn) {
+        false
+    } else {
+        let first = strByteAt(needle, 0);
+        let pos = cell 0;
+        let found = cell false;
+        while (@pos <= hn - nn && !@found) {
+            match strIndexOfByte(haystack, first, @pos) {
+                None -> pos <- hn,
+                Some(idx) if (idx > hn - nn) -> pos <- hn,
+                Some(idx) -> {
+                    if (strSlice(haystack, idx, idx + nn) == needle) found <- true;
+                    pos <- idx + 1
+                },
+            }
+        };
+        @found
+    }
+}
 
 def testLoopbackWs(): Result Void String = {
     let listener = tcpListen("127.0.0.1", 0)?;
@@ -150,24 +207,1673 @@ def testHttpHelpers(): Result Void String = {
 
 def testLiveHttps(): Result Void String = {
     let resp = httpsGet("example.com", "/")?;
-    assertTrue("HTTPS example.com status == 200", resp.status == 200)?;
+    assertTrue("HTTPS example.com status == 200 (got " + intToStr(resp.status) + ")", resp.status == 200)?;
     assertTrue("HTTPS example.com body non-empty", strLen(resp.body) > 100)?;
     printLn("  [PASS] net.tls + net.http: live TLS 1.2/1.3 HTTPS GET example.com (CA+SNI verified, " + intToStr(strLen(resp.body)) + " bytes)");
     Ok(())
 }
 
+def bytesToHexLower(b: Bytes): String = {
+    let hex = "0123456789abcdef";
+    let out = bytesNew();
+    let n = bytesLen(b);
+    let i = cell 0;
+    while (@i < n) {
+        let v = bytesGet(b, @i) & 255;
+        bytesPushByte(out, strByteAt(hex, (v >> 4) & 15));
+        bytesPushByte(out, strByteAt(hex, v & 15));
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def testUdpLoopback(): Result Void String = {
+    let badHi = match udpBind("127.0.0.1", 65536) { Ok(_) -> false, Err(_) -> true };
+    let badLo = match udpBind("127.0.0.1", -1) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("udpBind rejects port 65536", badHi)?;
+    assertTrue("udpBind rejects negative port", badLo)?;
+
+    let a = udpBind("127.0.0.1", 0)?;
+    let b = udpBind("127.0.0.1", 0)?;
+    let pb = udpLocalPort(b);
+    assertTrue("udp local port > 0", pb > 0)?;
+
+    let badMax = match udpRecvTimeout(b, 70000, 10) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("udpRecvTimeout rejects maxBytes > 65535", badMax)?;
+
+    let cloA = udpIsCloseOnExec(a)?;
+    let cloB = udpIsCloseOnExec(b)?;
+    assertTrue("udp socket a has FD_CLOEXEC=1", cloA)?;
+    assertTrue("udp socket b has FD_CLOEXEC=1", cloB)?;
+
+    let _ = udpSendTo(a, "127.0.0.1", pb, bytesFromString("ping-udp"))?;
+    let dgOpt = udpRecvTimeout(b, 1500, 1000)?;
+    let _ = match dgOpt {
+        None -> Err("udp loopback timed out"),
+        Some(dg) -> {
+            assertTrue("udp payload matches", bytesToString(dg.payload) == "ping-udp")?;
+            assertTrue("udp non-truncated flag false", !dg.truncated)?;
+            Ok(())
+        },
+    }?;
+
+    let sent0 = udpSendTo(a, "127.0.0.1", pb, bytesNew())?;
+    assertTrue("udp sendto 0-byte returns 0", sent0 == 0)?;
+    let dg0 = udpRecvTimeout(b, 64, 1000)?;
+    let _ = match dg0 {
+        None -> Err("0-byte udp datagram lost"),
+        Some(dg) -> {
+            assertTrue("0-byte udp datagram length 0", bytesLen(dg.payload) == 0)?;
+            assertTrue("0-byte udp not truncated", !dg.truncated)?;
+            Ok(())
+        },
+    }?;
+
+    let _ = udpSendTo(a, "127.0.0.1", pb, bytesFromString("0123456789abcdefghij"))?;
+    let dgTrunc = udpRecvTimeout(b, 8, 1000)?;
+    let _ = match dgTrunc {
+        None -> Err("truncated udp datagram lost"),
+        Some(dg) -> {
+            assertTrue("truncated udp keeps exact maxBytes=8", bytesLen(dg.payload) == 8)?;
+            assertTrue("truncated udp sets truncated=true", dg.truncated)?;
+            assertTrue("truncated udp prefix matches", bytesToString(dg.payload) == "01234567")?;
+            Ok(())
+        },
+    }?;
+
+    udpClose(a);
+    udpClose(a);
+    let afterClose = match udpSendTo(a, "127.0.0.1", pb, bytesFromString("x")) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("udpSendTo fails after udpClose", afterClose)?;
+    udpClose(b);
+
+    assertTrue("udp primary ipv4 non-empty", strLen(udpPrimaryIpv4()) >= 7)?;
+    printLn("  [PASS] net.udp: FD_CLOEXEC, ABI bounds, 0-byte datagram, truncation detection & idempotent close");
+    Ok(())
+}
+
+def testIceAndSdpStrictness(): Result Void String = {
+    let checkBytes = bytesFromString("123456789");
+    assertTrue("CRC32 IEEE 123456789 == 0xCBF43926", crc32Ieee(checkBytes, 9) == 0xCBF43926)?;
+    assertTrue("CRC32c Castagnoli 123456789 == 0xE3069283", crc32c(checkBytes) == 0xE3069283)?;
+    let shaAbc = bytesToHexLower(sha1Bytes(bytesFromString("abc")));
+    assertTrue("SHA-1('abc') RFC 3174", shaAbc == "a9993e364706816aba3e25717850c26c9cd0d89d")?;
+    let hmac = bytesToHexLower(hmacSha1("key", bytesFromString("The quick brown fox jumps over the lazy dog")));
+    assertTrue("HMAC-SHA1 vector", hmac == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9")?;
+
+    let tx = stunRandomTxId()?;
+    assertTrue("STUN txId is 12 bytes", bytesLen(tx) == 12)?;
+    let req = stunBuildIceCheckRequest(tx, "locU", "remU", "localpwd12345678901234", 12345, 999);
+    let _ = match stunParsePacket(req) {
+        None -> Err("failed to parse STUN request"),
+        Some(p) -> {
+            assertTrue("STUN req type 0x0001", p.msgType == 0x0001)?;
+            assertTrue("STUN req username", p.username == "locU:remU")?;
+            assertTrue("STUN req hasFingerprint", p.hasFingerprint)?;
+            assertTrue("STUN req valid auth", stunVerifyIncomingRequest(req, p, "locU", "remU", "localpwd12345678901234"))?;
+            assertTrue("STUN req rejects wrong pwd", !stunVerifyIncomingRequest(req, p, "locU", "remU", "wrongpwd12345678901234"))?;
+            assertTrue("STUN req rejects wrong ufrag", !stunVerifyIncomingRequest(req, p, "other", "remU", "localpwd12345678901234"))?;
+            Ok(())
+        },
+    }?;
+
+    // Trailing garbage bytes MUST be rejected
+    let trailing = bytesNew();
+    bytesPushBytes(trailing, req);
+    bytesPushByte(trailing, 0xAA);
+    assertTrue("STUN rejects trailing garbage bytes", match stunParsePacket(trailing) { None -> true, Some(_) -> false })?;
+
+    // Attribute injected AFTER MESSAGE-INTEGRITY (e.g., USE-CANDIDATE) MUST be ignored (RFC 8489 §9.1.2)
+    let postMi = bytesNew();
+    // Strip the 8-byte FINGERPRINT from `req`, append USE-CANDIDATE (0x0025 len 0), re-append valid FINGERPRINT
+    let reqNoFpLen = bytesLen(req) - 8;
+    let pi = cell 0;
+    while (@pi < reqNoFpLen) {
+        bytesPushByte(postMi, bytesGet(req, @pi));
+        pi <- @pi + 1
+    };
+    bytesPushByte(postMi, 0x00); bytesPushByte(postMi, 0x25); bytesPushByte(postMi, 0x00); bytesPushByte(postMi, 0x00);
+    let bodyWithPostFp = (bytesLen(postMi) - 20) + 8;
+    bytesSet(postMi, 2, (bodyWithPostFp >> 8) & 255);
+    bytesSet(postMi, 3, bodyWithPostFp & 255);
+    let fpVal = (crc32Ieee(postMi, bytesLen(postMi)) ^ 0x5354554E) & 0xFFFFFFFF;
+    bytesPushByte(postMi, 0x80); bytesPushByte(postMi, 0x28); bytesPushByte(postMi, 0x00); bytesPushByte(postMi, 0x04);
+    bytesPushByte(postMi, (fpVal >> 24) & 255);
+    bytesPushByte(postMi, (fpVal >> 16) & 255);
+    bytesPushByte(postMi, (fpVal >> 8) & 255);
+    bytesPushByte(postMi, fpVal & 255);
+    let _ = match stunParsePacket(postMi) {
+        None -> Err("post-MI STUN packet parse failed"),
+        Some(p) -> {
+            assertTrue("USE-CANDIDATE after MESSAGE-INTEGRITY is ignored", !p.useCandidate)?;
+            Ok(())
+        },
+    }?;
+
+    // STUN request missing FINGERPRINT MUST fail ICE auth
+    let noFp = bytesNew();
+    let ni = cell 0;
+    while (@ni < reqNoFpLen) {
+        bytesPushByte(noFp, bytesGet(req, @ni));
+        ni <- @ni + 1
+    };
+    let noFpBody = reqNoFpLen - 20;
+    bytesSet(noFp, 2, (noFpBody >> 8) & 255);
+    bytesSet(noFp, 3, noFpBody & 255);
+    let _ = match stunParsePacket(noFp) {
+        None -> Err("no-FP STUN parse failed"),
+        Some(p) -> {
+            assertTrue("ICE auth rejects STUN request without FINGERPRINT", !stunVerifyIncomingRequest(noFp, p, "locU", "remU", "localpwd12345678901234"))?;
+            Ok(())
+        },
+    }?;
+
+    // Corrupt FINGERPRINT byte -> stunParsePacket MUST return None
+    let badFp = bytesNew();
+    bytesPushBytes(badFp, req);
+    let lastIdx = bytesLen(badFp) - 1;
+    bytesSet(badFp, lastIdx, (bytesGet(badFp, lastIdx) ^ 1) & 255);
+    assertTrue("STUN rejects corrupted FINGERPRINT", match stunParsePacket(badFp) { None -> true, Some(_) -> false })?;
+
+    let resp = stunBuildBindingSuccessResponse(tx, "203.0.113.42", 54321, "remotepwd12345678901234");
+    let tx2 = stunRandomTxId()?;
+    let _ = match stunParsePacket(resp) {
+        None -> Err("failed to parse STUN response"),
+        Some(p) -> {
+            assertTrue("STUN resp type 0x0101", p.msgType == 0x0101)?;
+            assertTrue("STUN XOR-MAPPED-ADDRESS IP", p.mappedIp == "203.0.113.42")?;
+            assertTrue("STUN XOR-MAPPED-ADDRESS port", p.mappedPort == 54321)?;
+            assertTrue("STUN resp valid auth+txId", stunVerifyIncomingResponse(resp, p, tx, "remotepwd12345678901234"))?;
+            assertTrue("STUN resp rejects wrong txId", !stunVerifyIncomingResponse(resp, p, tx2, "remotepwd12345678901234"))?;
+            Ok(())
+        },
+    }?;
+
+    // SDP strict validation: reject short fp, invalid setup, missing sctp-port; check RFC 8841 defaults
+    let validFp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let badFpOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n";
+    assertTrue("SDP rejects short 3-byte SHA-256 fingerprint", match parseWebRtcOffer(badFpOffer) { Ok(_) -> false, Err(_) -> true })?;
+    let missingSctpOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\n";
+    assertTrue("SDP rejects missing a=sctp-port", match parseWebRtcOffer(missingSctpOffer) { Ok(_) -> false, Err(_) -> true })?;
+    let defMaxOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n";
+    let offDef = parseWebRtcOffer(defMaxOffer)?;
+    assertTrue("SDP omitted max-message-size defaults to 65536 (RFC 8841)", offDef.maxMessageSize == 65536)?;
+    assertTrue("Unbundled Offer has hasBundleGroup=false", !offDef.hasBundleGroup)?;
+    let unbundledAns = buildWebRtcAnswer(offDef, "locu", "locpwd123456789012345678", validFp, "passive", "127.0.0.1", 52000, None)?;
+    assertTrue("Unbundled Offer Answer omits a=group:BUNDLE", !strContains(unbundledAns, "a=group:BUNDLE"))?;
+
+    // Mixed audio + DataChannel max-bundle Offer (RFC 9143 BUNDLE preservation!)
+    let bundleOffer = "v=0\r\n"
+        + "a=group:BUNDLE 0 1\r\n"
+        + "m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n"
+        + "a=ice-ufrag:bundleU\r\n"
+        + "a=ice-pwd:bundlepwd123456789012345\r\n"
+        + "a=fingerprint:sha-256 " + validFp + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=rtcp-mux\r\n"
+        + "a=rtpmap:111 opus/48000/2\r\n"
+        + "a=candidate:1 1 udp 2122260223 192.168.1.10 51000 typ host\r\n"
+        + "m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "a=bundle-only\r\n"
+        + "a=mid:1\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:0\r\n";
+    let off = parseWebRtcOffer(bundleOffer)?;
+    assertTrue("max-bundle inherits BUNDLE-tag ufrag", off.iceUfrag == "bundleU")?;
+    assertTrue("max-bundle inherits BUNDLE-tag candidates", vecLen(off.candidates) == 1)?;
+    assertTrue("max-bundle records bundleTagMid=0", off.bundleTagMid == "0")?;
+    assertTrue("max-message-size:0 maps to local 262144 ceiling", off.maxMessageSize == 262144)?;
+    let ans = buildWebRtcAnswer(off, "locu", "locpwd123456789012345678", validFp, "passive", "192.168.1.2", 52000, Some(("192.168.1.2", 62000)))?;
+    assertTrue("max-bundle Answer preserves a=group:BUNDLE 0 1", strContains(ans, "a=group:BUNDLE 0 1\r\n"))?;
+    assertTrue("max-bundle Answer keeps audio port 9 + rtcp-mux + inactive", strContains(ans, "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n") && strContains(ans, "a=rtcp-mux\r\n") && strContains(ans, "a=inactive\r\n"))?;
+    assertTrue("max-bundle Answer emits srflx when same IP has mapped port", strContains(ans, "192.168.1.2 62000 typ srflx"))?;
+
+    printLn("  [PASS] net.ice: STUN MI-boundary/FINGERPRINT/framing, RFC 8841 defaults & RFC 9143 max-bundle SDP");
+    Ok(())
+}
+
+def buildDcepOpenBytes(ctype: Int, relParam: Int, label: String): Bytes = {
+    let lb = bytesFromString(label);
+    let b = bytesNew();
+    bytesPushByte(b, 0x03);
+    bytesPushByte(b, ctype & 255);
+    bytesPushByte(b, 0); bytesPushByte(b, 0);
+    bytesPushByte(b, (relParam >> 24) & 255);
+    bytesPushByte(b, (relParam >> 16) & 255);
+    bytesPushByte(b, (relParam >> 8) & 255);
+    bytesPushByte(b, relParam & 255);
+    let ll = bytesLen(lb);
+    bytesPushByte(b, (ll >> 8) & 255); bytesPushByte(b, ll & 255);
+    bytesPushByte(b, 0); bytesPushByte(b, 0);
+    bytesPushBytes(b, lb);
+    b
+}
+
+def pumpSctp(fromEp: SctpEndpoint, toEp: SctpEndpoint, nowMs: Int): Vec SctpEvent = {
+    let out: Vec SctpEvent = vecNew();
+    let pkts = sctpDrainOutgoing(fromEp);
+    let n = vecLen(pkts);
+    let i = cell 0;
+    while (@i < n) {
+        let p = vecGetOr(pkts, @i, bytesNew());
+        let evs = sctpOnPacket(toEp, p, nowMs);
+        let j = cell 0;
+        while (@j < vecLen(evs)) {
+            vecPush(out, vecGetOr(evs, @j, SctpEstablished));
+            j <- @j + 1
+        };
+        i <- @i + 1
+    };
+    out
+}
+
+def testSctpProtocolAndSecurity(): Result Void String = {
+    // 0. Simultaneous open test (both sides send INIT before seeing peer's INIT)
+    let simA = sctpNew(5000)?;
+    let simB = sctpNew(5000)?;
+    sctpSendInit(simA, 500);
+    sctpSendInit(simB, 500);
+    let initA = sctpDrainOutgoing(simA);
+    let initB = sctpDrainOutgoing(simB);
+    let _ = sctpOnPacket(simB, vecGetOr(initA, 0, bytesNew()), 505);
+    let _ = sctpOnPacket(simA, vecGetOr(initB, 0, bytesNew()), 505);
+    let _ = pumpSctp(simA, simB, 510);
+    let _ = pumpSctp(simB, simA, 515);
+    let _ = pumpSctp(simA, simB, 520);
+    let _ = pumpSctp(simB, simA, 525);
+    assertTrue("SCTP simultaneous open establishes both endpoints", sctpIsEstablished(simA) && sctpIsEstablished(simB))?;
+
+    let cli = sctpNew(5000)?;
+    let srv = sctpNew(5000)?;
+
+    // 1. Active INIT -> reject bundled INIT -> INIT-ACK -> reject forged cookie -> ESTABLISHED
+    sctpSendInit(cli, 1000);
+    let initPkts = sctpDrainOutgoing(cli);
+    let initPkt = vecGetOr(initPkts, 0, bytesNew());
+    assertTrue("SCTP INIT packet passes CRC32c", sctpVerifyChecksum(initPkt))?;
+
+    // Bundled INIT + extra chunk MUST be dropped completely (RFC 4960 §3.3.2)
+    let bundledInit = bytesNew();
+    bytesPushBytes(bundledInit, initPkt);
+    bytesPushByte(bundledInit, 4); bytesPushByte(bundledInit, 0); bytesPushByte(bundledInit, 0); bytesPushByte(bundledInit, 4);
+    bytesSet(bundledInit, 8, 0); bytesSet(bundledInit, 9, 0); bytesSet(bundledInit, 10, 0); bytesSet(bundledInit, 11, 0);
+    let bcsum = crc32c(bundledInit);
+    bytesSet(bundledInit, 8, bcsum & 255);
+    bytesSet(bundledInit, 9, (bcsum >> 8) & 255);
+    bytesSet(bundledInit, 10, (bcsum >> 16) & 255);
+    bytesSet(bundledInit, 11, (bcsum >> 24) & 255);
+    let _ = sctpOnPacket(srv, bundledInit, 1001);
+    assertTrue("SCTP drops bundled INIT packet without responding", vecLen(sctpDrainOutgoing(srv)) == 0)?;
+
+    // Deliver genuine INIT -> INIT-ACK -> COOKIE-ECHO -> COOKIE-ACK
+    let _ = sctpOnPacket(srv, initPkt, 1002);
+    let initAckPkts = sctpDrainOutgoing(srv);
+    let _ = sctpOnPacket(cli, vecGetOr(initAckPkts, 0, bytesNew()), 1005);
+    let cookiePkt = vecGetOr(sctpDrainOutgoing(cli), 0, bytesNew());
+
+    // Forged HMAC cookie MUST be rejected
+    let forged = bytesNew();
+    bytesPushBytes(forged, cookiePkt);
+    bytesSet(forged, 24, (bytesGet(forged, 24) ^ 0x55) & 255);
+    bytesSet(forged, 8, 0); bytesSet(forged, 9, 0); bytesSet(forged, 10, 0); bytesSet(forged, 11, 0);
+    let fcsum = crc32c(forged);
+    bytesSet(forged, 8, fcsum & 255);
+    bytesSet(forged, 9, (fcsum >> 8) & 255);
+    bytesSet(forged, 10, (fcsum >> 16) & 255);
+    bytesSet(forged, 11, (fcsum >> 24) & 255);
+    let _ = sctpOnPacket(srv, forged, 1006);
+    assertTrue("SCTP rejects forged HMAC State Cookie", !sctpIsEstablished(srv))?;
+
+    let _ = sctpOnPacket(srv, cookiePkt, 1007);
+    let _ = pumpSctp(srv, cli, 1008);
+    assertTrue("SCTP both endpoints established", sctpIsEstablished(srv) && sctpIsEstablished(cli))?;
+
+    // 2. DCEP open on stream 0 ("ch-a") & stream 2 ("ch-b") + reject invalid channelType 0x77 on stream 4
+    let _ = sctpSendMessage(cli, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ch-a"), 1010)?;
+    let _ = sctpSendMessage(cli, 2, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ch-b"), 1010)?;
+    let _ = sctpSendMessage(cli, 4, ppidDcep(), buildDcepOpenBytes(0x77, 0, "bad"), 1010)?;
+    let openEvs = pumpSctp(cli, srv, 1011);
+    let openedA = cell false;
+    let openedB = cell false;
+    let openedBad = cell false;
+    let oi = cell 0;
+    while (@oi < vecLen(openEvs)) {
+        match vecGetOr(openEvs, @oi, SctpEstablished) {
+            SctpChannelOpen(0, "ch-a") -> openedA <- true,
+            SctpChannelOpen(2, "ch-b") -> openedB <- true,
+            SctpChannelOpen(4, _) -> openedBad <- true,
+            _ -> (),
+        };
+        oi <- @oi + 1
+    };
+    assertTrue("DCEP opened stream 0 (ch-a)", @openedA)?;
+    assertTrue("DCEP opened stream 2 (ch-b)", @openedB)?;
+    assertTrue("DCEP rejected invalid channelType 0x77 on stream 4", !@openedBad)?;
+    let _ = pumpSctp(srv, cli, 1012);
+    let _ = pumpSctp(cli, srv, 1013);
+    let _ = pumpSctp(srv, cli, 1014);
+    let _ = pumpSctp(cli, srv, 1015);
+
+    // 3. Out-of-order + duplicate TSN + NO cross-stream HOL blocking + unified ACK stats
+    let _ = sctpTakeAckedAppStats(cli);
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("A1"), 1020)?;
+    let pA1 = vecGetOr(sctpDrainOutgoing(cli), 0, bytesNew());
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("A2"), 1020)?;
+    let pA2 = vecGetOr(sctpDrainOutgoing(cli), 0, bytesNew());
+    let _ = sctpSendMessage(cli, 2, ppidString(), bytesFromString("B1"), 1020)?;
+    let pB1 = vecGetOr(sctpDrainOutgoing(cli), 0, bytesNew());
+
+    let evA2_1 = sctpOnPacket(srv, pA2, 1021);
+    let evA2_2 = sctpOnPacket(srv, pA2, 1022);
+    assertTrue("OOO A2 buffered behind missing A1", vecLen(evA2_1) == 0 && vecLen(evA2_2) == 0)?;
+    let evB1 = sctpOnPacket(srv, pB1, 1023);
+    let gotB1 = match vecGetOr(evB1, 0, SctpEstablished) {
+        SctpMessage(2, _, raw) -> bytesToString(raw) == "B1",
+        _ -> false,
+    };
+    assertTrue("Stream 2 delivers B1 immediately despite stream 0 gap", gotB1)?;
+    let evA1 = sctpOnPacket(srv, pA1, 1024);
+    assertTrue("Missing A1 triggers exactly 2 deliveries (A1, A2)", vecLen(evA1) == 2)?;
+    let _ = pumpSctp(srv, cli, 1025);
+    let _ = sctpDrainOutgoing(cli); // clear any fast-retransmit queued by the 3 gap SACKs above
+    let (ackM, ackB) = sctpTakeAckedAppStats(cli);
+    assertTrue("Unified ACK stats report 3 acked app messages & 6 bytes", ackM == 3 && ackB == 6)?;
+
+    // 4. Full OOO window (256 chunks) hole-filling recovery!
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("HOLE"), 1030)?;
+    let dHole = sctpDrainOutgoing(cli);
+    assertTrue("HOLE emits 1 packet", vecLen(dHole) == 1)?;
+    let pHole = vecGetOr(dHole, 0, bytesNew());
+    let fi = cell 0;
+    while (@fi < 256) {
+        let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("F"), 1030)?;
+        let pkts = sctpDrainOutgoing(cli);
+        let pi2 = cell 0;
+        while (@pi2 < vecLen(pkts)) {
+            let _ = sctpOnPacket(srv, vecGetOr(pkts, @pi2, bytesNew()), 1031);
+            pi2 <- @pi2 + 1
+        };
+        let _ = sctpDrainOutgoing(srv);
+        fi <- @fi + 1
+    };
+    let evHole = sctpOnPacket(srv, pHole, 1035);
+    assertTrue("Full 256-entry OOO window recovers (got " + intToStr(vecLen(evHole)) + ", holeLen=" + intToStr(bytesLen(pHole)) + ")", vecLen(evHole) == 257)?;
+    let _ = pumpSctp(srv, cli, 1036);
+
+    // 5. Dropped first RE-CONFIG retransmission + strict bidirectional close notification + SID reuse!
+    sctpResetOutgoingStream(srv, 0, 1100)?;
+    let _droppedReconfig = sctpDrainOutgoing(srv); // simulate packet loss of 1st RE-CONFIG!
+    let _ = sctpTick(srv, 1500); // > 300ms RTO -> MUST retransmit RE-CONFIG!
+    let retryReconfigPkts = sctpDrainOutgoing(srv);
+    assertTrue("Dropped RE-CONFIG retransmits on sctpTick", vecLen(retryReconfigPkts) >= 1)?;
+    let cliCloseEvsEarly = sctpOnPacket(cli, vecGetOr(retryReconfigPkts, 0, bytesNew()), 1505);
+    // Peer has sent reciprocal Param 13, but NOT yet received Param 16 ACK -> MUST NOT notify close early!
+    let cliEarlyClosed = cell false;
+    let ce = cell 0;
+    while (@ce < vecLen(cliCloseEvsEarly)) {
+        match vecGetOr(cliCloseEvsEarly, @ce, SctpEstablished) {
+            SctpChannelClosed(0) -> cliEarlyClosed <- true,
+            _ -> (),
+        };
+        ce <- @ce + 1
+    };
+    assertTrue("Peer does NOT emit SctpChannelClosed before bidirectional Param 16 ACK", !@cliEarlyClosed)?;
+    let srvCloseEvs = pumpSctp(cli, srv, 1510);
+    let srvSawClose0 = cell false;
+    let si2 = cell 0;
+    while (@si2 < vecLen(srvCloseEvs)) {
+        match vecGetOr(srvCloseEvs, @si2, SctpEstablished) {
+            SctpChannelClosed(0) -> srvSawClose0 <- true,
+            _ -> (),
+        };
+        si2 <- @si2 + 1
+    };
+    assertTrue("Initiator emits SctpChannelClosed(0) once both directions confirmed", @srvSawClose0)?;
+    let cliCloseEvsFinal = pumpSctp(srv, cli, 1515);
+    let cliSawClose0 = cell false;
+    let ci2 = cell 0;
+    while (@ci2 < vecLen(cliCloseEvsFinal)) {
+        match vecGetOr(cliCloseEvsFinal, @ci2, SctpEstablished) {
+            SctpChannelClosed(0) -> cliSawClose0 <- true,
+            _ -> (),
+        };
+        ci2 <- @ci2 + 1
+    };
+    assertTrue("Peer emits SctpChannelClosed(0) once Param 16 confirms reciprocal reset", @cliSawClose0)?;
+    assertTrue("Association stays established after single-stream close", sctpIsEstablished(srv) && sctpIsEstablished(cli))?;
+
+    // SID 0 reuse after bidirectional close completes + delayed stale Param 13 replay immunity!
+    // First save a fresh Param 13 packet from cli (resetting stream 8) AND save an older Param 13 packet:
+    // Actually we already have `retryReconfigPkts[0]` (srv's Param 13 for SID 0 with seq S0)!
+    // Perform a second reset from srv on stream 8 so cli's expectedPeerReconfigSeq advances to S0 + 2,
+    // then reopen SID 0 on cli->srv and replay `retryReconfigPkts[0]` (seq S0) to cli!
+    let staleSrvReset0 = vecGetOr(retryReconfigPkts, 0, bytesNew());
+    sctpResetOutgoingStream(srv, 8, 1516)?;
+    let _ = pumpSctp(srv, cli, 1516);
+    let _ = pumpSctp(cli, srv, 1517);
+    let _ = pumpSctp(srv, cli, 1517);
+
+    let _ = sctpSendMessage(cli, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ch-a-reused"), 1518)?;
+    let reuseEvs = pumpSctp(cli, srv, 1519);
+    let reused0 = cell false;
+    let ri3 = cell 0;
+    while (@ri3 < vecLen(reuseEvs)) {
+        match vecGetOr(reuseEvs, @ri3, SctpEstablished) {
+            SctpChannelOpen(0, "ch-a-reused") -> reused0 <- true,
+            _ -> (),
+        };
+        ri3 <- @ri3 + 1
+    };
+    assertTrue("SID 0 cleanly reopens after bidirectional close", @reused0)?;
+    let _ = pumpSctp(srv, cli, 1519);
+    let _ = pumpSctp(cli, srv, 1519);
+
+    // Replay delayed stale Param 13 (seq S0 for SID 0) to cli AFTER seq S0+1 was already processed!
+    let staleEvs = sctpOnPacket(cli, staleSrvReset0, 1519);
+    assertTrue("Delayed stale Param 13 emits ZERO close events on reused SID 0", vecLen(staleEvs) == 0)?;
+    let staleRespPkts = sctpDrainOutgoing(cli);
+    assertTrue("Delayed stale Param 13 replies with Param 16 Bad Sequence Number (result=5)", vecLen(staleRespPkts) == 1 && bytesGet(vecGetOr(staleRespPkts, 0, bytesNew()), 27) == 5)?;
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("REUSED-STILL-OPEN"), 1519)?;
+    let reusedMsgEvs = pumpSctp(cli, srv, 1520);
+    let reusedOk = match vecGetOr(reusedMsgEvs, 0, SctpEstablished) {
+        SctpMessage(0, _, raw) -> bytesToString(raw) == "REUSED-STILL-OPEN",
+        _ -> false,
+    };
+    assertTrue("Reused SID 0 still delivers messages after delayed stale Param 13", reusedOk)?;
+    let _ = pumpSctp(srv, cli, 1520);
+
+    let _ = sctpSendMessage(cli, 2, ppidString(), bytesFromString("B2-still-alive"), 1520)?;
+    let evB2 = pumpSctp(cli, srv, 1525);
+    let gotB2 = match vecGetOr(evB2, 0, SctpEstablished) {
+        SctpMessage(2, _, raw) -> bytesToString(raw) == "B2-still-alive",
+        _ -> false,
+    };
+    assertTrue("Sibling stream 2 continues delivering after stream 0 closed", gotB2)?;
+    let _ = pumpSctp(srv, cli, 1530);
+
+    // 6. Ordered PR-SCTP: M1 lost, M2 arrives COMPLETE, sender abandons BOTH -> FORWARD-TSN delivers M2 EXACTLY ONCE!
+    let _ = sctpSendMessage(cli, 6, ppidDcep(), buildDcepOpenBytes(0x02, 50, "pr-timed"), 1600)?;
+    let _ = pumpSctp(cli, srv, 1605);
+    let _ = pumpSctp(srv, cli, 1610);
+    let _ = pumpSctp(cli, srv, 1615);
+    let _ = sctpSendMessage(srv, 6, ppidString(), bytesFromString("P1-dropped"), 2000)?;
+    let _droppedP1 = sctpDrainOutgoing(srv);
+    let _ = sctpSendMessage(srv, 6, ppidString(), bytesFromString("P2-complete-after-gap"), 2010)?;
+    let evP2Early = pumpSctp(srv, cli, 2011);
+    assertTrue("P2 buffered behind dropped ordered P1 before FORWARD-TSN", vecLen(evP2Early) == 0)?;
+    // Withhold SACKs from cli so srv abandons BOTH P1 and P2 at t=2100 (> 50ms lifetime for both)!
+    let _withheldSack = sctpDrainOutgoing(cli);
+    let _ = sctpTick(srv, 2100);
+    let _droppedFwd = sctpDrainOutgoing(srv); // simulate packet loss of 1st FORWARD-TSN!
+    let _ = sctpTick(srv, 2500); // > 300ms RTO -> MUST retransmit FORWARD-TSN!
+    let retryFwdPkts = sctpDrainOutgoing(srv);
+    assertTrue("Dropped FORWARD-TSN retransmits on sctpTick", vecLen(retryFwdPkts) >= 1)?;
+    let evFwd = sctpOnPacket(cli, vecGetOr(retryFwdPkts, 0, bytesNew()), 2505);
+    assertTrue("FORWARD-TSN delivers already-complete P2 exactly once (RFC 3758 §3.6)", vecLen(evFwd) == 1)?;
+    let gotP2 = match vecGetOr(evFwd, 0, SctpEstablished) {
+        SctpMessage(6, _, raw) -> bytesToString(raw) == "P2-complete-after-gap",
+        _ -> false,
+    };
+    assertTrue("Delivered message matches P2-complete-after-gap", gotP2)?;
+    let _ = pumpSctp(cli, srv, 2510);
+
+    // 7. Enforce peerMaxMessageSize
+    sctpSetPeerMaxMessageSize(cli, 8);
+    let overMax = match sctpSendMessage(cli, 2, ppidString(), bytesFromString("123456789"), 2600) {
+        Ok(()) -> false,
+        Err(_) -> true,
+    };
+    assertTrue("SCTP rejects payload > peerMaxMessageSize", overMax)?;
+
+    // 8. Graceful RFC 9260 §9.2 SHUTDOWN-PENDING + SHUTDOWN-RECEIVED (32 KiB queued on receiver!) + SHUTDOWN-ACK loss retry + SHUTDOWN-COMPLETE!
+    sctpSetPeerMaxMessageSize(cli, 65536);
+    sctpSetPeerMaxMessageSize(srv, 65536);
+    // Receiver `srv` queues a 32,768-byte reliable message (only first 4 chunks fit in cwnd!)
+    let big32k = bytesNew();
+    let bi = cell 0;
+    while (@bi < 32768) {
+        bytesPushByte(big32k, @bi & 255);
+        bi <- @bi + 1
+    };
+    let _ = sctpSendMessage(srv, 2, ppidBinary(), big32k, 3000)?;
+    // `cli` ALSO queues a final message and initiates graceful shutdown (`SHUTDOWN-PENDING`)
+    let _ = sctpSendMessage(cli, 2, ppidString(), bytesFromString("FINAL-BEFORE-CLOSE"), 3000)?;
+    sctpShutdown(cli, 3001);
+    assertTrue("SHUTDOWN-PENDING keeps cli open until queued data is ACKed", !sctpIsClosed(cli))?;
+    let finalDataEvs = pumpSctp(cli, srv, 3005);
+    let srvGotFinal = match vecGetOr(finalDataEvs, 0, SctpEstablished) {
+        SctpMessage(2, _, raw) -> bytesToString(raw) == "FINAL-BEFORE-CLOSE",
+        _ -> false,
+    };
+    assertTrue("srv receives cli final queued message during SHUTDOWN-PENDING", srvGotFinal)?;
+
+    // Pump initial packets from srv (contains SACK for FINAL-BEFORE-CLOSE + first 4 DATA chunks of 32 KiB) -> cli enters SHUTDOWN-SENT & emits SHUTDOWN!
+    let _ = pumpSctp(srv, cli, 3010);
+    let sdPkts1 = sctpDrainOutgoing(cli);
+    assertTrue("cli emits SHUTDOWN once its own queued data is ACKed", vecLen(sdPkts1) >= 1)?;
+    // Drop 1st SHUTDOWN -> verify sctpTick retransmits SHUTDOWN!
+    let _ = sctpTick(cli, 3400);
+    let sdRetry = sctpDrainOutgoing(cli);
+    assertTrue("Dropped SHUTDOWN retransmits on sctpTick", vecLen(sdRetry) >= 1)?;
+
+    // Deliver SHUTDOWN to srv while srv STILL has ~28 KiB of 32 KiB unsent in txQueue!
+    // srv MUST enter SHUTDOWN-RECEIVED (NOT close early!), drain all remaining 32 KiB to cli!
+    let _ = sctpOnPacket(srv, vecGetOr(sdRetry, 0, bytesNew()), 3405);
+    assertTrue("srv stays open in SHUTDOWN-RECEIVED while draining 32 KiB", !sctpIsClosed(srv))?;
+    let cliGot32k = cell false;
+    let roundSd = cell 0;
+    let sawFirstAckDropped = cell false;
+    while (@roundSd < 40 && !sctpIsClosed(srv)) {
+        let srvOut = sctpDrainOutgoing(srv);
+        let oi3 = cell 0;
+        while (@oi3 < vecLen(srvOut)) {
+            let p = vecGetOr(srvOut, @oi3, bytesNew());
+            // Simulate dropping the VERY FIRST SHUTDOWN-ACK (chunk type 8) to verify SHUTDOWN-ACK-SENT retransmission!
+            if (!@sawFirstAckDropped && bytesLen(p) >= 13 && bytesGet(p, 12) == 8) {
+                sawFirstAckDropped <- true
+            } else {
+                let evs = sctpOnPacket(cli, p, 3410 + @roundSd * 50);
+                let ei3 = cell 0;
+                while (@ei3 < vecLen(evs)) {
+                    match vecGetOr(evs, @ei3, SctpEstablished) {
+                        SctpMessage(2, _, raw) if (bytesLen(raw) == 32768) -> cliGot32k <- true,
+                        _ -> (),
+                    };
+                    ei3 <- @ei3 + 1
+                }
+            };
+            oi3 <- @oi3 + 1
+        };
+        let _ = pumpSctp(cli, srv, 3420 + @roundSd * 50);
+        let _ = sctpTick(srv, 3420 + @roundSd * 400);
+        let _ = sctpTick(cli, 3420 + @roundSd * 400);
+        roundSd <- @roundSd + 1
+    };
+    assertTrue("cli received complete 32,768-byte reliable message from srv during SHUTDOWN-RECEIVED", @cliGot32k)?;
+    assertTrue("First SHUTDOWN-ACK drop was exercised and recovered via retransmission", @sawFirstAckDropped)?;
+    assertTrue("Both cli and srv closed cleanly after SHUTDOWN-COMPLETE", sctpIsClosed(cli) && sctpIsClosed(srv))?;
+
+    // 9. Crossed/simultaneous SHUTDOWN on fresh pair
+    let xA = sctpNew(5000)?;
+    let xB = sctpNew(5000)?;
+    sctpSendInit(xA, 100);
+    let _ = pumpSctp(xA, xB, 105);
+    let _ = pumpSctp(xB, xA, 110);
+    let _ = pumpSctp(xA, xB, 115);
+    let _ = pumpSctp(xB, xA, 120);
+    assertTrue("Crossed-shutdown pair established", sctpIsEstablished(xA) && sctpIsEstablished(xB))?;
+    sctpShutdown(xA, 200);
+    sctpShutdown(xB, 200);
+    let xAOut = sctpDrainOutgoing(xA);
+    let xBOut = sctpDrainOutgoing(xB);
+    let _ = sctpOnPacket(xB, vecGetOr(xAOut, 0, bytesNew()), 205);
+    let _ = sctpOnPacket(xA, vecGetOr(xBOut, 0, bytesNew()), 205);
+    let _ = pumpSctp(xA, xB, 210);
+    let _ = pumpSctp(xB, xA, 215);
+    let _ = pumpSctp(xA, xB, 220);
+    let _ = pumpSctp(xB, xA, 225);
+    assertTrue("Crossed/simultaneous SHUTDOWN closes both endpoints cleanly", sctpIsClosed(xA) && sctpIsClosed(xB))?;
+
+    // 10. RFC 9260 §8.4 Rule 5: drop SHUTDOWN-COMPLETE (14); closed initiator answers retransmitted
+    // SHUTDOWN-ACK (8) with OOTB reflected-VTag SHUTDOWN-COMPLETE (T-bit=1) -> peer closes with 0 ABORT!
+    let cA = sctpNew(5000)?;
+    let cB = sctpNew(5000)?;
+    sctpSendInit(cA, 100);
+    let _ = pumpSctp(cA, cB, 105);
+    let _ = pumpSctp(cB, cA, 110);
+    let _ = pumpSctp(cA, cB, 115);
+    let _ = pumpSctp(cB, cA, 120);
+    assertTrue("Lost-COMPLETE pair established", sctpIsEstablished(cA) && sctpIsEstablished(cB))?;
+    sctpShutdown(cA, 200);
+    let _ = pumpSctp(cA, cB, 205); // SHUTDOWN -> cB sends SHUTDOWN-ACK
+    let _ = pumpSctp(cB, cA, 210); // SHUTDOWN-ACK -> cA sends SHUTDOWN-COMPLETE & closes
+    assertTrue("cA closed after emitting SHUTDOWN-COMPLETE", sctpIsClosed(cA))?;
+    let droppedComplete = sctpDrainOutgoing(cA);
+    assertTrue("cA emitted initial SHUTDOWN-COMPLETE (14) which we drop", vecLen(droppedComplete) == 1 && bytesGet(vecGetOr(droppedComplete, 0, bytesNew()), 12) == 14)?;
+    assertTrue("cB still waiting in SHUTDOWN-ACK-SENT after COMPLETE dropped", !sctpIsClosed(cB))?;
+
+    // Advance clock so cB retransmits SHUTDOWN-ACK (8) -> cA (already closed!) replies OOTB SHUTDOWN-COMPLETE (T-bit=1)
+    let _ = sctpTick(cB, 600);
+    let bRetrans = sctpDrainOutgoing(cB);
+    assertTrue("cB retransmitted SHUTDOWN-ACK (8)", vecLen(bRetrans) == 1 && bytesGet(vecGetOr(bRetrans, 0, bytesNew()), 12) == 8)?;
+    let _ = sctpOnPacket(cA, vecGetOr(bRetrans, 0, bytesNew()), 605);
+    let aOotb = sctpDrainOutgoing(cA);
+    assertTrue("Closed cA emitted OOTB SHUTDOWN-COMPLETE (14) with T-bit=1",
+        vecLen(aOotb) == 1
+        && bytesGet(vecGetOr(aOotb, 0, bytesNew()), 12) == 14
+        && (bytesGet(vecGetOr(aOotb, 0, bytesNew()), 13) & 1) == 1)?;
+    let _ = sctpOnPacket(cB, vecGetOr(aOotb, 0, bytesNew()), 610);
+    let bFinalOut = sctpDrainOutgoing(cB);
+    let bSentAbort = cell false;
+    let bi = cell 0;
+    while (@bi < vecLen(bFinalOut)) {
+        let bp = vecGetOr(bFinalOut, @bi, bytesNew());
+        if (bytesLen(bp) >= 16 && bytesGet(bp, 12) == 6) bSentAbort <- true;
+        bi <- @bi + 1
+    };
+    assertTrue("cB closed cleanly on OOTB T-bit SHUTDOWN-COMPLETE with 0 ABORT", sctpIsClosed(cB) && !@bSentAbort)?;
+
+    // 11. Strictly-validated cumulative TSN shutdown progress (ignores duplicate/stale/future SACKs)
+    let pA = sctpNew(5000)?;
+    let pB = sctpNew(5000)?;
+    sctpSendInit(pA, 100);
+    let _ = pumpSctp(pA, pB, 105);
+    let _ = pumpSctp(pB, pA, 110);
+    let _ = pumpSctp(pA, pB, 115);
+    let _ = pumpSctp(pB, pA, 120);
+    let _ = sctpTakeShutdownProgress(pA);
+    let big220 = bytesNew();
+    let bi2 = cell 0;
+    while (@bi2 < 225280) {
+        bytesPushByte(big220, 65 + (@bi2 % 26));
+        bi2 <- @bi2 + 1
+    };
+    sctpSendMessage(pA, 0, ppidString(), big220, 125)?;
+    sctpShutdown(pA, 126);
+    let firstFlight = sctpDrainOutgoing(pA);
+    assertTrue("pA queued initial flight of 220 KiB message", vecLen(firstFlight) > 0)?;
+    let _ = sctpOnPacket(pB, vecGetOr(firstFlight, 0, bytesNew()), 130);
+    let bSacks = sctpDrainOutgoing(pB);
+    assertTrue("pB emitted SACK for first fragment", vecLen(bSacks) == 1)?;
+    let firstSack = vecGetOr(bSacks, 0, bytesNew());
+    let _ = sctpOnPacket(pA, firstSack, 135);
+    let prog1 = sctpTakeShutdownProgress(pA);
+    let (ackM1, _) = sctpTakeAckedAppStats(pA);
+    assertTrue("Intermediate fragment SACK advances shutdown progress > 0 while ackedAppMsgs == 0", prog1 > 0 && ackM1 == 0)?;
+    // Replaying exact same duplicate SACK must NOT advance shutdown progress!
+    let _ = sctpOnPacket(pA, firstSack, 140);
+    let progDup = sctpTakeShutdownProgress(pA);
+    assertTrue("Duplicate SACK contributes 0 shutdown progress", progDup == 0)?;
+
+    printLn("  [PASS] net.sctp: simultaneous open, OOO hole-fill, stale-RECONFIG immunity, PR-SCTP & full RFC 9260 SHUTDOWN");
+    Ok(())
+}
+
+def testDtlsHandshakeAndWebRtcLifecycle(): Result Void String = {
+    let r1 = dtlsRandomBytes(16)?;
+    let r2 = dtlsRandomBytes(16)?;
+    assertTrue("dtlsRandomBytes returns 16 bytes", bytesLen(r1) == 16 && bytesLen(r2) == 16)?;
+    assertTrue("dtlsRandomBytes produces distinct entropy", bytesToString(r1) != bytesToString(r2))?;
+    let badRand = match dtlsRandomBytes(70000) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("dtlsRandomBytes rejects > 65536", badRand)?;
+
+    let ctxSrv = dtlsCreateContext()?;
+    let ctxCli = dtlsCreateContext()?;
+    let srv = dtlsNewAuthenticatedSession(ctxSrv, true, dtlsContextFingerprint(ctxCli))?;
+    let cli = dtlsNewAuthenticatedSession(ctxCli, false, dtlsContextFingerprint(ctxSrv))?;
+
+    let _ = dtlsFeed(cli, bytesNew());
+    let round = cell 0;
+    let failed = cell false;
+    while (@round < 24 && (!dtlsIsReady(srv) || !dtlsIsReady(cli)) && !@failed) {
+        let cOut = dtlsDrain(cli);
+        let ci = cell 0;
+        while (@ci < vecLen(cOut)) {
+            match dtlsFeed(srv, vecGetOr(cOut, @ci, bytesNew())) {
+                DtlsFailed -> failed <- true,
+                _ -> (),
+            };
+            ci <- @ci + 1
+        };
+        let sOut = dtlsDrain(srv);
+        let si = cell 0;
+        while (@si < vecLen(sOut)) {
+            match dtlsFeed(cli, vecGetOr(sOut, @si, bytesNew())) {
+                DtlsFailed -> failed <- true,
+                _ -> (),
+            };
+            si <- @si + 1
+        };
+        round <- @round + 1
+    };
+
+    let bothReady = !@failed && dtlsIsReady(srv) && dtlsIsReady(cli);
+    assertTrue("DTLS 1.2 handshake completed", bothReady)?;
+    assertTrue("DTLS 1.2 pinned fingerprint authenticated on both sides", dtlsIsAuthenticated(srv) && dtlsIsAuthenticated(cli))?;
+    let fpOk = match (dtlsPeerFingerprint(srv), dtlsPeerFingerprint(cli)) {
+        (Some(fpFromSrv), Some(fpFromCli)) ->
+            fpFromSrv == dtlsContextFingerprint(ctxCli) && fpFromCli == dtlsContextFingerprint(ctxSrv),
+        _ -> false,
+    };
+    assertTrue("DTLS 1.2 mutual SHA-256 fingerprints match", fpOk)?;
+
+    // Max-payload write MUST fit inside 1200-byte MTU datagram; > max MUST be rejected
+    let maxP = bytesNew();
+    let mi = cell 0;
+    while (@mi < dtlsMaxAppPayload()) {
+        bytesPushByte(maxP, 65);
+        mi <- @mi + 1
+    };
+    dtlsWrite(cli, maxP)?;
+    let maxDgs = dtlsDrainChecked(cli)?;
+    assertTrue("dtlsWrite(dtlsMaxAppPayload()) produces 1 datagram <= 1200 bytes", vecLen(maxDgs) == 1 && bytesLen(vecGetOr(maxDgs, 0, bytesNew())) <= 1200)?;
+    let _ = dtlsFeed(srv, vecGetOr(maxDgs, 0, bytesNew()));
+    let gotMax = match dtlsRead(srv) {
+        Ok(Some(got)) -> bytesLen(got) == dtlsMaxAppPayload(),
+        _ -> false,
+    };
+    assertTrue("DTLS 1.2 max-payload roundtrip", gotMax)?;
+
+    bytesPushByte(maxP, 66);
+    let bigRejected = match dtlsWrite(cli, maxP) { Ok(()) -> false, Err(_) -> true };
+    assertTrue("dtlsWrite rejects payload > dtlsMaxAppPayload()", bigRejected)?;
+
+    // Mismatched pinned fingerprint MUST fail with DtlsFailed and block I/O
+    let badSrv = dtlsNewAuthenticatedSession(ctxSrv, true, "FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF")?;
+    let badCli = dtlsNewAuthenticatedSession(ctxCli, false, dtlsContextFingerprint(ctxSrv))?;
+    let _ = dtlsFeed(badCli, bytesNew());
+    let br = cell 0;
+    let sawMismatchFail = cell false;
+    while (@br < 24 && !@sawMismatchFail) {
+        let co = dtlsDrain(badCli);
+        let j = cell 0;
+        while (@j < vecLen(co)) {
+            match dtlsFeed(badSrv, vecGetOr(co, @j, bytesNew())) {
+                DtlsFailed -> sawMismatchFail <- true,
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+        let so = dtlsDrain(badSrv);
+        let k = cell 0;
+        while (@k < vecLen(so)) {
+            let _ = dtlsFeed(badCli, vecGetOr(so, @k, bytesNew()));
+            k <- @k + 1
+        };
+        br <- @br + 1
+    };
+    assertTrue("Mismatched DTLS fingerprint fails with DtlsFailed", @sawMismatchFail)?;
+    dtlsClose(badCli);
+    dtlsClose(badSrv);
+
+    // Unpinned session MUST ALSO fail secure-by-default authentication and block I/O
+    let unpinSrv = dtlsNewSession(ctxSrv, true)?;
+    let unpinCli = dtlsNewAuthenticatedSession(ctxCli, false, dtlsContextFingerprint(ctxSrv))?;
+    let _ = dtlsFeed(unpinCli, bytesNew());
+    let ur = cell 0;
+    let sawUnpinFail = cell false;
+    while (@ur < 24 && !@sawUnpinFail) {
+        let co = dtlsDrain(unpinCli);
+        let j = cell 0;
+        while (@j < vecLen(co)) {
+            match dtlsFeed(unpinSrv, vecGetOr(co, @j, bytesNew())) {
+                DtlsFailed -> sawUnpinFail <- true,
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+        let so = dtlsDrain(unpinSrv);
+        let k = cell 0;
+        while (@k < vecLen(so)) {
+            let _ = dtlsFeed(unpinCli, vecGetOr(so, @k, bytesNew()));
+            k <- @k + 1
+        };
+        ur <- @ur + 1
+    };
+    assertTrue("Unpinned DTLS session fails secure-by-default with DtlsFailed", @sawUnpinFail)?;
+    let blockedWrite = match dtlsWrite(unpinSrv, bytesFromString("nope")) { Ok(()) -> false, Err(_) -> true };
+    assertTrue("DTLS blocks dtlsWrite on unverified peer", blockedWrite)?;
+
+    dtlsClose(unpinCli);
+    dtlsClose(unpinSrv);
+    dtlsClose(cli);
+    dtlsClose(cli);
+    dtlsClose(srv);
+    dtlsFreeContext(ctxCli);
+    dtlsFreeContext(ctxCli);
+    dtlsFreeContext(ctxSrv);
+    let postFree = match dtlsNewSession(ctxSrv, true) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("dtlsNewSession fails cleanly after dtlsFreeContext", postFree)?;
+
+    let wrtc = webrtcServerNew()?;
+    assertTrue("WebRtcServer fingerprint is 95 chars", strLen(webrtcServerFingerprint(wrtc)) == 95)?;
+    webrtcServerClose(wrtc);
+    webrtcServerClose(wrtc);
+    let validFp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let closedOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n";
+    let closedReject = match webrtcAcceptOffer(wrtc, closedOffer, webrtcDefaultConfig(), (_) -> (), (_, _) -> (), (_) -> ()) {
+        Ok(_) -> false,
+        Err(_) -> true,
+    };
+    assertTrue("webrtcAcceptOffer rejects after webrtcServerClose", closedReject)?;
+
+    printLn("  [PASS] net.dtls + net.webrtc: CSPRNG bounds, pinned+mismatched rejection, 1200B MTU & server lifecycle");
+    Ok(())
+}
+
+def testLiveWebRtcLoopback(): Result Void String = {
+    // Full-stack live `webrtcAcceptOfferWithClose` loopback test (ICE consent gate + DTLS 1.2 + SCTP + DCEP + graceful close)
+    let srv = webrtcServerNew()?;
+    let cliCtx = dtlsCreateContext()?;
+    let cliSock = udpBind("127.0.0.1", 0)?;
+    let cliPort = udpLocalPort(cliSock);
+    let cliUfrag = "cliu1234";
+    let cliPwd = "clipwd123456789012345678";
+    let offerSdp = "v=0\r\n"
+        + "a=group:BUNDLE 0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "a=ice-ufrag:" + cliUfrag + "\r\n"
+        + "a=ice-pwd:" + cliPwd + "\r\n"
+        + "a=fingerprint:sha-256 " + dtlsContextFingerprint(cliCtx) + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:65536\r\n"
+        + "a=candidate:1 1 udp 2122260223 127.0.0.1 " + intToStr(cliPort) + " typ host\r\n";
+
+    let cfg = WebRtcConfig {
+        stunServers: vecNew(),
+        iceGatherTimeoutMs: 100,
+        idleTimeoutMs: 10000,
+        maxPeers: 4,
+    };
+    let peerClosedBox = std.conc.atomicNew(0);
+    let ans = webrtcAcceptOfferWithClose(
+        srv,
+        offerSdp,
+        cfg,
+        (_dc: DataChannel) -> (),
+        (dc: DataChannel, raw: String) -> {
+            let _ = dcSendText(dc, "echo:" + raw);
+            if (raw == "bye") dcClosePeer(dc)
+        },
+        (_dc: DataChannel) -> (),
+        (_pid: String) -> std.conc.atomicStore(peerClosedBox, 1),
+    )?;
+    let ansOff = parseWebRtcOffer(ans.sdp)?;
+    let srvPort = ans.hostPort;
+    let srvUfrag = ansOff.iceUfrag;
+    let srvPwd = ansOff.icePwd;
+
+    // 1. Send authenticated STUN check AND an EARLY DTLS ClientHello BEFORE answering server's consent check!
+    //    Wait ~120ms and verify ZERO DTLS packets leave server until we send authenticated 0x0101 for server's check!
+    let tx = stunRandomTxId()?;
+    let req = stunBuildIceCheckRequest(tx, srvUfrag, cliUfrag, srvPwd, 12345, 777);
+    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, req)?;
+
+    let cliDtls = dtlsNewAuthenticatedSession(cliCtx, false, webrtcServerFingerprint(srv))?;
+    let cliSctp = sctpNew(5000)?;
+    let _ = dtlsFeed(cliDtls, bytesNew());
+    let earlyHello = dtlsDrain(cliDtls);
+    let hi = cell 0;
+    while (@hi < vecLen(earlyHello)) {
+        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(earlyHello, @hi, bytesNew()));
+        hi <- @hi + 1
+    };
+
+    let heldConsentTx: Cell (Option Bytes) = cell None;
+    let sawPrematureDtls = cell false;
+    let waitRounds = cell 0;
+    while (@waitRounds < 6) {
+        match udpRecvTimeout(cliSock, 2048, 20) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> heldConsentTx <- Some(sp.txId),
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    sawPrematureDtls <- true
+                }
+            },
+            _ -> (),
+        };
+        waitRounds <- @waitRounds + 1
+    };
+    assertTrue("Server sent ZERO DTLS after early ClientHello before consent 0x0101", !@sawPrematureDtls)?;
+    match @heldConsentTx {
+        Some(ctxId) -> {
+            let cResp = stunBuildBindingSuccessResponse(ctxId, "127.0.0.1", cliPort, cliPwd);
+            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp)?;
+            ()
+        },
+        None -> assertTrue("Server sent consent STUN request", false)?,
+    };
+
+    let sctpStarted = cell false;
+    let dcepSent = cell false;
+    let gotEcho = cell false;
+    let cliClosed = cell false;
+
+    let step = cell 0;
+    while (@step < 240 && (!@cliClosed || std.conc.atomicLoad(peerClosedBox) == 0)) {
+        match udpRecvTimeout(cliSock, 2048, 25) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> {
+                            let cResp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, cliPwd);
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp);
+                            ()
+                        },
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    let ds = dtlsFeed(cliDtls, dg.payload);
+                    let dout = dtlsDrain(cliDtls);
+                    let di = cell 0;
+                    while (@di < vecLen(dout)) {
+                        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(dout, @di, bytesNew()));
+                        di <- @di + 1
+                    };
+                    match ds {
+                        DtlsReady if (dtlsIsAuthenticated(cliDtls)) -> {
+                            if (!@sctpStarted) {
+                                sctpStarted <- true;
+                                sctpSendInit(cliSctp, @step * 25)
+                            };
+                            let rd = cell true;
+                            while (@rd) {
+                                match dtlsRead(cliDtls) {
+                                    Ok(Some(spkt)) -> {
+                                        let evs = sctpOnPacket(cliSctp, spkt, @step * 25);
+                                        let ei = cell 0;
+                                        while (@ei < vecLen(evs)) {
+                                            match vecGetOr(evs, @ei, SctpEstablished) {
+                                                SctpEstablished ->
+                                                    if (!@dcepSent) {
+                                                        dcepSent <- true;
+                                                        let _ = sctpSendMessage(cliSctp, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ci-dc"), @step * 25);
+                                                        let _ = sctpSendMessage(cliSctp, 0, ppidString(), bytesFromString("bye"), @step * 25);
+                                                        ()
+                                                    },
+                                                SctpMessage(0, _, raw) ->
+                                                    if (bytesToString(raw) == "echo:bye") gotEcho <- true,
+                                                SctpClosed -> cliClosed <- true,
+                                                _ -> (),
+                                            };
+                                            ei <- @ei + 1
+                                        }
+                                    },
+                                    _ -> rd <- false,
+                                }
+                            };
+                            let spkts = sctpDrainOutgoing(cliSctp);
+                            let si = cell 0;
+                            while (@si < vecLen(spkts)) {
+                                let _ = dtlsWrite(cliDtls, vecGetOr(spkts, @si, bytesNew()));
+                                let out2 = dtlsDrain(cliDtls);
+                                let oi2 = cell 0;
+                                while (@oi2 < vecLen(out2)) {
+                                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out2, @oi2, bytesNew()));
+                                    oi2 <- @oi2 + 1
+                                };
+                                si <- @si + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                }
+            },
+            _ -> (),
+        };
+        step <- @step + 1
+    };
+
+    dtlsClose(cliDtls);
+    dtlsFreeContext(cliCtx);
+    udpClose(cliSock);
+    webrtcServerClose(srv);
+
+    assertTrue("Live WebRTC loopback completed echo:bye before dcClosePeer", @gotEcho)?;
+    assertTrue("Client completed SHUTDOWN-ACK -> SHUTDOWN-COMPLETE handshake", @cliClosed)?;
+    assertTrue("Server completed full graceful close (onPeerClose fired)", std.conc.atomicLoad(peerClosedBox) == 1)?;
+    printLn("  [PASS] net.webrtc: live full-stack loopback (early-ClientHello consent gate + DTLS + SCTP + SHUTDOWN-COMPLETE)");
+    Ok(())
+}
+
+// Regression test for P1: 192 dcSendText Ok(()) calls linearized against immediate peer-initiated SHUTDOWN.
+def testWebRtcRemoteShutdownDrain(): Result Void String = {
+    let srv = webrtcServerNew()?;
+    let cliCtx = dtlsCreateContext()?;
+    let cliSock = udpBind("127.0.0.1", 0)?;
+    let cliPort = udpLocalPort(cliSock);
+    let cliUfrag = "cliUfrag2";
+    let cliPwd = "cliPasswordLongEnough0002";
+
+    let offerSdp = "v=0\r\n"
+        + "o=- 2 2 IN IP4 127.0.0.1\r\n"
+        + "s=-\r\n"
+        + "t=0 0\r\n"
+        + "a=group:BUNDLE 0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "c=IN IP4 127.0.0.1\r\n"
+        + "a=ice-ufrag:" + cliUfrag + "\r\n"
+        + "a=ice-pwd:" + cliPwd + "\r\n"
+        + "a=fingerprint:sha-256 " + dtlsContextFingerprint(cliCtx) + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:262144\r\n"
+        + "a=candidate:1 1 udp 2122260223 127.0.0.1 " + intToStr(cliPort) + " typ host\r\n";
+
+    let cfg = WebRtcConfig {
+        stunServers: vecNew(),
+        iceGatherTimeoutMs: 50,
+        idleTimeoutMs: 15000,
+        maxPeers: 4,
+    };
+
+    let totalMsgs = 192;
+    let sentOkBox = std.conc.atomicNew(0);
+    let postCloseErrBox = std.conc.atomicNew(0);
+    let peerClosedBox = std.conc.atomicNew(0);
+    let savedDcCh: std.conc.Chan DataChannel = std.conc.chanUnbounded();
+    let ans = webrtcAcceptOffer(
+        srv,
+        offerSdp,
+        cfg,
+        (dc: DataChannel) -> {
+            let okCount = cell 0;
+            let k = cell 0;
+            while (@k < totalMsgs) {
+                match dcSendText(dc, "m" + intToStr(@k)) {
+                    Ok(()) -> okCount <- @okCount + 1,
+                    Err(_) -> (),
+                };
+                k <- @k + 1
+            };
+            std.conc.atomicStore(sentOkBox, @okCount);
+            let _ = std.conc.chanSend(savedDcCh, dc);
+            ()
+        },
+        (_dc: DataChannel, _msg: String) -> (),
+        (_pid: String) -> std.conc.atomicStore(peerClosedBox, 1),
+    )?;
+
+    let parsedAns = parseWebRtcOffer(ans.sdp)?;
+    let srvPort = ans.hostPort;
+    let cliDtls = dtlsNewAuthenticatedSession(cliCtx, false, parsedAns.fingerprint)?;
+    let cliSctp = sctpNew(5000)?;
+    let _ = dtlsFeed(cliDtls, bytesNew());
+
+    let txId = stunRandomTxId()?;
+    let stunReq = stunBuildIceCheckRequest(txId, parsedAns.iceUfrag, cliUfrag, parsedAns.icePwd, 1853824767, 22222);
+    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, stunReq)?;
+
+    let sctpStarted = cell false;
+    let dcepSent = cell false;
+    let shutdownSent = cell false;
+    let recvCount = cell 0;
+    let orderOk = cell true;
+    let cliClosed = cell false;
+    let nowMs = cell 0;
+
+    let step = cell 0;
+    while (@step < 400 && (!@cliClosed || std.conc.atomicLoad(peerClosedBox) == 0)) {
+        if (@dcepSent && !@shutdownSent && std.conc.atomicLoad(sentOkBox) == totalMsgs) {
+            shutdownSent <- true;
+            sctpShutdown(cliSctp, @nowMs);
+            let spkts0 = sctpDrainOutgoing(cliSctp);
+            let s0 = cell 0;
+            while (@s0 < vecLen(spkts0)) {
+                let _ = dtlsWrite(cliDtls, vecGetOr(spkts0, @s0, bytesNew()));
+                let d0 = dtlsDrain(cliDtls);
+                let j0 = cell 0;
+                while (@j0 < vecLen(d0)) {
+                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(d0, @j0, bytesNew()));
+                    j0 <- @j0 + 1
+                };
+                s0 <- @s0 + 1
+            }
+        };
+        match udpRecvTimeout(cliSock, 2048, 20) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> {
+                            let cResp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, cliPwd);
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp);
+                            let initDtls = dtlsDrain(cliDtls);
+                            let ii = cell 0;
+                            while (@ii < vecLen(initDtls)) {
+                                let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(initDtls, @ii, bytesNew()));
+                                ii <- @ii + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    let ds = dtlsFeed(cliDtls, dg.payload);
+                    let dout = dtlsDrain(cliDtls);
+                    let di = cell 0;
+                    while (@di < vecLen(dout)) {
+                        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(dout, @di, bytesNew()));
+                        di <- @di + 1
+                    };
+                    match ds {
+                        DtlsReady if (dtlsIsAuthenticated(cliDtls)) -> {
+                            if (!@sctpStarted) {
+                                sctpStarted <- true;
+                                sctpSendInit(cliSctp, @nowMs)
+                            };
+                            let rd = cell true;
+                            while (@rd) {
+                                match dtlsRead(cliDtls) {
+                                    Ok(Some(spkt)) -> {
+                                        let evs = sctpOnPacket(cliSctp, spkt, @nowMs);
+                                        let ei = cell 0;
+                                        while (@ei < vecLen(evs)) {
+                                            match vecGetOr(evs, @ei, SctpEstablished) {
+                                                SctpEstablished ->
+                                                    if (!@dcepSent) {
+                                                        dcepSent <- true;
+                                                        let _ = sctpSendMessage(cliSctp, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "drain-192"), @nowMs);
+                                                        ()
+                                                    },
+                                                SctpMessage(0, _, raw) -> {
+                                                    let expected = "m" + intToStr(@recvCount);
+                                                    if (bytesToString(raw) != expected) orderOk <- false;
+                                                    recvCount <- @recvCount + 1
+                                                },
+                                                SctpClosed -> cliClosed <- true,
+                                                _ -> (),
+                                            };
+                                            ei <- @ei + 1
+                                        }
+                                    },
+                                    _ -> rd <- false,
+                                }
+                            };
+                            let spkts = sctpDrainOutgoing(cliSctp);
+                            let si = cell 0;
+                            while (@si < vecLen(spkts)) {
+                                let _ = dtlsWrite(cliDtls, vecGetOr(spkts, @si, bytesNew()));
+                                let out2 = dtlsDrain(cliDtls);
+                                let oi2 = cell 0;
+                                while (@oi2 < vecLen(out2)) {
+                                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out2, @oi2, bytesNew()));
+                                    oi2 <- @oi2 + 1
+                                };
+                                si <- @si + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                }
+            },
+            _ -> {
+                nowMs <- @nowMs + 20;
+                if (@sctpStarted && !@cliClosed) {
+                    let tevs = sctpTick(cliSctp, @nowMs);
+                    let ti = cell 0;
+                    while (@ti < vecLen(tevs)) {
+                        match vecGetOr(tevs, @ti, SctpEstablished) {
+                            SctpClosed -> cliClosed <- true,
+                            _ -> (),
+                        };
+                        ti <- @ti + 1
+                    };
+                    let spktsT = sctpDrainOutgoing(cliSctp);
+                    let st = cell 0;
+                    while (@st < vecLen(spktsT)) {
+                        let _ = dtlsWrite(cliDtls, vecGetOr(spktsT, @st, bytesNew()));
+                        let outT = dtlsDrain(cliDtls);
+                        let ot = cell 0;
+                        while (@ot < vecLen(outT)) {
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(outT, @ot, bytesNew()));
+                            ot <- @ot + 1
+                        };
+                        st <- @st + 1
+                    }
+                }
+            },
+        };
+        step <- @step + 1
+    };
+
+    // Verify sending after shutdown boundary returns Err
+    match std.conc.chanTryRecv(savedDcCh) {
+        Some(dc) ->
+            match dcSendText(dc, "after-close") {
+                Err(_) -> std.conc.atomicStore(postCloseErrBox, 1),
+                Ok(()) -> (),
+            },
+        None -> (),
+    };
+    std.conc.chanClose(savedDcCh);
+
+    dtlsClose(cliDtls);
+    dtlsFreeContext(cliCtx);
+    udpClose(cliSock);
+    webrtcServerClose(srv);
+
+    assertTrue("Server admitted all 192 dcSendText calls as Ok(())", std.conc.atomicLoad(sentOkBox) == totalMsgs)?;
+    assertTrue("Client received all 192/192 messages in exact order despite immediate peer SHUTDOWN", @recvCount == totalMsgs && @orderOk)?;
+    assertTrue("Client completed SHUTDOWN-ACK -> SHUTDOWN-COMPLETE cleanly", @cliClosed)?;
+    assertTrue("Server fired onPeerClose after draining all 192 messages", std.conc.atomicLoad(peerClosedBox) == 1)?;
+    assertTrue("dcSendText after shutdown boundary returns Err", std.conc.atomicLoad(postCloseErrBox) == 1)?;
+    printLn("  [PASS] net.webrtc: 192/192 pre-admitted dcSendText drained in order under immediate remote SHUTDOWN");
+    Ok(())
+}
+
+def clampSackRwnd(pkt: Bytes, rwnd: Int): Bytes = {
+    let n = bytesLen(pkt);
+    if (n >= 28 && bytesGet(pkt, 12) == 3) {
+        let out = bytesNew();
+        bytesPushBytes(out, pkt);
+        bytesSet(out, 20, (rwnd >> 24) & 255);
+        bytesSet(out, 21, (rwnd >> 16) & 255);
+        bytesSet(out, 22, (rwnd >> 8) & 255);
+        bytesSet(out, 23, rwnd & 255);
+        bytesSet(out, 8, 0);
+        bytesSet(out, 9, 0);
+        bytesSet(out, 10, 0);
+        bytesSet(out, 11, 0);
+        let c = crc32c(out);
+        bytesSet(out, 8, c & 255);
+        bytesSet(out, 9, (c >> 8) & 255);
+        bytesSet(out, 10, (c >> 16) & 255);
+        bytesSet(out, 11, (c >> 24) & 255);
+        out
+    } else pkt
+}
+
+// Case A: 220 KiB single reliable message + immediate dcClosePeer paced over > 15s grace window
+def runSlowSingle220kShutdownCase(): Result Void String = {
+    let srv = webrtcServerNew()?;
+    let cliCtx = dtlsCreateContext()?;
+    let cliSock = udpBind("127.0.0.1", 0)?;
+    let cliPort = udpLocalPort(cliSock);
+    let cliUfrag = "cliSlow1";
+    let cliPwd = "cliPasswordSlowLongEnough1";
+
+    let offerSdp = "v=0\r\n"
+        + "o=- 3 2 IN IP4 127.0.0.1\r\n"
+        + "s=-\r\n"
+        + "t=0 0\r\n"
+        + "a=group:BUNDLE 0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "c=IN IP4 127.0.0.1\r\n"
+        + "a=ice-ufrag:" + cliUfrag + "\r\n"
+        + "a=ice-pwd:" + cliPwd + "\r\n"
+        + "a=fingerprint:sha-256 " + dtlsContextFingerprint(cliCtx) + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:262144\r\n"
+        + "a=candidate:1 1 udp 2122260223 127.0.0.1 " + intToStr(cliPort) + " typ host\r\n";
+
+    let cfg = WebRtcConfig {
+        stunServers: vecNew(),
+        iceGatherTimeoutMs: 50,
+        idleTimeoutMs: 30000,
+        maxPeers: 4,
+    };
+
+    let expectedBuf = bytesNew();
+    let ei = cell 0;
+    while (@ei < 225280) {
+        bytesPushByte(expectedBuf, 65 + (@ei % 26));
+        ei <- @ei + 1
+    };
+    let expectedStr = bytesToString(expectedBuf);
+    let sentOkBox = std.conc.atomicNew(0);
+    let peerClosedBox = std.conc.atomicNew(0);
+    let closeStartBox = std.conc.atomicNew(0);
+
+    let ans = webrtcAcceptOffer(
+        srv,
+        offerSdp,
+        cfg,
+        (dc: DataChannel) -> {
+            match dcSendText(dc, expectedStr) {
+                Ok(()) -> {
+                    std.conc.atomicStore(sentOkBox, 1);
+                    std.conc.atomicStore(closeStartBox, monotonicMs());
+                    dcClosePeer(dc)
+                },
+                Err(_) -> (),
+            }
+        },
+        (_dc: DataChannel, _msg: String) -> (),
+        (_pid: String) -> std.conc.atomicStore(peerClosedBox, 1),
+    )?;
+
+    let parsedAns = parseWebRtcOffer(ans.sdp)?;
+    let srvPort = ans.hostPort;
+    let cliDtls = dtlsNewAuthenticatedSession(cliCtx, false, parsedAns.fingerprint)?;
+    let cliSctp = sctpNew(5000)?;
+    let _ = dtlsFeed(cliDtls, bytesNew());
+
+    let txId = stunRandomTxId()?;
+    let stunReq = stunBuildIceCheckRequest(txId, parsedAns.iceUfrag, cliUfrag, parsedAns.icePwd, 1853824767, 33333);
+    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, stunReq)?;
+
+    let sctpStarted = cell false;
+    let dcepSent = cell false;
+    let gotFull220k = cell false;
+    let cliClosed = cell false;
+    let pendingDtls: Vec Bytes = vecNew();
+    let pHead = cell 0;
+    let lastDataFeedMs = cell 0;
+    let loopStart = monotonicMs();
+
+    while ((monotonicMs() - loopStart) < 28000 && (!@cliClosed || std.conc.atomicLoad(peerClosedBox) == 0)) {
+        let now = monotonicMs();
+        match udpRecvTimeout(cliSock, 2048, 15) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> {
+                            let cResp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, cliPwd);
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp);
+                            let initDtls = dtlsDrain(cliDtls);
+                            let ii = cell 0;
+                            while (@ii < vecLen(initDtls)) {
+                                let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(initDtls, @ii, bytesNew()));
+                                ii <- @ii + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    vecPush(pendingDtls, dg.payload)
+                }
+            },
+            _ -> (),
+        };
+
+        // Feed handshake/setup immediately; once DCEP open is sent, pace DTLS datagrams at 76ms each (~16.8s total > 15s grace!)
+        let canFeed = @pHead < vecLen(pendingDtls)
+            && (!@dcepSent || @gotFull220k || (monotonicMs() - @lastDataFeedMs >= 76));
+        if (canFeed) {
+            let dpkt = vecGetOr(pendingDtls, @pHead, bytesNew());
+            pHead <- @pHead + 1;
+            let feedNow = monotonicMs();
+            if (@dcepSent) lastDataFeedMs <- feedNow;
+            let ds = dtlsFeed(cliDtls, dpkt);
+            let dout = dtlsDrain(cliDtls);
+            let di = cell 0;
+            while (@di < vecLen(dout)) {
+                let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(dout, @di, bytesNew()));
+                di <- @di + 1
+            };
+            match ds {
+                DtlsReady if (dtlsIsAuthenticated(cliDtls)) -> {
+                    if (!@sctpStarted) {
+                        sctpStarted <- true;
+                        sctpSendInit(cliSctp, feedNow)
+                    };
+                    let rd = cell true;
+                    while (@rd) {
+                        match dtlsRead(cliDtls) {
+                            Ok(Some(spkt)) -> {
+                                let evs = sctpOnPacket(cliSctp, spkt, feedNow);
+                                let ei2 = cell 0;
+                                while (@ei2 < vecLen(evs)) {
+                                    match vecGetOr(evs, @ei2, SctpEstablished) {
+                                        SctpEstablished ->
+                                            if (!@dcepSent) {
+                                                dcepSent <- true;
+                                                let _ = sctpSendMessage(cliSctp, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "slow-220k"), feedNow);
+                                                ()
+                                            },
+                                        SctpMessage(0, _, raw) ->
+                                            if (bytesLen(raw) == 225280 && bytesToString(raw) == expectedStr) {
+                                                gotFull220k <- true
+                                            },
+                                        SctpClosed -> cliClosed <- true,
+                                        _ -> (),
+                                    };
+                                    ei2 <- @ei2 + 1
+                                }
+                            },
+                            _ -> rd <- false,
+                        }
+                    };
+                    let spkts = sctpDrainOutgoing(cliSctp);
+                    let si = cell 0;
+                    while (@si < vecLen(spkts)) {
+                        let patched = clampSackRwnd(vecGetOr(spkts, @si, bytesNew()), 2048);
+                        let _ = dtlsWrite(cliDtls, patched);
+                        let out2 = dtlsDrain(cliDtls);
+                        let oi2 = cell 0;
+                        while (@oi2 < vecLen(out2)) {
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out2, @oi2, bytesNew()));
+                            oi2 <- @oi2 + 1
+                        };
+                        si <- @si + 1
+                    }
+                },
+                _ -> (),
+            }
+        }
+    };
+
+    let elapsedAfterClose = monotonicMs() - std.conc.atomicLoad(closeStartBox);
+    dtlsClose(cliDtls);
+    dtlsFreeContext(cliCtx);
+    udpClose(cliSock);
+    webrtcServerClose(srv);
+
+    assertTrue("Slow 220 KiB case admitted dcSendText Ok", std.conc.atomicLoad(sentOkBox) == 1)?;
+    assertTrue("Slow 220 KiB delivery genuinely exceeded 15s grace window", elapsedAfterClose >= 15200)?;
+    assertTrue("Slow 220 KiB single reliable message delivered byte-for-byte intact", @gotFull220k)?;
+    assertTrue("Slow 220 KiB completed SCTP SHUTDOWN cleanly on client & server", @cliClosed && std.conc.atomicLoad(peerClosedBox) == 1)?;
+    Ok(())
+}
+
+// Case B: Completely stalled peer replaying duplicate SACKs (while keeping ICE consent alive) must exit in bounded ~15s
+def runStalledDuplicateSackShutdownCase(): Result Void String = {
+    let srv = webrtcServerNew()?;
+    let cliCtx = dtlsCreateContext()?;
+    let cliSock = udpBind("127.0.0.1", 0)?;
+    let cliPort = udpLocalPort(cliSock);
+    let cliUfrag = "cliStal1";
+    let cliPwd = "cliPasswordStallLongEnough";
+
+    let offerSdp = "v=0\r\n"
+        + "o=- 4 2 IN IP4 127.0.0.1\r\n"
+        + "s=-\r\n"
+        + "t=0 0\r\n"
+        + "a=group:BUNDLE 0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "c=IN IP4 127.0.0.1\r\n"
+        + "a=ice-ufrag:" + cliUfrag + "\r\n"
+        + "a=ice-pwd:" + cliPwd + "\r\n"
+        + "a=fingerprint:sha-256 " + dtlsContextFingerprint(cliCtx) + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:262144\r\n"
+        + "a=candidate:1 1 udp 2122260223 127.0.0.1 " + intToStr(cliPort) + " typ host\r\n";
+
+    let cfg = WebRtcConfig {
+        stunServers: vecNew(),
+        iceGatherTimeoutMs: 50,
+        idleTimeoutMs: 30000,
+        maxPeers: 4,
+    };
+
+    let bigBuf = bytesNew();
+    let bi = cell 0;
+    while (@bi < 225280) {
+        bytesPushByte(bigBuf, 65 + (@bi % 26));
+        bi <- @bi + 1
+    };
+    let bigStr = bytesToString(bigBuf);
+    let peerClosedBox = std.conc.atomicNew(0);
+    let closeStartBox = std.conc.atomicNew(0);
+    let closeEndBox = std.conc.atomicNew(0);
+
+    let ans = webrtcAcceptOffer(
+        srv,
+        offerSdp,
+        cfg,
+        (dc: DataChannel) -> {
+            let _ = dcSendText(dc, bigStr);
+            std.conc.atomicStore(closeStartBox, monotonicMs());
+            dcClosePeer(dc)
+        },
+        (_dc: DataChannel, _msg: String) -> (),
+        (_pid: String) -> {
+            std.conc.atomicStore(closeEndBox, monotonicMs());
+            std.conc.atomicStore(peerClosedBox, 1)
+        },
+    )?;
+
+    let parsedAns = parseWebRtcOffer(ans.sdp)?;
+    let srvPort = ans.hostPort;
+    let cliDtls = dtlsNewAuthenticatedSession(cliCtx, false, parsedAns.fingerprint)?;
+    let cliSctp = sctpNew(5000)?;
+    let _ = dtlsFeed(cliDtls, bytesNew());
+
+    let txId = stunRandomTxId()?;
+    let stunReq = stunBuildIceCheckRequest(txId, parsedAns.iceUfrag, cliUfrag, parsedAns.icePwd, 1853824767, 44444);
+    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, stunReq)?;
+
+    let sctpStarted = cell false;
+    let dcepSent = cell false;
+    let savedDupSack: Cell (Option Bytes) = cell None;
+    let lastDupReplayMs = cell 0;
+    let loopStart = monotonicMs();
+
+    while ((monotonicMs() - loopStart) < 22000 && std.conc.atomicLoad(peerClosedBox) == 0) {
+        let now = monotonicMs();
+        match udpRecvTimeout(cliSock, 2048, 25) {
+            Ok(Some(dg)) if (!dg.truncated && bytesLen(dg.payload) > 0) -> {
+                let b0 = bytesGet(dg.payload, 0);
+                if (b0 <= 3) {
+                    // Keep ICE consent alive throughout stall so exit MUST come from no-progress shutdown timeout!
+                    match stunParsePacket(dg.payload) {
+                        Some(sp) if (sp.msgType == 0x0001) -> {
+                            let cResp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, cliPwd);
+                            let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, cResp);
+                            let initDtls = dtlsDrain(cliDtls);
+                            let ii = cell 0;
+                            while (@ii < vecLen(initDtls)) {
+                                let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(initDtls, @ii, bytesNew()));
+                                ii <- @ii + 1
+                            }
+                        },
+                        _ -> (),
+                    }
+                } else if (b0 >= 20 && b0 <= 63) {
+                    let ds = dtlsFeed(cliDtls, dg.payload);
+                    let dout = dtlsDrain(cliDtls);
+                    let di = cell 0;
+                    while (@di < vecLen(dout)) {
+                        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(dout, @di, bytesNew()));
+                        di <- @di + 1
+                    };
+                    match ds {
+                        DtlsReady if (dtlsIsAuthenticated(cliDtls)) -> {
+                            if (!@sctpStarted) {
+                                sctpStarted <- true;
+                                sctpSendInit(cliSctp, now)
+                            };
+                            let rd = cell true;
+                            while (@rd) {
+                                match dtlsRead(cliDtls) {
+                                    Ok(Some(spkt)) ->
+                                        match @savedDupSack {
+                                            None -> {
+                                                let evs = sctpOnPacket(cliSctp, spkt, now);
+                                                let ei2 = cell 0;
+                                                while (@ei2 < vecLen(evs)) {
+                                                    match vecGetOr(evs, @ei2, SctpEstablished) {
+                                                        SctpEstablished ->
+                                                            if (!@dcepSent) {
+                                                                dcepSent <- true;
+                                                                let _ = sctpSendMessage(cliSctp, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "stall-220k"), now);
+                                                                ()
+                                                            },
+                                                        _ -> (),
+                                                    };
+                                                    ei2 <- @ei2 + 1
+                                                };
+                                                let spkts = sctpDrainOutgoing(cliSctp);
+                                                let si = cell 0;
+                                                while (@si < vecLen(spkts)) {
+                                                    let p = clampSackRwnd(vecGetOr(spkts, @si, bytesNew()), 2048);
+                                                    // Capture first SACK after DCEP open, then freeze cumAck forever!
+                                                    if (@dcepSent && bytesLen(p) >= 28 && bytesGet(p, 12) == 3) {
+                                                        savedDupSack <- Some(p);
+                                                        lastDupReplayMs <- now
+                                                    };
+                                                    let _ = dtlsWrite(cliDtls, p);
+                                                    let out2 = dtlsDrain(cliDtls);
+                                                    let oi2 = cell 0;
+                                                    while (@oi2 < vecLen(out2)) {
+                                                        let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out2, @oi2, bytesNew()));
+                                                        oi2 <- @oi2 + 1
+                                                    };
+                                                    si <- @si + 1
+                                                }
+                                            },
+                                            Some(_) -> (), // stalled: drop all further DATA chunks
+                                        },
+                                    _ -> rd <- false,
+                                }
+                            }
+                        },
+                        _ -> (),
+                    }
+                }
+            },
+            _ -> (),
+        };
+
+        // Replay duplicate SACK (unchanging cumAck) every 500ms: must NOT renew shutdown timer!
+        match @savedDupSack {
+            Some(dupSack) if (now - @lastDupReplayMs >= 500) -> {
+                lastDupReplayMs <- now;
+                let _ = dtlsWrite(cliDtls, dupSack);
+                let out3 = dtlsDrain(cliDtls);
+                let oi3 = cell 0;
+                while (@oi3 < vecLen(out3)) {
+                    let _ = udpSendTo(cliSock, "127.0.0.1", srvPort, vecGetOr(out3, @oi3, bytesNew()));
+                    oi3 <- @oi3 + 1
+                }
+            },
+            _ -> (),
+        }
+    };
+
+    dtlsClose(cliDtls);
+    dtlsFreeContext(cliCtx);
+    udpClose(cliSock);
+    webrtcServerClose(srv);
+
+    assertTrue("Stalled peer triggered bounded server onPeerClose", std.conc.atomicLoad(peerClosedBox) == 1)?;
+    let stallDur = std.conc.atomicLoad(closeEndBox) - std.conc.atomicLoad(closeStartBox);
+    assertTrue("Stalled peer exited in bounded window (~15s, duplicate SACKs did NOT renew)", stallDur >= 14000 && stallDur <= 19000)?;
+    Ok(())
+}
+
+def testWebRtcShutdownProgressAndStall(): Result Void String = {
+    let tSlow = spawn(() -> runSlowSingle220kShutdownCase());
+    let tStall = spawn(() -> runStalledDuplicateSackShutdownCase());
+    await(tSlow)?;
+    await(tStall)?;
+    printLn("  [PASS] net.webrtc: slow 220 KiB single-msg >15s shutdown delivered intact & duplicate-SACK stall bounded exit");
+    Ok(())
+}
+
+def runAllTests(): Result Void String = {
+    testLoopbackWs()?;
+    testHttpHelpers()?;
+    testUdpLoopback()?;
+    testIceAndSdpStrictness()?;
+    testSctpProtocolAndSecurity()?;
+    testDtlsHandshakeAndWebRtcLifecycle()?;
+    testLiveWebRtcLoopback()?;
+    testWebRtcRemoteShutdownDrain()?;
+    testWebRtcShutdownProgressAndStall()?;
+    testLiveHttps()?;
+    Ok(())
+}
+
 def main(): Void = {
     printLn("Running net.sdr test suite...");
-    match testLoopbackWs() {
+    match runAllTests() {
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-        Ok(_) ->
-            match testHttpHelpers() {
-                Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-                Ok(_) ->
-                    match testLiveHttps() {
-                        Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-                        Ok(_) -> printLn("net.sdr: all tests passed!"),
-                    },
-            },
+        Ok(_) -> printLn("net.sdr: all tests passed!"),
     }
 }

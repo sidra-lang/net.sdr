@@ -1,0 +1,2539 @@
+// Pure-Sidra SCTP over DTLS (RFC 4960/9260 + RFC 3758 + RFC 6525 + RFC 8831) & DCEP (RFC 8832)
+// (`net.sctp`, zero FFI).
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesSet, bytesPushByte,
+    bytesPushBytes, bytesSlice, bytesToString
+}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use net.dtls.{dtlsRandomBytes}
+use net.ice.{hmacSha1}
+
+// ---------------------------------------------------------------------------
+// Byte helpers, modular arithmetic, constant-time compare & CRC32c
+// ---------------------------------------------------------------------------
+
+def u16(x: Int): Int = x & 0xFFFF
+def u32(x: Int): Int = x & 0xFFFFFFFF
+
+def pushU16Be(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, (v >> 8) & 255);
+    bytesPushByte(b, v & 255)
+}
+
+def pushU32Be(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, (v >> 24) & 255);
+    bytesPushByte(b, (v >> 16) & 255);
+    bytesPushByte(b, (v >> 8) & 255);
+    bytesPushByte(b, v & 255)
+}
+
+def pushU64Be(b: Bytes, v: Int): Void = {
+    pushU32Be(b, u32(v >> 32));
+    pushU32Be(b, u32(v))
+}
+
+def setU32Le(b: Bytes, off: Int, v: Int): Void = {
+    bytesSet(b, off, v & 255);
+    bytesSet(b, off + 1, (v >> 8) & 255);
+    bytesSet(b, off + 2, (v >> 16) & 255);
+    bytesSet(b, off + 3, (v >> 24) & 255)
+}
+
+def readU16Be(b: Bytes, off: Int): Int =
+    ((bytesGet(b, off) & 255) << 8) | (bytesGet(b, off + 1) & 255)
+
+def readU32Be(b: Bytes, off: Int): Int =
+    ((bytesGet(b, off) & 255) << 24)
+    | ((bytesGet(b, off + 1) & 255) << 16)
+    | ((bytesGet(b, off + 2) & 255) << 8)
+    | (bytesGet(b, off + 3) & 255)
+
+def readU32Le(b: Bytes, off: Int): Int =
+    (bytesGet(b, off) & 255)
+    | ((bytesGet(b, off + 1) & 255) << 8)
+    | ((bytesGet(b, off + 2) & 255) << 16)
+    | ((bytesGet(b, off + 3) & 255) << 24)
+
+def readU64Be(b: Bytes, off: Int): Int =
+    (readU32Be(b, off) << 32) | readU32Be(b, off + 4)
+
+def bytesEqConstTime(a: Bytes, b: Bytes): Bool = {
+    let la = bytesLen(a);
+    let lb = bytesLen(b);
+    if (la != lb) {
+        false
+    } else {
+        let diff = cell 0;
+        let i = cell 0;
+        while (@i < la) {
+            diff <- @diff | (bytesGet(a, @i) ^ bytesGet(b, @i));
+            i <- @i + 1
+        };
+        @diff == 0
+    }
+}
+
+def randomU32NonZero(): Result Int String = {
+    let b = dtlsRandomBytes(4)?;
+    let v = readU32Be(b, 0);
+    Ok(if (v == 0) 1 else v)
+}
+
+def randomSecretStr(len: Int): Result String String = {
+    let b = dtlsRandomBytes(len)?;
+    Ok(bytesToString(b))
+}
+
+/// Pure-Sidra CRC32c (Castagnoli, poly `0x82F63B78`) required by SCTP (RFC 4960 §6.8).
+pub def crc32c(b: Bytes): Int = {
+    let n = bytesLen(b);
+    let crc = cell 0xFFFFFFFF;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = cell u32(@crc ^ (bytesGet(b, @i) & 255));
+        let bit = cell 0;
+        while (@bit < 8) {
+            if ((@cur & 1) != 0) cur <- u32((@cur >> 1) ^ 0x82F63B78)
+            else cur <- u32(@cur >> 1);
+            bit <- @bit + 1
+        };
+        crc <- @cur;
+        i <- @i + 1
+    };
+    u32(@crc ^ 0xFFFFFFFF)
+}
+
+/// Verify an SCTP packet's CRC32c checksum without allocating a copy.
+pub def sctpVerifyChecksum(pkt: Bytes): Bool = {
+    let n = bytesLen(pkt);
+    if (n < 12) {
+        false
+    } else {
+        let expected = readU32Le(pkt, 8);
+        let crc = cell 0xFFFFFFFF;
+        let i = cell 0;
+        while (@i < n) {
+            let byteVal = if (@i >= 8 && @i < 12) 0 else (bytesGet(pkt, @i) & 255);
+            let cur = cell u32(@crc ^ byteVal);
+            let bit = cell 0;
+            while (@bit < 8) {
+                if ((@cur & 1) != 0) cur <- u32((@cur >> 1) ^ 0x82F63B78)
+                else cur <- u32(@cur >> 1);
+                bit <- @bit + 1
+            };
+            crc <- @cur;
+            i <- @i + 1
+        };
+        u32(@crc ^ 0xFFFFFFFF) == expected
+    }
+}
+
+def buildSctpPacket(srcPort: Int, dstPort: Int, vtag: Int, chunks: Bytes): Bytes = {
+    let pkt = bytesNew();
+    pushU16Be(pkt, srcPort);
+    pushU16Be(pkt, dstPort);
+    pushU32Be(pkt, vtag);
+    pushU32Be(pkt, 0);
+    bytesPushBytes(pkt, chunks);
+    let csum = crc32c(pkt);
+    setU32Le(pkt, 8, csum);
+    pkt
+}
+
+def appendChunk(dst: Bytes, ctype: Int, flags: Int, body: Bytes): Void = {
+    let clen = 4 + bytesLen(body);
+    bytesPushByte(dst, ctype & 255);
+    bytesPushByte(dst, flags & 255);
+    pushU16Be(dst, clen);
+    bytesPushBytes(dst, body);
+    let pad = (4 - (clen % 4)) % 4;
+    let i = cell 0;
+    while (@i < pad) {
+        bytesPushByte(dst, 0);
+        i <- @i + 1
+    }
+}
+
+def tsnDiff(a: Int, b: Int): Int = {
+    let d = u32(a - b);
+    if (d > 0x7FFFFFFF) d - 0x100000000 else d
+}
+
+def ssnDiff(a: Int, b: Int): Int = {
+    let d = u16(a - b);
+    if (d > 0x7FFF) d - 0x10000 else d
+}
+
+// ---------------------------------------------------------------------------
+// DCEP (RFC 8832) — Data Channel Establishment Protocol (`PPID = 50`)
+// ---------------------------------------------------------------------------
+
+pub def ppidDcep(): Int = 50
+pub def ppidString(): Int = 51
+pub def ppidBinary(): Int = 53
+pub def ppidStringEmpty(): Int = 56
+pub def ppidBinaryEmpty(): Int = 57
+
+pub data DcepOpen {
+    channelType: Int,
+    priority: Int,
+    reliabilityParam: Int,
+    label: String,
+    protocol: String,
+}
+
+def isValidDcepChannelType(ctype: Int): Bool =
+    ctype == 0x00 || ctype == 0x80
+    || ctype == 0x01 || ctype == 0x81
+    || ctype == 0x02 || ctype == 0x82
+
+/// Strictly parse an RFC 8832 `DATA_CHANNEL_OPEN` message.
+pub def dcepParseOpen(payload: Bytes): Option DcepOpen = {
+    let n = bytesLen(payload);
+    if (n < 12 || bytesGet(payload, 0) != 0x03) {
+        None
+    } else {
+        let ctype = bytesGet(payload, 1);
+        let prio = readU16Be(payload, 2);
+        let relParam = readU32Be(payload, 4);
+        let labelLen = readU16Be(payload, 8);
+        let protoLen = readU16Be(payload, 10);
+        if (!isValidDcepChannelType(ctype) || 12 + labelLen + protoLen != n) {
+            None
+        } else {
+            let label = bytesToString(bytesSlice(payload, 12, 12 + labelLen));
+            let proto = bytesToString(bytesSlice(payload, 12 + labelLen, 12 + labelLen + protoLen));
+            Some(DcepOpen {
+                channelType: ctype,
+                priority: prio,
+                reliabilityParam: relParam,
+                label: label,
+                protocol: proto,
+            })
+        }
+    }
+}
+
+pub def dcepBuildAck(): Bytes = {
+    let b = bytesNew();
+    bytesPushByte(b, 0x02);
+    b
+}
+
+// ---------------------------------------------------------------------------
+// SCTP Endpoint state machine
+// ---------------------------------------------------------------------------
+
+pub data SctpEvent {
+    SctpEstablished,
+    SctpChannelOpen(Int, String),
+    SctpMessage(Int, Int, Bytes),
+    SctpChannelClosed(Int),
+    SctpClosed,
+}
+
+// Association states (RFC 9260 §4 / §9.2):
+// 0=CLOSED, 1=COOKIE_WAIT, 2=COOKIE_ECHOED, 3=ESTABLISHED,
+// 4=SHUTDOWN_PENDING, 5=SHUTDOWN_SENT, 6=SHUTDOWN_RECEIVED, 7=SHUTDOWN_ACK_SENT, 8=SHUTDOWN_COMPLETE
+def stateClosed(): Int = 0
+def stateCookieWait(): Int = 1
+def stateCookieEchoed(): Int = 2
+def stateEstablished(): Int = 3
+def stateShutdownPending(): Int = 4
+def stateShutdownSent(): Int = 5
+def stateShutdownReceived(): Int = 6
+def stateShutdownAckSent(): Int = 7
+def stateShutdownComplete(): Int = 8
+
+// Limits
+def maxFragBytes(): Int = 1020      // 12B SCTP + 16B DATA + 1020B = 1048B <= 1120B DTLS MTU
+def localRwndBytes(): Int = 262144  // 256 KiB
+def maxRxOooChunks(): Int = 256
+def maxRxBufferedBytes(): Int = 524288
+def rxHoleReserveBytes(): Int = 65536
+def maxRxBufferedChunks(): Int = 512
+def rxHoleReserveChunks(): Int = 64
+def maxTxQueueBytes(): Int = 1048576
+def cookieTtlMs(): Int = 60000
+def maxRetransmits(): Int = 6
+
+data OutChunk {
+    tsn: Int,
+    streamId: Int,
+    ssn: Int,
+    ppid: Int,
+    flags: Int,
+    payload: Bytes,
+    appMsgBytes: Int,   // Original app payload length on final fragment (E=1) for unified accounting
+    isAppEnd: Bool,     // True on final fragment of non-DCEP application message
+    prMode: Int,        // 0=reliable, 1=rexmit, 2=timed
+    prParam: Int,
+    createdMs: Int,
+    sent: Cell Bool,
+    gapAcked: Cell Bool,
+    abandoned: Cell Bool,
+    sentMs: Cell Int,
+    retries: Cell Int,
+    rtoMs: Cell Int,
+    missCount: Cell Int,
+}
+
+data RxChunk {
+    tsn: Int,
+    streamId: Int,
+    ssn: Int,
+    ppid: Int,
+    flags: Int,
+    payload: Bytes,
+}
+
+data ChannelMeta {
+    streamId: Int,
+    generation: Int,
+    label: String,
+    protocol: String,
+    unordered: Bool,
+    prMode: Int,
+    prParam: Int,
+    open: Cell Bool,
+    localResetSent: Cell Bool,
+    localResetAcked: Cell Bool,
+    remoteResetDone: Cell Bool,
+    closeNotified: Cell Bool,
+}
+
+data PendingReconfig {
+    reqSeq: Int,
+    streamId: Int,
+    channelGen: Int,
+    body: Bytes,
+    sentMs: Cell Int,
+    retries: Cell Int,
+    rtoMs: Cell Int,
+}
+
+data DeferredPeerReset {
+    reqSeq: Int,
+    senderLastTsn: Int,
+    sids: Vec Int, // empty = all streams
+}
+
+data StreamSsn {
+    streamId: Int,
+    nextSsn: Cell Int,
+}
+
+data RxStreamState {
+    streamId: Int,
+    nextExpectedSsn: Cell Int,
+    orderedChunks: Cell (Vec RxChunk),
+    unorderedChunks: Cell (Vec RxChunk),
+}
+
+pub opaque data SctpEndpoint {
+    localPort: Int,
+    remotePort: Int,
+    myVtag: Int,
+    myInitTsn: Int,
+    cookieSecret: String,
+    peerVtag: Cell Int,
+    assocState: Cell Int,
+    closed: Cell Bool,
+
+    // Negotiated peer capabilities from INIT / INIT-ACK
+    peerSupportsForwardTsn: Cell Bool,
+    peerSupportsReconfig: Cell Bool,
+
+    localMaxMessageSize: Int,
+    peerMaxMessageSize: Cell Int,
+
+    // TX state & congestion/flow control
+    nextTsn: Cell Int,
+    hasSentOrFwd: Cell Bool,
+    highestSentOrFwdTsn: Cell Int,
+    lastPeerCumAck: Cell Int,
+    txQueue: Cell (Vec OutChunk),
+    txQueuedBytes: Cell Int,
+    flightBytes: Cell Int,
+    peerRwnd: Cell Int,
+    cwnd: Cell Int,
+    ssthresh: Cell Int,
+    baseRtoMs: Cell Int,
+
+    // Graceful shutdown retransmission state (RFC 9260 §9.2)
+    shutdownSentMs: Cell Int,
+    shutdownRetries: Cell Int,
+    shutdownRtoMs: Cell Int,
+
+    // Unified app-level ACK accounting for upper-layer backpressure
+    ackedAppMsgs: Cell Int,
+    ackedAppBytes: Cell Int,
+
+    // Persistent RFC 3758 FORWARD-TSN retransmission state
+    hasFwdTsn: Cell Bool,
+    fwdCumTsn: Cell Int,
+    fwdStreamSids: Cell (Vec Int),
+    fwdStreamSsns: Cell (Vec Int),
+    fwdSentMs: Cell Int,
+    fwdRetries: Cell Int,
+    fwdRtoMs: Cell Int,
+
+    // Active handshake retry state
+    pendingCookie: Cell Bytes,
+    hsSentMs: Cell Int,
+    hsRetries: Cell Int,
+
+    // RX state (TSN window + per-stream independent reassembly)
+    peerCumTsn: Cell Int,
+    peerTsnInit: Cell Bool,
+    rxSeenTsns: Cell (Vec Int),
+    dupTsns: Cell (Vec Int),
+    rxBufferedBytes: Cell Int,
+    rxBufferedChunks: Cell Int,
+    rxStreams: Vec RxStreamState,
+
+    // Streams, DCEP channel metadata & RFC 6525 RE-CONFIG state
+    txStreamSsns: Vec StreamSsn,
+    channels: Vec ChannelMeta,
+    nextChannelGen: Cell Int,
+    myReconfigSeq: Cell Int,
+    peerReconfigSeq: Cell Int,
+    expectedPeerReconfigSeq: Cell Int,
+    hasPeerReconfigSeq: Cell Bool,
+    pendingReconfigs: Cell (Vec PendingReconfig),
+    deferredPeerResets: Cell (Vec DeferredPeerReset),
+
+    // Upper-layer shutdown drain coordination & RFC 9260 §8.4 OOTB SHUTDOWN-COMPLETE recovery
+    upperTxDrained: Cell Bool,
+    sentShutdownComplete: Cell Bool,
+    ootbShutdownCompleteCount: Cell Int,
+    shutdownProgressTicks: Cell Int,
+
+    outPackets: Cell (Vec Bytes),
+}
+
+/// Immutable, `Send`-safe CSPRNG seed material for constructing an `SctpEndpoint` inside a worker thread.
+pub opaque data SctpSeed {
+    vtag: Int,
+    initTsn: Int,
+    cookieSecret: String,
+}
+
+/// Generate CSPRNG seed material for an SCTP endpoint (fails cleanly if `RAND_bytes` fails).
+pub def sctpNewSeed(): Result SctpSeed String = {
+    let vtag = randomU32NonZero()?;
+    let initTsn = randomU32NonZero()?;
+    let secret = randomSecretStr(20)?;
+    Ok(SctpSeed { vtag: vtag, initTsn: initTsn, cookieSecret: secret })
+}
+
+/// Construct an `SctpEndpoint` from pre-generated CSPRNG seed material.
+pub def sctpFromSeed(seed: SctpSeed, localPort: Int, remotePort: Int, peerMaxMsgSize: Int): SctpEndpoint = {
+    let effPeerMax = if (peerMaxMsgSize > 0) peerMaxMsgSize else 65536;
+    SctpEndpoint {
+        localPort: localPort,
+        remotePort: remotePort,
+        myVtag: seed.vtag,
+        myInitTsn: seed.initTsn,
+        cookieSecret: seed.cookieSecret,
+        peerVtag: cell 0,
+        assocState: cell stateClosed(),
+        closed: cell false,
+
+        peerSupportsForwardTsn: cell false,
+        peerSupportsReconfig: cell false,
+
+        localMaxMessageSize: 262144,
+        peerMaxMessageSize: cell effPeerMax,
+
+        nextTsn: cell seed.initTsn,
+        hasSentOrFwd: cell false,
+        highestSentOrFwdTsn: cell u32(seed.initTsn - 1),
+        lastPeerCumAck: cell u32(seed.initTsn - 1),
+        txQueue: cell vecNew(),
+        txQueuedBytes: cell 0,
+        flightBytes: cell 0,
+        peerRwnd: cell 65536,
+        cwnd: cell 4080,
+        ssthresh: cell 65536,
+        baseRtoMs: cell 300,
+
+        shutdownSentMs: cell 0,
+        shutdownRetries: cell 0,
+        shutdownRtoMs: cell 300,
+
+        ackedAppMsgs: cell 0,
+        ackedAppBytes: cell 0,
+
+        hasFwdTsn: cell false,
+        fwdCumTsn: cell 0,
+        fwdStreamSids: cell vecNew(),
+        fwdStreamSsns: cell vecNew(),
+        fwdSentMs: cell 0,
+        fwdRetries: cell 0,
+        fwdRtoMs: cell 300,
+
+        pendingCookie: cell bytesNew(),
+        hsSentMs: cell 0,
+        hsRetries: cell 0,
+
+        peerCumTsn: cell 0,
+        peerTsnInit: cell false,
+        rxSeenTsns: cell vecNew(),
+        dupTsns: cell vecNew(),
+        rxBufferedBytes: cell 0,
+        rxBufferedChunks: cell 0,
+        rxStreams: vecNew(),
+
+        txStreamSsns: vecNew(),
+        channels: vecNew(),
+        nextChannelGen: cell 1,
+        myReconfigSeq: cell seed.initTsn,
+        peerReconfigSeq: cell 0,
+        expectedPeerReconfigSeq: cell 0,
+        hasPeerReconfigSeq: cell false,
+        pendingReconfigs: cell vecNew(),
+        deferredPeerResets: cell vecNew(),
+
+        upperTxDrained: cell true,
+        sentShutdownComplete: cell false,
+        ootbShutdownCompleteCount: cell 0,
+        shutdownProgressTicks: cell 0,
+
+        outPackets: cell vecNew(),
+    }
+}
+
+pub def sctpNewWithLimits(localPort: Int, remotePort: Int, peerMaxMsgSize: Int): Result SctpEndpoint String = {
+    let seed = sctpNewSeed()?;
+    Ok(sctpFromSeed(seed, localPort, remotePort, peerMaxMsgSize))
+}
+
+pub def sctpNew(localPort: Int): Result SctpEndpoint String =
+    sctpNewWithLimits(localPort, localPort, 262144)
+
+pub def sctpIsEstablished(ep: SctpEndpoint): Bool =
+    !@(ep.closed) && @(ep.assocState) == stateEstablished()
+
+pub def sctpIsClosed(ep: SctpEndpoint): Bool =
+    @(ep.closed)
+
+pub def sctpIsShutdownReceived(ep: SctpEndpoint): Bool =
+    !@(ep.closed) && @(ep.assocState) == stateShutdownReceived()
+
+pub def sctpSentShutdownComplete(ep: SctpEndpoint): Bool =
+    @(ep.sentShutdownComplete)
+
+pub def sctpSupportsReconfig(ep: SctpEndpoint): Bool =
+    @(ep.peerSupportsReconfig)
+
+pub def sctpTxQueuedBytes(ep: SctpEndpoint): Int =
+    @(ep.txQueuedBytes)
+
+/// Return and reset `(ackedAppMsgs, ackedAppBytes)` freed by cumulative SACKs / PR abandonment.
+pub def sctpTakeAckedAppStats(ep: SctpEndpoint): (Int, Int) = {
+    let m = @(ep.ackedAppMsgs);
+    let b = @(ep.ackedAppBytes);
+    ep.ackedAppMsgs <- 0;
+    ep.ackedAppBytes <- 0;
+    (m, b)
+}
+
+/// Return and reset strictly-validated forward cumulative TSN progress count (used to distinguish
+/// active multi-fragment shutdown draining from a stalled peer; duplicate/stale ACKs contribute 0).
+pub def sctpTakeShutdownProgress(ep: SctpEndpoint): Int = {
+    let p = @(ep.shutdownProgressTicks);
+    ep.shutdownProgressTicks <- 0;
+    p
+}
+
+pub def sctpSetPeerMaxMessageSize(ep: SctpEndpoint, maxBytes: Int): Void =
+    if (maxBytes > 0) ep.peerMaxMessageSize <- maxBytes
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+def dummyOutChunk(): OutChunk =
+    OutChunk {
+        tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew(),
+        appMsgBytes: 0, isAppEnd: false, prMode: 0, prParam: 0, createdMs: 0,
+        sent: cell false, gapAcked: cell false, abandoned: cell false,
+        sentMs: cell 0, retries: cell 0, rtoMs: cell 300, missCount: cell 0,
+    }
+
+def dummyChannelMeta(): ChannelMeta =
+    ChannelMeta {
+        streamId: -1, generation: 0, label: "", protocol: "", unordered: false, prMode: 0, prParam: 0,
+        open: cell false, localResetSent: cell false, localResetAcked: cell false,
+        remoteResetDone: cell false, closeNotified: cell false,
+    }
+
+def queuePacket(ep: SctpEndpoint, vtag: Int, chunks: Bytes): Void = {
+    let pkt = buildSctpPacket(ep.localPort, ep.remotePort, vtag, chunks);
+    vecPush(@(ep.outPackets), pkt)
+}
+
+def findChannelMeta(ep: SctpEndpoint, streamId: Int): Option ChannelMeta = {
+    let n = vecLen(ep.channels);
+    let i = cell 0;
+    let found = cell None;
+    while (@i < n && match @found { Some(_) -> false, None -> true }) {
+        let cm = vecGetOr(ep.channels, @i, dummyChannelMeta());
+        if (cm.streamId == streamId) found <- Some(cm);
+        i <- @i + 1
+    };
+    @found
+}
+
+def upsertChannelMeta(
+    ep: SctpEndpoint,
+    streamId: Int,
+    label: String,
+    protocol: String,
+    unordered: Bool,
+    prMode: Int,
+    prParam: Int,
+): Void = {
+    let n = vecLen(ep.channels);
+    let i = cell 0;
+    let idx = cell -1;
+    while (@i < n && @idx < 0) {
+        let cm = vecGetOr(ep.channels, @i, dummyChannelMeta());
+        if (cm.streamId == streamId) idx <- @i;
+        i <- @i + 1
+    };
+    let gen = @(ep.nextChannelGen);
+    ep.nextChannelGen <- gen + 1;
+    let meta = ChannelMeta {
+        streamId: streamId,
+        generation: gen,
+        label: label,
+        protocol: protocol,
+        unordered: unordered,
+        prMode: prMode,
+        prParam: prParam,
+        open: cell true,
+        localResetSent: cell false,
+        localResetAcked: cell false,
+        remoteResetDone: cell false,
+        closeNotified: cell false,
+    };
+    if (@idx >= 0) vecSet(ep.channels, @idx, meta)
+    else vecPush(ep.channels, meta)
+}
+
+def nextTxStreamSsn(ep: SctpEndpoint, streamId: Int): Int = {
+    let n = vecLen(ep.txStreamSsns);
+    let i = cell 0;
+    let found = cell -1;
+    while (@i < n && @found < 0) {
+        let entry = vecGetOr(ep.txStreamSsns, @i, StreamSsn { streamId: -1, nextSsn: cell 0 });
+        if (entry.streamId == streamId) {
+            let cur = @(entry.nextSsn);
+            entry.nextSsn <- u16(cur + 1);
+            found <- cur
+        };
+        i <- @i + 1
+    };
+    if (@found >= 0) {
+        @found
+    } else {
+        vecPush(ep.txStreamSsns, StreamSsn { streamId: streamId, nextSsn: cell 1 });
+        0
+    }
+}
+
+def resetTxStreamSsn(ep: SctpEndpoint, streamId: Int): Void = {
+    let n = vecLen(ep.txStreamSsns);
+    let i = cell 0;
+    while (@i < n) {
+        let entry = vecGetOr(ep.txStreamSsns, @i, StreamSsn { streamId: -1, nextSsn: cell 0 });
+        if (entry.streamId == streamId) entry.nextSsn <- 0;
+        i <- @i + 1
+    }
+}
+
+def getOrCreateRxStream(ep: SctpEndpoint, streamId: Int): RxStreamState = {
+    let n = vecLen(ep.rxStreams);
+    let i = cell 0;
+    let found = cell None;
+    while (@i < n && match @found { Some(_) -> false, None -> true }) {
+        let st = vecGetOr(ep.rxStreams, @i, RxStreamState {
+            streamId: -1, nextExpectedSsn: cell 0, orderedChunks: cell vecNew(), unorderedChunks: cell vecNew(),
+        });
+        if (st.streamId == streamId) found <- Some(st);
+        i <- @i + 1
+    };
+    match @found {
+        Some(st) -> st,
+        None -> {
+            let st = RxStreamState {
+                streamId: streamId,
+                nextExpectedSsn: cell 0,
+                orderedChunks: cell vecNew(),
+                unorderedChunks: cell vecNew(),
+            };
+            vecPush(ep.rxStreams, st);
+            st
+        },
+    }
+}
+
+def recalcRxBufferedBytes(ep: SctpEndpoint): Void = {
+    let total = cell 0;
+    let chunks = cell 0;
+    let sn = vecLen(ep.rxStreams);
+    let si = cell 0;
+    while (@si < sn) {
+        let st = vecGetOr(ep.rxStreams, @si, RxStreamState {
+            streamId: -1, nextExpectedSsn: cell 0, orderedChunks: cell vecNew(), unorderedChunks: cell vecNew(),
+        });
+        let oc = @(st.orderedChunks);
+        let oi = cell 0;
+        while (@oi < vecLen(oc)) {
+            let c = vecGetOr(oc, @oi, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+            total <- @total + bytesLen(c.payload);
+            chunks <- @chunks + 1;
+            oi <- @oi + 1
+        };
+        let uc = @(st.unorderedChunks);
+        let ui = cell 0;
+        while (@ui < vecLen(uc)) {
+            let c = vecGetOr(uc, @ui, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+            total <- @total + bytesLen(c.payload);
+            chunks <- @chunks + 1;
+            ui <- @ui + 1
+        };
+        si <- @si + 1
+    };
+    ep.rxBufferedBytes <- @total;
+    ep.rxBufferedChunks <- @chunks
+}
+
+def recalcTxAccounting(ep: SctpEndpoint): Void = {
+    let q = @(ep.txQueue);
+    let n = vecLen(q);
+    let queued = cell 0;
+    let flight = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let item = vecGetOr(q, @i, dummyOutChunk());
+        let sz = bytesLen(item.payload);
+        queued <- @queued + sz;
+        if (@(item.sent) && !@(item.gapAcked) && !@(item.abandoned)) {
+            flight <- @flight + sz
+        };
+        i <- @i + 1
+    };
+    ep.txQueuedBytes <- @queued;
+    ep.flightBytes <- @flight
+}
+
+def buildDataChunkBytes(c: OutChunk): Bytes = {
+    let body = bytesNew();
+    pushU32Be(body, c.tsn);
+    pushU16Be(body, c.streamId);
+    pushU16Be(body, c.ssn);
+    pushU32Be(body, c.ppid);
+    bytesPushBytes(body, c.payload);
+    let chunks = bytesNew();
+    appendChunk(chunks, 0, c.flags, body);
+    chunks
+}
+
+// ---------------------------------------------------------------------------
+// State Cookie (HMAC-SHA1 authenticated + expiry), INIT & Capability Parsing
+// ---------------------------------------------------------------------------
+
+def parseInitCapabilities(pkt: Bytes, pStart: Int, pEnd: Int): (Bool, Bool) = {
+    let hasFwd = cell false;
+    let hasReconfig = cell false;
+    let pos = cell pStart;
+    while (@pos + 4 <= pEnd) {
+        let ptype = readU16Be(pkt, @pos);
+        let plen = readU16Be(pkt, @pos + 2);
+        if (plen < 4 || @pos + plen > pEnd) {
+            pos <- pEnd
+        } else {
+            if (ptype == 0xC000) {
+                hasFwd <- true
+            } else if (ptype == 0x8008) {
+                let k = cell (@pos + 4);
+                while (@k < @pos + plen) {
+                    let ext = bytesGet(pkt, @k) & 255;
+                    if (ext == 192) hasFwd <- true;
+                    if (ext == 130) hasReconfig <- true;
+                    k <- @k + 1
+                }
+            };
+            let padded = (plen + 3) & 0xFFFFFFFC;
+            pos <- @pos + padded
+        }
+    };
+    (@hasFwd, @hasReconfig)
+}
+
+def buildStateCookie(
+    ep: SctpEndpoint,
+    peerVtag: Int,
+    peerInitTsn: Int,
+    peerRwnd: Int,
+    srcPort: Int,
+    peerFwd: Bool,
+    peerReconf: Bool,
+    nowMs: Int,
+): Bytes = {
+    let capBits = (if (peerFwd) 1 else 0) | (if (peerReconf) 2 else 0);
+    let body = bytesNew();
+    pushU32Be(body, peerVtag);
+    pushU32Be(body, ep.myVtag);
+    pushU32Be(body, peerInitTsn);
+    pushU32Be(body, ep.myInitTsn);
+    pushU32Be(body, peerRwnd);
+    pushU16Be(body, srcPort);
+    pushU16Be(body, ep.localPort);
+    pushU64Be(body, nowMs);
+    pushU32Be(body, capBits);
+    let mac = hmacSha1(ep.cookieSecret, body);
+    bytesPushBytes(body, mac);
+    body // 36 + 20 = 56 bytes
+}
+
+def verifyStateCookie(
+    ep: SctpEndpoint,
+    cookie: Bytes,
+    srcPort: Int,
+    nowMs: Int,
+): Option (Int, Int, Int, Bool, Bool) =
+    if (bytesLen(cookie) != 56) {
+        None
+    } else {
+        let body = bytesSlice(cookie, 0, 36);
+        let mac = bytesSlice(cookie, 36, 56);
+        let expected = hmacSha1(ep.cookieSecret, body);
+        if (!bytesEqConstTime(expected, mac)) {
+            None
+        } else {
+            let cPeerVtag = readU32Be(body, 0);
+            let cMyVtag = readU32Be(body, 4);
+            let cPeerInitTsn = readU32Be(body, 8);
+            let cMyInitTsn = readU32Be(body, 12);
+            let cPeerRwnd = readU32Be(body, 16);
+            let cSrcPort = readU16Be(body, 20);
+            let cLocalPort = readU16Be(body, 22);
+            let createdMs = readU64Be(body, 24);
+            let capBits = readU32Be(body, 32);
+            let age = nowMs - createdMs;
+            if (cMyVtag != ep.myVtag || cMyInitTsn != ep.myInitTsn
+                || cSrcPort != srcPort || cLocalPort != ep.localPort
+                || cPeerVtag == 0 || age < 0 || age > cookieTtlMs()) {
+                None
+            } else {
+                Some((cPeerVtag, cPeerInitTsn, cPeerRwnd, (capBits & 1) != 0, (capBits & 2) != 0))
+            }
+        }
+    }
+
+def appendCommonInitParams(body: Bytes): Void = {
+    // 0xC000: Forward-TSN-Supported (RFC 3758)
+    pushU16Be(body, 0xC000);
+    pushU16Be(body, 4);
+    // 0x8008: Supported Extensions (RFC 5061): FORWARD-TSN (192) & RE-CONFIG (130)
+    pushU16Be(body, 0x8008);
+    pushU16Be(body, 6);
+    bytesPushByte(body, 192);
+    bytesPushByte(body, 130);
+    bytesPushByte(body, 0);
+    bytesPushByte(body, 0)
+}
+
+def buildInitChunkPacket(ep: SctpEndpoint): Bytes = {
+    let initBody = bytesNew();
+    pushU32Be(initBody, ep.myVtag);
+    pushU32Be(initBody, localRwndBytes());
+    pushU16Be(initBody, 1024);
+    pushU16Be(initBody, 1024);
+    pushU32Be(initBody, ep.myInitTsn);
+    appendCommonInitParams(initBody);
+    let chunks = bytesNew();
+    appendChunk(chunks, 1, 0, initBody);
+    buildSctpPacket(ep.localPort, ep.remotePort, 0, chunks)
+}
+
+/// Actively initiate an SCTP association by sending `INIT` (supports both DTLS roles & simultaneous open).
+pub def sctpSendInit(ep: SctpEndpoint, nowMs: Int): Void =
+    if (!@(ep.closed) && @(ep.assocState) == stateClosed()) {
+        ep.assocState <- stateCookieWait();
+        ep.hsSentMs <- nowMs;
+        ep.hsRetries <- 0;
+        vecPush(@(ep.outPackets), buildInitChunkPacket(ep))
+    }
+
+def sendShutdownChunk(ep: SctpEndpoint, nowMs: Int): Void = {
+    let body = bytesNew();
+    pushU32Be(body, @(ep.peerCumTsn));
+    let chunks = bytesNew();
+    appendChunk(chunks, 7, 0, body);
+    queuePacket(ep, @(ep.peerVtag), chunks);
+    ep.assocState <- stateShutdownSent();
+    ep.shutdownSentMs <- nowMs;
+    ep.shutdownRetries <- 0;
+    ep.shutdownRtoMs <- @(ep.baseRtoMs)
+}
+
+def sendShutdownAckChunk(ep: SctpEndpoint, nowMs: Int): Void = {
+    let chunks = bytesNew();
+    appendChunk(chunks, 8, 0, bytesNew());
+    queuePacket(ep, @(ep.peerVtag), chunks);
+    ep.assocState <- stateShutdownAckSent();
+    ep.shutdownSentMs <- nowMs;
+    ep.shutdownRetries <- 0;
+    ep.shutdownRtoMs <- @(ep.baseRtoMs)
+}
+
+def maybeTransitionShutdownPending(ep: SctpEndpoint, nowMs: Int): Void =
+    if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
+        if (@(ep.assocState) == stateShutdownPending()) {
+            sendShutdownChunk(ep, nowMs)
+        } else if (@(ep.assocState) == stateShutdownReceived()) {
+            sendShutdownAckChunk(ep, nowMs)
+        }
+    }
+
+/// Coordinate an upper-layer pre-admitted transmit queue with RFC 9260 §9.2 shutdown draining.
+/// While `pending` is `true`, SCTP stays in `SHUTDOWN-PENDING` / `SHUTDOWN-RECEIVED` instead of
+/// prematurely sending `SHUTDOWN` / `SHUTDOWN-ACK`. Once `pending` flips to `false`, any pending
+/// transition completes immediately if SCTP's own transmit queue is already empty.
+pub def sctpSetUpperTxPending(ep: SctpEndpoint, pending: Bool, nowMs: Int): Void = {
+    ep.upperTxDrained <- !pending;
+    if (!pending) {
+        maybeTransitionShutdownPending(ep, nowMs)
+    }
+}
+
+/// Gracefully initiate RFC 9260 §9.2 association shutdown:
+/// enters `SHUTDOWN-PENDING` to drain all queued reliable data before sending `SHUTDOWN`,
+/// then completes `SHUTDOWN-ACK` -> `SHUTDOWN-COMPLETE` before closing.
+pub def sctpShutdown(ep: SctpEndpoint, nowMs: Int): Void =
+    if (!@(ep.closed)) {
+        let st = @(ep.assocState);
+        if (st == stateEstablished()) {
+            if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
+                sendShutdownChunk(ep, nowMs)
+            } else {
+                ep.assocState <- stateShutdownPending()
+            }
+        } else if (st == stateShutdownPending() || st == stateShutdownSent()
+            || st == stateShutdownReceived() || st == stateShutdownAckSent()) {
+            ()
+        } else {
+            if (@(ep.peerVtag) != 0) {
+                let chunks = bytesNew();
+                appendChunk(chunks, 6, 0, bytesNew());
+                queuePacket(ep, @(ep.peerVtag), chunks)
+            };
+            ep.assocState <- stateShutdownComplete();
+            ep.closed <- true
+        }
+    }
+
+// ---------------------------------------------------------------------------
+// RFC 6525 RE-CONFIG (Chunk Type 130) — Loss-resilient per-stream close
+// ---------------------------------------------------------------------------
+
+def sendReconfigOutgoingReset(ep: SctpEndpoint, streamId: Int, channelGen: Int, nowMs: Int): Void =
+    if (!@(ep.closed) && @(ep.assocState) == stateEstablished() && @(ep.peerSupportsReconfig)) {
+        let reqSeq = @(ep.myReconfigSeq);
+        ep.myReconfigSeq <- u32(reqSeq + 1);
+        let respSeq = @(ep.peerReconfigSeq);
+        let lastTsn = u32(@(ep.nextTsn) - 1);
+
+        let body = bytesNew();
+        // Parameter Type 13 (Outgoing SSN Reset Request), Length = 16 + 2 = 18 (+ 2 pad)
+        pushU16Be(body, 13);
+        pushU16Be(body, 18);
+        pushU32Be(body, reqSeq);
+        pushU32Be(body, respSeq);
+        pushU32Be(body, lastTsn);
+        pushU16Be(body, u16(streamId));
+        bytesPushByte(body, 0);
+        bytesPushByte(body, 0);
+
+        vecPush(@(ep.pendingReconfigs), PendingReconfig {
+            reqSeq: reqSeq,
+            streamId: streamId,
+            channelGen: channelGen,
+            body: body,
+            sentMs: cell nowMs,
+            retries: cell 0,
+            rtoMs: cell @(ep.baseRtoMs),
+        });
+        let chunks = bytesNew();
+        appendChunk(chunks, 130, 0, body);
+        queuePacket(ep, @(ep.peerVtag), chunks)
+    }
+
+def sendReconfigResponse(ep: SctpEndpoint, respSeq: Int, result: Int): Void = {
+    let body = bytesNew();
+    pushU16Be(body, 16); // Re-configuration Response Parameter
+    pushU16Be(body, 12);
+    pushU32Be(body, respSeq);
+    pushU32Be(body, result);
+    let chunks = bytesNew();
+    appendChunk(chunks, 130, 0, body);
+    queuePacket(ep, @(ep.peerVtag), chunks)
+}
+
+def markLocalResetSent(ep: SctpEndpoint, streamId: Int): ChannelMeta =
+    match findChannelMeta(ep, streamId) {
+        Some(cm) -> {
+            cm.open <- false;
+            cm.localResetSent <- true;
+            cm
+        },
+        None -> {
+            let gen = @(ep.nextChannelGen);
+            ep.nextChannelGen <- gen + 1;
+            let cm = ChannelMeta {
+                streamId: streamId,
+                generation: gen,
+                label: "",
+                protocol: "",
+                unordered: false,
+                prMode: 0,
+                prParam: 0,
+                open: cell false,
+                localResetSent: cell true,
+                localResetAcked: cell false,
+                remoteResetDone: cell false,
+                closeNotified: cell false,
+            };
+            vecPush(ep.channels, cm);
+            cm
+        },
+    }
+
+/// Reset ONLY `streamId` via RFC 6525 `RE-CONFIG` (Outgoing SSN Reset) with retransmission tracking.
+pub def sctpResetOutgoingStream(ep: SctpEndpoint, streamId: Int, nowMs: Int): Result Void String =
+    if (@(ep.closed) || @(ep.assocState) != stateEstablished()) {
+        Err("SCTP association not established")
+    } else if (!@(ep.peerSupportsReconfig)) {
+        Err("peer did not negotiate RFC 6525 RE-CONFIG support")
+    } else {
+        let cm = markLocalResetSent(ep, streamId);
+        resetTxStreamSsn(ep, streamId);
+        sendReconfigOutgoingReset(ep, streamId, cm.generation, nowMs);
+        Ok(())
+    }
+
+def resetRxStreamState(ep: SctpEndpoint, streamId: Int): Void = {
+    let st = getOrCreateRxStream(ep, streamId);
+    st.nextExpectedSsn <- 0;
+    st.orderedChunks <- vecNew();
+    st.unorderedChunks <- vecNew();
+    recalcRxBufferedBytes(ep)
+}
+
+// RFC 6525 §5 + RFC 8831 §6.7: report close ONLY after BOTH peer reset is done AND our outgoing reset is ACKed.
+def maybeEmitChannelClosed(cm: ChannelMeta, events: Vec SctpEvent): Void =
+    if (@(cm.remoteResetDone) && @(cm.localResetAcked) && !@(cm.closeNotified)) {
+        cm.closeNotified <- true;
+        vecPush(events, SctpChannelClosed(cm.streamId))
+    }
+
+def executePeerOutgoingReset(ep: SctpEndpoint, sids: Vec Int, events: Vec SctpEvent, nowMs: Int): Void = {
+    let sCount = vecLen(sids);
+    if (sCount == 0) {
+        let cn = vecLen(ep.channels);
+        let ci = cell 0;
+        while (@ci < cn) {
+            let cm = vecGetOr(ep.channels, @ci, dummyChannelMeta());
+            if (@(cm.open) || !@(cm.remoteResetDone)) {
+                cm.open <- false;
+                cm.remoteResetDone <- true;
+                resetRxStreamState(ep, cm.streamId);
+                if (!@(cm.localResetSent)) {
+                    cm.localResetSent <- true;
+                    resetTxStreamSsn(ep, cm.streamId);
+                    if (@(ep.peerSupportsReconfig)) {
+                        sendReconfigOutgoingReset(ep, cm.streamId, cm.generation, nowMs)
+                    } else {
+                        cm.localResetAcked <- true
+                    }
+                };
+                maybeEmitChannelClosed(cm, events)
+            };
+            ci <- @ci + 1
+        }
+    } else {
+        let si = cell 0;
+        while (@si < sCount) {
+            let sid = vecGetOr(sids, @si, 0);
+            resetRxStreamState(ep, sid);
+            let cm = match findChannelMeta(ep, sid) {
+                Some(c) -> c,
+                None -> {
+                    let gen = @(ep.nextChannelGen);
+                    ep.nextChannelGen <- gen + 1;
+                    let c = ChannelMeta {
+                        streamId: sid, generation: gen, label: "", protocol: "", unordered: false, prMode: 0, prParam: 0,
+                        open: cell false, localResetSent: cell false, localResetAcked: cell false,
+                        remoteResetDone: cell false, closeNotified: cell false,
+                    };
+                    vecPush(ep.channels, c);
+                    c
+                },
+            };
+            cm.open <- false;
+            cm.remoteResetDone <- true;
+            if (!@(cm.localResetSent)) {
+                cm.localResetSent <- true;
+                resetTxStreamSsn(ep, sid);
+                if (@(ep.peerSupportsReconfig)) {
+                    sendReconfigOutgoingReset(ep, sid, cm.generation, nowMs)
+                } else {
+                    cm.localResetAcked <- true
+                }
+            };
+            maybeEmitChannelClosed(cm, events);
+            si <- @si + 1
+        }
+    }
+}
+
+def processDeferredPeerResets(ep: SctpEndpoint, events: Vec SctpEvent, nowMs: Int): Void = {
+    let cur = @(ep.deferredPeerResets);
+    let n = vecLen(cur);
+    if (n > 0) {
+        let keep: Vec DeferredPeerReset = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            let dr = vecGetOr(cur, @i, DeferredPeerReset { reqSeq: 0, senderLastTsn: 0, sids: vecNew() });
+            if (tsnDiff(dr.senderLastTsn, @(ep.peerCumTsn)) <= 0) {
+                executePeerOutgoingReset(ep, dr.sids, events, nowMs);
+                sendReconfigResponse(ep, dr.reqSeq, 1)
+            } else {
+                vecPush(keep, dr)
+            };
+            i <- @i + 1
+        };
+        ep.deferredPeerResets <- keep
+    }
+}
+
+def handleReconfigChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, events: Vec SctpEvent, nowMs: Int): Void = {
+    let end = bStart + bLen;
+    let pos = cell bStart;
+    while (@pos + 4 <= end) {
+        let ptype = readU16Be(pkt, @pos);
+        let plen = readU16Be(pkt, @pos + 2);
+        if (plen < 4 || @pos + plen > end) {
+            pos <- end
+        } else {
+            if (ptype == 13 && plen >= 16) {
+                // Outgoing SSN Reset Request from peer (RFC 6525 §5.2.1 & §5.2.2):
+                // Strictly validate against expected 32-bit sequence number so delayed old requests NEVER affect reused SIDs!
+                let reqSeq = readU32Be(pkt, @pos + 4);
+                let senderLastTsn = readU32Be(pkt, @pos + 12);
+                if (@(ep.hasPeerReconfigSeq) && reqSeq == @(ep.peerReconfigSeq)) {
+                    // Exact retransmission of the last processed request: replay response without mutating stream state
+                    let stillDeferred = {
+                        let dcur = @(ep.deferredPeerResets);
+                        let di = cell 0;
+                        let hit = cell false;
+                        while (@di < vecLen(dcur) && !@hit) {
+                            let dr = vecGetOr(dcur, @di, DeferredPeerReset { reqSeq: -1, senderLastTsn: 0, sids: vecNew() });
+                            if (dr.reqSeq == reqSeq) hit <- true;
+                            di <- @di + 1
+                        };
+                        @hit
+                    };
+                    sendReconfigResponse(ep, reqSeq, if (stillDeferred) 6 else 1)
+                } else if (reqSeq == @(ep.expectedPeerReconfigSeq)) {
+                    ep.peerReconfigSeq <- reqSeq;
+                    ep.expectedPeerReconfigSeq <- u32(reqSeq + 1);
+                    ep.hasPeerReconfigSeq <- true;
+                    let sCount = (plen - 16) / 2;
+                    let sids: Vec Int = vecNew();
+                    let si = cell 0;
+                    while (@si < sCount) {
+                        vecPush(sids, readU16Be(pkt, @pos + 16 + @si * 2));
+                        si <- @si + 1
+                    };
+                    if (@(ep.peerTsnInit) && tsnDiff(senderLastTsn, @(ep.peerCumTsn)) > 0) {
+                        vecPush(@(ep.deferredPeerResets), DeferredPeerReset {
+                            reqSeq: reqSeq, senderLastTsn: senderLastTsn, sids: sids,
+                        });
+                        sendReconfigResponse(ep, reqSeq, 6) // In Progress
+                    } else {
+                        executePeerOutgoingReset(ep, sids, events, nowMs);
+                        sendReconfigResponse(ep, reqSeq, 1) // Success - Performed
+                    }
+                } else {
+                    // Stale delayed older request or out-of-window sequence number: NEVER mutate any stream!
+                    sendReconfigResponse(ep, reqSeq, 5) // Error - Bad Sequence Number
+                }
+            } else if (ptype == 14 && plen >= 8) {
+                let reqSeq = readU32Be(pkt, @pos + 4);
+                if (@(ep.hasPeerReconfigSeq) && reqSeq == @(ep.peerReconfigSeq)) {
+                    sendReconfigResponse(ep, reqSeq, 1)
+                } else if (reqSeq == @(ep.expectedPeerReconfigSeq)) {
+                    ep.peerReconfigSeq <- reqSeq;
+                    ep.expectedPeerReconfigSeq <- u32(reqSeq + 1);
+                    ep.hasPeerReconfigSeq <- true;
+                    let sCount = (plen - 8) / 2;
+                    let si = cell 0;
+                    while (@si < sCount) {
+                        let sid = readU16Be(pkt, @pos + 8 + @si * 2);
+                        let cm = markLocalResetSent(ep, sid);
+                        resetTxStreamSsn(ep, sid);
+                        sendReconfigOutgoingReset(ep, sid, cm.generation, nowMs);
+                        si <- @si + 1
+                    };
+                    sendReconfigResponse(ep, reqSeq, 1)
+                } else {
+                    sendReconfigResponse(ep, reqSeq, 5) // Error - Bad Sequence Number
+                }
+            } else if (ptype == 16 && plen >= 12) {
+                // Re-configuration Response: match reqSeq & channel generation so stale responses never affect reused SIDs
+                let respSeq = readU32Be(pkt, @pos + 4);
+                let result = readU32Be(pkt, @pos + 8);
+                if (result == 0 || result == 1) {
+                    let cur = @(ep.pendingReconfigs);
+                    let keep: Vec PendingReconfig = vecNew();
+                    let pi = cell 0;
+                    while (@pi < vecLen(cur)) {
+                        let pr = vecGetOr(cur, @pi, PendingReconfig {
+                            reqSeq: -1, streamId: -1, channelGen: -1, body: bytesNew(),
+                            sentMs: cell 0, retries: cell 0, rtoMs: cell 300,
+                        });
+                        if (pr.reqSeq == respSeq) {
+                            match findChannelMeta(ep, pr.streamId) {
+                                Some(cm) if (cm.generation == pr.channelGen) -> {
+                                    cm.localResetAcked <- true;
+                                    maybeEmitChannelClosed(cm, events)
+                                },
+                                _ -> (),
+                            }
+                        } else {
+                            vecPush(keep, pr)
+                        };
+                        pi <- @pi + 1
+                    };
+                    ep.pendingReconfigs <- keep
+                }
+            };
+            let padded = (plen + 3) & 0xFFFFFFFC;
+            pos <- @pos + padded
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TX windowing, PR-SCTP abandonment, FORWARD-TSN & SACK handling
+// ---------------------------------------------------------------------------
+
+def markMessageAbandoned(q: Vec OutChunk, target: OutChunk): Void = {
+    let isUnordered = (target.flags & 4) != 0;
+    if (isUnordered) {
+        target.abandoned <- true
+    } else {
+        let n = vecLen(q);
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(q, @i, target);
+            if (item.streamId == target.streamId && item.ssn == target.ssn && (item.flags & 4) == 0) {
+                item.abandoned <- true
+            };
+            i <- @i + 1
+        }
+    }
+}
+
+def isPrBudgetExhausted(item: OutChunk, nowMs: Int, forRetransmit: Bool): Bool =
+    if (item.prMode == 2) {
+        (nowMs - item.createdMs) > item.prParam
+    } else if (item.prMode == 1 && forRetransmit) {
+        @(item.retries) >= item.prParam
+    } else {
+        false
+    }
+
+def buildForwardTsnChunkPacket(ep: SctpEndpoint): Void =
+    if (@(ep.hasFwdTsn) && @(ep.peerSupportsForwardTsn)) {
+        let body = bytesNew();
+        pushU32Be(body, @(ep.fwdCumTsn));
+        let sids = @(ep.fwdStreamSids);
+        let ssns = @(ep.fwdStreamSsns);
+        let pn = vecLen(sids);
+        let pi = cell 0;
+        while (@pi < pn) {
+            pushU16Be(body, vecGetOr(sids, @pi, 0));
+            pushU16Be(body, vecGetOr(ssns, @pi, 0));
+            pi <- @pi + 1
+        };
+        let chunks = bytesNew();
+        appendChunk(chunks, 192, 0, body);
+        queuePacket(ep, @(ep.peerVtag), chunks)
+    }
+
+def recordAbandonedStreamPair(sids: Vec Int, ssns: Vec Int, sid: Int, ssn: Int): Void = {
+    let m = vecLen(sids);
+    let k = cell 0;
+    let foundIdx = cell -1;
+    while (@k < m && @foundIdx < 0) {
+        if (vecGetOr(sids, @k, -1) == sid) foundIdx <- @k;
+        k <- @k + 1
+    };
+    if (@foundIdx >= 0) {
+        if (ssnDiff(ssn, vecGetOr(ssns, @foundIdx, 0)) > 0) {
+            vecSet(ssns, @foundIdx, ssn)
+        }
+    } else {
+        vecPush(sids, sid);
+        vecPush(ssns, ssn)
+    }
+}
+
+def recordSentOrFwdTsn(ep: SctpEndpoint, tsn: Int): Void =
+    if (!@(ep.hasSentOrFwd) || tsnDiff(tsn, @(ep.highestSentOrFwdTsn)) > 0) {
+        ep.hasSentOrFwd <- true;
+        ep.highestSentOrFwdTsn <- tsn
+    }
+
+def sweepAbandonedAndEmitForwardTsn(ep: SctpEndpoint, nowMs: Int): Void =
+    if (!@(ep.peerSupportsForwardTsn)) {
+        // Peer did not negotiate RFC 3758 FORWARD-TSN: never abandon into a state waiting for impossible ACK.
+        ()
+    } else {
+        let q = @(ep.txQueue);
+        let n = vecLen(q);
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(q, @i, dummyOutChunk());
+            if (!@(item.abandoned) && !@(item.gapAcked)) {
+                let timedExpired = item.prMode == 2 && (nowMs - item.createdMs) > item.prParam;
+                let rexmitExpired = item.prMode == 1 && @(item.sent)
+                    && @(item.retries) >= item.prParam
+                    && (nowMs - @(item.sentMs) >= @(item.rtoMs));
+                if (timedExpired || rexmitExpired) markMessageAbandoned(q, item)
+            };
+            i <- @i + 1
+        };
+
+        // Advance past contiguous abandoned prefix of txQueue and persist/emit FORWARD-TSN
+        let keep: Vec OutChunk = vecNew();
+        let advancing = cell true;
+        let newCum = cell @(ep.fwdCumTsn);
+        let hasAdvanced = cell false;
+        let abSids = @(ep.fwdStreamSids);
+        let abSsns = @(ep.fwdStreamSsns);
+        let j = cell 0;
+        while (@j < n) {
+            let item = vecGetOr(q, @j, dummyOutChunk());
+            if (@advancing && @(item.abandoned)) {
+                newCum <- item.tsn;
+                hasAdvanced <- true;
+                recordSentOrFwdTsn(ep, item.tsn);
+                if (item.isAppEnd) {
+                    ep.ackedAppMsgs <- @(ep.ackedAppMsgs) + 1;
+                    ep.ackedAppBytes <- @(ep.ackedAppBytes) + item.appMsgBytes
+                };
+                if ((item.flags & 4) == 0) {
+                    recordAbandonedStreamPair(abSids, abSsns, item.streamId, item.ssn)
+                }
+            } else {
+                advancing <- false;
+                vecPush(keep, item)
+            };
+            j <- @j + 1
+        };
+        if (@hasAdvanced) {
+            ep.txQueue <- keep;
+            recalcTxAccounting(ep);
+            ep.hasFwdTsn <- true;
+            ep.fwdCumTsn <- @newCum;
+            ep.fwdStreamSids <- abSids;
+            ep.fwdStreamSsns <- abSsns;
+            ep.fwdSentMs <- nowMs;
+            ep.fwdRetries <- 0;
+            ep.fwdRtoMs <- @(ep.baseRtoMs);
+            buildForwardTsnChunkPacket(ep)
+        }
+    }
+
+def pumpTxWindow(ep: SctpEndpoint, nowMs: Int): Void = {
+    let st = @(ep.assocState);
+    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownReceived())) {
+        // Never transmit already-expired timed PR-SCTP chunks
+        sweepAbandonedAndEmitForwardTsn(ep, nowMs);
+        let cw = @(ep.cwnd);
+        let rw = @(ep.peerRwnd);
+        let effWin = if (cw < rw) cw else rw;
+        let q = @(ep.txQueue);
+        let n = vecLen(q);
+        let i = cell 0;
+        let sentBurst = cell 0;
+        while (@i < n && @sentBurst < 16) {
+            let item = vecGetOr(q, @i, dummyOutChunk());
+            if (!@(item.sent) && !@(item.abandoned)) {
+                let sz = bytesLen(item.payload);
+                // RFC 4960 §6.1: allow strictly 1 zero-window probe when flightBytes == 0; otherwise enforce effWin.
+                if (@(ep.flightBytes) == 0 || @(ep.flightBytes) + sz <= effWin) {
+                    item.sent <- true;
+                    item.sentMs <- nowMs;
+                    recordSentOrFwdTsn(ep, item.tsn);
+                    ep.flightBytes <- @(ep.flightBytes) + sz;
+                    queuePacket(ep, @(ep.peerVtag), buildDataChunkBytes(item));
+                    sentBurst <- @sentBurst + 1
+                } else {
+                    i <- n
+                }
+            };
+            i <- @i + 1
+        }
+    }
+}
+
+def enqueueSctpAppMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String = {
+    let total = bytesLen(payload);
+    if (total > @(ep.peerMaxMessageSize)) {
+        Err("SCTP message exceeds peer max-message-size")
+    } else if (@(ep.txQueuedBytes) + total > maxTxQueueBytes()) {
+        Err("SCTP transmit queue full")
+    } else {
+        let isDcep = ppid == ppidDcep();
+        let (unordered, prMode, prParam) = if (isDcep) {
+            (false, 0, 0)
+        } else {
+            match findChannelMeta(ep, streamId) {
+                Some(cm) -> (cm.unordered, cm.prMode, cm.prParam),
+                None -> (false, 0, 0),
+            }
+        };
+        let ssn = if (unordered) 0 else nextTxStreamSsn(ep, streamId);
+        let maxFrag = maxFragBytes();
+        let effPpid = if (total == 0 && ppid == ppidBinary()) ppidBinaryEmpty()
+            else if (total == 0 && ppid == ppidString()) ppidStringEmpty()
+            else ppid;
+        let effPayload = if (total == 0) {
+            let z = bytesNew();
+            bytesPushByte(z, 0);
+            z
+        } else payload;
+        let plen = bytesLen(effPayload);
+        let uFlag = if (unordered) 4 else 0;
+        let off = cell 0;
+        let first = cell true;
+        while (@off < plen) {
+            let end = if (@off + maxFrag < plen) @off + maxFrag else plen;
+            let last = end >= plen;
+            let flags = uFlag | (if (@first) 2 else 0) | (if (last) 1 else 0);
+            let tsn = @(ep.nextTsn);
+            ep.nextTsn <- u32(tsn + 1);
+            let seg = bytesSlice(effPayload, @off, end);
+            let chunk = OutChunk {
+                tsn: tsn,
+                streamId: streamId,
+                ssn: ssn,
+                ppid: effPpid,
+                flags: flags,
+                payload: seg,
+                appMsgBytes: if (last && !isDcep) total else 0,
+                isAppEnd: last && !isDcep,
+                prMode: prMode,
+                prParam: prParam,
+                createdMs: nowMs,
+                sent: cell false,
+                gapAcked: cell false,
+                abandoned: cell false,
+                sentMs: cell 0,
+                retries: cell 0,
+                rtoMs: cell @(ep.baseRtoMs),
+                missCount: cell 0,
+            };
+            vecPush(@(ep.txQueue), chunk);
+            ep.txQueuedBytes <- @(ep.txQueuedBytes) + bytesLen(seg);
+            first <- false;
+            off <- end
+        };
+        pumpTxWindow(ep, nowMs);
+        Ok(())
+    }
+}
+
+/// Queue a message on `streamId` with `ppid`, honoring per-channel DCEP ordering/reliability,
+/// `peerMaxMessageSize`, and bounded transmit queue backpressure.
+pub def sctpSendMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String =
+    if (@(ep.closed) || @(ep.assocState) != stateEstablished()) {
+        Err("SCTP association not established")
+    } else {
+        enqueueSctpAppMessage(ep, streamId, ppid, payload, nowMs)
+    }
+
+/// Drain a message that was ALREADY admitted by the upper layer prior to a shutdown boundary
+/// (allowed in `ESTABLISHED`, `SHUTDOWN-PENDING`, and `SHUTDOWN-RECEIVED`).
+pub def sctpEnqueuePreAdmitted(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Result Void String = {
+    let st = @(ep.assocState);
+    if (@(ep.closed) || (st != stateEstablished() && st != stateShutdownPending() && st != stateShutdownReceived())) {
+        Err("SCTP association not accepting pre-admitted drain")
+    } else {
+        enqueueSctpAppMessage(ep, streamId, ppid, payload, nowMs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SACK generation (with Gap Ack Blocks + Duplicate TSNs) & SACK handling
+// ---------------------------------------------------------------------------
+
+def sendSack(ep: SctpEndpoint): Void = {
+    let st = @(ep.assocState);
+    if (!@(ep.closed) && (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownSent() || st == stateShutdownReceived())) {
+        let cum = @(ep.peerCumTsn);
+        let seen = @(ep.rxSeenTsns);
+        let sn = vecLen(seen);
+        let gapStarts: Vec Int = vecNew();
+        let gapEnds: Vec Int = vecNew();
+        let i = cell 0;
+        while (@i < sn && vecLen(gapStarts) < 32) {
+            let t = vecGetOr(seen, @i, cum);
+            let off = tsnDiff(t, cum);
+            if (off > 0 && off <= 65535) {
+                let gn = vecLen(gapStarts);
+                if (gn > 0 && vecGetOr(gapEnds, gn - 1, -1) + 1 == off) {
+                    vecSet(gapEnds, gn - 1, off)
+                } else {
+                    vecPush(gapStarts, off);
+                    vecPush(gapEnds, off)
+                }
+            };
+            i <- @i + 1
+        };
+
+        let dups = @(ep.dupTsns);
+        let numGaps = vecLen(gapStarts);
+        let numDups = vecLen(dups);
+        let rwnd = {
+            let rem = localRwndBytes() - @(ep.rxBufferedBytes);
+            if (rem < 0) 0 else rem
+        };
+
+        let body = bytesNew();
+        pushU32Be(body, cum);
+        pushU32Be(body, rwnd);
+        pushU16Be(body, numGaps);
+        pushU16Be(body, numDups);
+        let gi = cell 0;
+        while (@gi < numGaps) {
+            pushU16Be(body, vecGetOr(gapStarts, @gi, 0));
+            pushU16Be(body, vecGetOr(gapEnds, @gi, 0));
+            gi <- @gi + 1
+        };
+        let di = cell 0;
+        while (@di < numDups) {
+            pushU32Be(body, vecGetOr(dups, @di, 0));
+            di <- @di + 1
+        };
+        ep.dupTsns <- vecNew();
+
+        let chunks = bytesNew();
+        appendChunk(chunks, 3, 0, body);
+        queuePacket(ep, @(ep.peerVtag), chunks)
+    }
+}
+
+def isTsnInGapBlocks(tsn: Int, cumAck: Int, gapStarts: Vec Int, gapEnds: Vec Int): Bool = {
+    let off = tsnDiff(tsn, cumAck);
+    if (off <= 0) {
+        false
+    } else {
+        let n = vecLen(gapStarts);
+        let i = cell 0;
+        let hit = cell false;
+        while (@i < n && !@hit) {
+            let s = vecGetOr(gapStarts, @i, 0);
+            let e = vecGetOr(gapEnds, @i, 0);
+            if (off >= s && off <= e) hit <- true;
+            i <- @i + 1
+        };
+        @hit
+    }
+}
+
+// Apply cumulative TSN acknowledgement carried by an incoming SHUTDOWN (7) chunk (RFC 9260 §9.2).
+def applyCumAckOnly(ep: SctpEndpoint, cumAck: Int, nowMs: Int): Void = {
+    let upperBoundOk = if (@(ep.hasSentOrFwd)) {
+        tsnDiff(cumAck, @(ep.highestSentOrFwdTsn)) <= 0
+    } else {
+        cumAck == @(ep.lastPeerCumAck)
+    };
+    if (upperBoundOk && tsnDiff(cumAck, @(ep.lastPeerCumAck)) >= 0) {
+        let advanced = tsnDiff(cumAck, @(ep.lastPeerCumAck));
+        if (advanced > 0) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + advanced
+        };
+        ep.lastPeerCumAck <- cumAck;
+        if (@(ep.hasFwdTsn) && tsnDiff(cumAck, @(ep.fwdCumTsn)) >= 0) {
+            ep.hasFwdTsn <- false;
+            ep.fwdStreamSids <- vecNew();
+            ep.fwdStreamSsns <- vecNew()
+        };
+        let cur = @(ep.txQueue);
+        let n = vecLen(cur);
+        let keep: Vec OutChunk = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(cur, @i, dummyOutChunk());
+            if (tsnDiff(item.tsn, cumAck) <= 0) {
+                if (item.isAppEnd) {
+                    ep.ackedAppMsgs <- @(ep.ackedAppMsgs) + 1;
+                    ep.ackedAppBytes <- @(ep.ackedAppBytes) + item.appMsgBytes
+                }
+            } else {
+                vecPush(keep, item)
+            };
+            i <- @i + 1
+        };
+        ep.txQueue <- keep;
+        recalcTxAccounting(ep);
+        pumpTxWindow(ep, nowMs)
+    }
+}
+
+def handleSackChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, nowMs: Int): Void = {
+    let cumAck = readU32Be(pkt, bStart);
+    let peerARwnd = readU32Be(pkt, bStart + 4);
+    let numGaps = readU16Be(pkt, bStart + 8);
+
+    // RFC 4960 §6.2.1: ignore SACKs claiming to ACK unsent/unforwarded TSNs or moving backwards.
+    let upperBoundOk = if (@(ep.hasSentOrFwd)) {
+        tsnDiff(cumAck, @(ep.highestSentOrFwdTsn)) <= 0
+    } else {
+        cumAck == @(ep.lastPeerCumAck)
+    };
+    if (!upperBoundOk || tsnDiff(cumAck, @(ep.lastPeerCumAck)) < 0) {
+        ()
+    } else {
+        let advanced = tsnDiff(cumAck, @(ep.lastPeerCumAck));
+        if (advanced > 0) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + advanced
+        };
+        ep.lastPeerCumAck <- cumAck;
+        ep.peerRwnd <- peerARwnd;
+
+        // Clear persistent FORWARD-TSN state once peer cumulatively acknowledges >= fwdCumTsn.
+        if (@(ep.hasFwdTsn) && tsnDiff(cumAck, @(ep.fwdCumTsn)) >= 0) {
+            ep.hasFwdTsn <- false;
+            ep.fwdStreamSids <- vecNew();
+            ep.fwdStreamSsns <- vecNew()
+        };
+
+        let gapStarts: Vec Int = vecNew();
+        let gapEnds: Vec Int = vecNew();
+        let maxGapOff = cell 0;
+        let gi = cell 0;
+        while (@gi < numGaps && 12 + (@gi + 1) * 4 <= bLen) {
+            let gs = readU16Be(pkt, bStart + 12 + @gi * 4);
+            let ge = readU16Be(pkt, bStart + 12 + @gi * 4 + 2);
+            let gapEndTsn = u32(cumAck + ge);
+            if (gs > 0 && ge >= gs && @(ep.hasSentOrFwd) && tsnDiff(gapEndTsn, @(ep.highestSentOrFwdTsn)) <= 0) {
+                vecPush(gapStarts, gs);
+                vecPush(gapEnds, ge);
+                if (ge > @maxGapOff) maxGapOff <- ge
+            };
+            gi <- @gi + 1
+        };
+
+        let cur = @(ep.txQueue);
+        let n = vecLen(cur);
+        let keep: Vec OutChunk = vecNew();
+        let ackedBytes = cell 0;
+        let fastRetransmits = cell 0;
+        let abandonedAny = cell false;
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(cur, @i, dummyOutChunk());
+            let diff = tsnDiff(item.tsn, cumAck);
+            if (diff <= 0) {
+                ackedBytes <- @ackedBytes + bytesLen(item.payload);
+                if (item.isAppEnd) {
+                    ep.ackedAppMsgs <- @(ep.ackedAppMsgs) + 1;
+                    ep.ackedAppBytes <- @(ep.ackedAppBytes) + item.appMsgBytes
+                }
+            } else {
+                // RFC 4960 §7.2.4: clear previous gapAcked so peer Gap ACK reneging is honored!
+                if (isTsnInGapBlocks(item.tsn, cumAck, gapStarts, gapEnds)) {
+                    item.gapAcked <- true
+                } else {
+                    item.gapAcked <- false;
+                    if (@maxGapOff > 0 && diff < @maxGapOff && @(item.sent) && !@(item.abandoned)) {
+                        item.missCount <- @(item.missCount) + 1;
+                        if (@(item.missCount) == 3 && @fastRetransmits < 4) {
+                            if (@(ep.peerSupportsForwardTsn) && isPrBudgetExhausted(item, nowMs, true)) {
+                                markMessageAbandoned(cur, item);
+                                abandonedAny <- true
+                            } else {
+                                item.sentMs <- nowMs;
+                                item.retries <- @(item.retries) + 1;
+                                queuePacket(ep, @(ep.peerVtag), buildDataChunkBytes(item));
+                                fastRetransmits <- @fastRetransmits + 1
+                            }
+                        }
+                    }
+                };
+                vecPush(keep, item)
+            };
+            i <- @i + 1
+        };
+        ep.txQueue <- keep;
+        recalcTxAccounting(ep);
+
+        if (@abandonedAny) {
+            sweepAbandonedAndEmitForwardTsn(ep, nowMs)
+        };
+
+        if (@ackedBytes > 0) {
+            let cw = @(ep.cwnd);
+            let mtu = maxFragBytes();
+            let nextCw = if (cw < @(ep.ssthresh)) {
+                let inc = if (@ackedBytes < mtu) @ackedBytes else mtu;
+                cw + inc
+            } else {
+                let inc = (mtu * @ackedBytes) / (if (cw > 0) cw else mtu);
+                cw + (if (inc > 0) inc else 1)
+            };
+            ep.cwnd <- if (nextCw > localRwndBytes()) localRwndBytes() else nextCw;
+            if (@(ep.baseRtoMs) > 300) ep.baseRtoMs <- 300
+        };
+        pumpTxWindow(ep, nowMs);
+        maybeTransitionShutdownPending(ep, nowMs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RX TSN deduplication (full-window hole-fill safe), per-stream reassembly & FORWARD-TSN RX
+// ---------------------------------------------------------------------------
+
+def recordSeenTsn(ep: SctpEndpoint, tsn: Int): Bool = {
+    let diff = tsnDiff(tsn, @(ep.peerCumTsn));
+    if (diff <= 0) {
+        if (vecLen(@(ep.dupTsns)) < 32) vecPush(@(ep.dupTsns), tsn);
+        false
+    } else if (diff == 1) {
+        // Cumulative-edge hole-filler: ALWAYS accept even if OOO table is full, freeing contiguous prefix!
+        if (@(ep.assocState) == stateShutdownSent()) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + 1
+        };
+        ep.peerCumTsn <- tsn;
+        let cur = @(ep.rxSeenTsns);
+        let rn = vecLen(cur);
+        let remV: Vec Int = vecNew();
+        let k = cell 0;
+        let advancing = cell true;
+        while (@k < rn) {
+            let x = vecGetOr(cur, @k, 0);
+            if (@advancing && tsnDiff(x, @(ep.peerCumTsn)) == 1) {
+                ep.peerCumTsn <- x
+            } else {
+                advancing <- false;
+                if (tsnDiff(x, @(ep.peerCumTsn)) > 0) vecPush(remV, x)
+            };
+            k <- @k + 1
+        };
+        ep.rxSeenTsns <- remV;
+        true
+    } else {
+        let cur = @(ep.rxSeenTsns);
+        let n = vecLen(cur);
+        let dup = cell false;
+        let i = cell 0;
+        while (@i < n && !@dup) {
+            if (vecGetOr(cur, @i, 0) == tsn) dup <- true;
+            i <- @i + 1
+        };
+        if (@dup) {
+            if (vecLen(@(ep.dupTsns)) < 32) vecPush(@(ep.dupTsns), tsn);
+            false
+        } else if (n >= maxRxOooChunks()) {
+            false
+        } else {
+            let nextV: Vec Int = vecNew();
+            let inserted = cell false;
+            let j = cell 0;
+            while (@j < n) {
+                let x = vecGetOr(cur, @j, 0);
+                if (!@inserted && tsnDiff(tsn, x) < 0) {
+                    vecPush(nextV, tsn);
+                    inserted <- true
+                };
+                vecPush(nextV, x);
+                j <- @j + 1
+            };
+            if (!@inserted) vecPush(nextV, tsn);
+            ep.rxSeenTsns <- nextV;
+            true
+        }
+    }
+}
+
+def deliverCompleteMessage(
+    ep: SctpEndpoint,
+    streamId: Int,
+    ppid: Int,
+    rawMsg: Bytes,
+    events: Vec SctpEvent,
+    nowMs: Int,
+): Void =
+    if (ppid == ppidDcep()) {
+        match dcepParseOpen(rawMsg) {
+            Some(op) -> {
+                // Allow opening streamId only if not currently open or mid-close (bidirectional reset not yet complete).
+                let canOpen = match findChannelMeta(ep, streamId) {
+                    None -> true,
+                    Some(cm) -> !@(cm.open)
+                        && (@(cm.closeNotified) || (!@(cm.localResetSent) && !@(cm.remoteResetDone))),
+                };
+                if (canOpen) {
+                    let unordered = (op.channelType & 0x80) != 0;
+                    let lowType = op.channelType & 0x7F;
+                    let prMode = if (lowType == 1) 1 else if (lowType == 2) 2 else 0;
+                    upsertChannelMeta(ep, streamId, op.label, op.protocol, unordered, prMode, op.reliabilityParam);
+                    let _ = sctpSendMessage(ep, streamId, ppidDcep(), dcepBuildAck(), nowMs);
+                    vecPush(events, SctpChannelOpen(streamId, op.label))
+                }
+            },
+            None -> {
+                if (bytesLen(rawMsg) == 0 || bytesGet(rawMsg, 0) != 0x02) {
+                    let _ = sctpResetOutgoingStream(ep, streamId, nowMs);
+                    ()
+                }
+            },
+        }
+    } else if (ppid == ppidBinaryEmpty() || ppid == ppidStringEmpty()) {
+        let normPpid = if (ppid == ppidBinaryEmpty()) ppidBinary() else ppidString();
+        vecPush(events, SctpMessage(streamId, normPpid, bytesNew()))
+    } else {
+        vecPush(events, SctpMessage(streamId, ppid, rawMsg))
+    }
+
+def findChunkByTsn(chunks: Vec RxChunk, targetTsn: Int): Option RxChunk = {
+    let n = vecLen(chunks);
+    let i = cell 0;
+    let found = cell None;
+    while (@i < n && match @found { Some(_) -> false, None -> true }) {
+        let c = vecGetOr(chunks, @i, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+        if (c.tsn == targetTsn) found <- Some(c);
+        i <- @i + 1
+    };
+    @found
+}
+
+def removeTsnRange(chunks: Vec RxChunk, startTsn: Int, endTsn: Int): Vec RxChunk = {
+    let out: Vec RxChunk = vecNew();
+    let n = vecLen(chunks);
+    let i = cell 0;
+    while (@i < n) {
+        let c = vecGetOr(chunks, @i, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+        if (!(tsnDiff(c.tsn, startTsn) >= 0 && tsnDiff(c.tsn, endTsn) <= 0)) {
+            vecPush(out, c)
+        };
+        i <- @i + 1
+    };
+    out
+}
+
+def drainUnorderedStream(ep: SctpEndpoint, st: RxStreamState, events: Vec SctpEvent, nowMs: Int): Void = {
+    let progressed = cell true;
+    while (@progressed) {
+        progressed <- false;
+        let chunks = @(st.unorderedChunks);
+        let n = vecLen(chunks);
+        let i = cell 0;
+        while (@i < n && !@progressed) {
+            let c = vecGetOr(chunks, @i, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+            if ((c.flags & 2) != 0) {
+                let assembled = bytesNew();
+                bytesPushBytes(assembled, c.payload);
+                let curTsn = cell c.tsn;
+                let done = cell ((c.flags & 1) != 0);
+                let ok = cell (bytesLen(assembled) <= ep.localMaxMessageSize);
+                let broken = cell false;
+                while (!@done && !@broken && @ok) {
+                    let nextT = u32(@curTsn + 1);
+                    match findChunkByTsn(chunks, nextT) {
+                        None -> broken <- true,
+                        Some(nc) ->
+                            if ((nc.flags & 2) != 0 || nc.ppid != c.ppid) {
+                                broken <- true
+                            } else {
+                                bytesPushBytes(assembled, nc.payload);
+                                curTsn <- nextT;
+                                if (bytesLen(assembled) > ep.localMaxMessageSize) {
+                                    ok <- false
+                                } else if ((nc.flags & 1) != 0) {
+                                    done <- true
+                                }
+                            },
+                    }
+                };
+                if (!@ok) {
+                    st.unorderedChunks <- removeTsnRange(chunks, c.tsn, @curTsn);
+                    recalcRxBufferedBytes(ep);
+                    progressed <- true
+                } else if (@done) {
+                    st.unorderedChunks <- removeTsnRange(chunks, c.tsn, @curTsn);
+                    recalcRxBufferedBytes(ep);
+                    deliverCompleteMessage(ep, st.streamId, c.ppid, assembled, events, nowMs);
+                    progressed <- true
+                }
+            };
+            i <- @i + 1
+        }
+    }
+}
+
+def drainOrderedStream(ep: SctpEndpoint, st: RxStreamState, events: Vec SctpEvent, nowMs: Int): Void = {
+    let progressed = cell true;
+    while (@progressed) {
+        progressed <- false;
+        let wantSsn = @(st.nextExpectedSsn);
+        let chunks = @(st.orderedChunks);
+        let n = vecLen(chunks);
+        let i = cell 0;
+        while (@i < n && !@progressed) {
+            let c = vecGetOr(chunks, @i, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+            if (c.ssn == wantSsn && (c.flags & 2) != 0) {
+                let assembled = bytesNew();
+                bytesPushBytes(assembled, c.payload);
+                let curTsn = cell c.tsn;
+                let done = cell ((c.flags & 1) != 0);
+                let ok = cell (bytesLen(assembled) <= ep.localMaxMessageSize);
+                let broken = cell false;
+                while (!@done && !@broken && @ok) {
+                    let nextT = u32(@curTsn + 1);
+                    match findChunkByTsn(chunks, nextT) {
+                        None -> broken <- true,
+                        Some(nc) ->
+                            if (nc.ssn != wantSsn || (nc.flags & 2) != 0 || nc.ppid != c.ppid) {
+                                broken <- true
+                            } else {
+                                bytesPushBytes(assembled, nc.payload);
+                                curTsn <- nextT;
+                                if (bytesLen(assembled) > ep.localMaxMessageSize) {
+                                    ok <- false
+                                } else if ((nc.flags & 1) != 0) {
+                                    done <- true
+                                }
+                            },
+                    }
+                };
+                if (!@ok) {
+                    st.orderedChunks <- removeTsnRange(chunks, c.tsn, @curTsn);
+                    st.nextExpectedSsn <- u16(wantSsn + 1);
+                    recalcRxBufferedBytes(ep);
+                    progressed <- true
+                } else if (@done) {
+                    st.orderedChunks <- removeTsnRange(chunks, c.tsn, @curTsn);
+                    st.nextExpectedSsn <- u16(wantSsn + 1);
+                    recalcRxBufferedBytes(ep);
+                    deliverCompleteMessage(ep, st.streamId, c.ppid, assembled, events, nowMs);
+                    progressed <- true
+                }
+            };
+            i <- @i + 1
+        }
+    }
+}
+
+def handleIncomingDataChunk(ep: SctpEndpoint, c: RxChunk, events: Vec SctpEvent, nowMs: Int): Void = {
+    if (!@(ep.peerTsnInit)) {
+        ep.peerCumTsn <- u32(c.tsn - 1);
+        ep.peerTsnInit <- true
+    };
+    let isHoleFiller = tsnDiff(c.tsn, @(ep.peerCumTsn)) == 1;
+    let plen = bytesLen(c.payload);
+    // Bounded RX byte & chunk quotas with finite reserve headroom for cumulative-edge hole-fillers.
+    let byteLimit = if (isHoleFiller) maxRxBufferedBytes() + rxHoleReserveBytes() else maxRxBufferedBytes();
+    let chunkLimit = if (isHoleFiller) maxRxBufferedChunks() + rxHoleReserveChunks() else maxRxBufferedChunks();
+    if (@(ep.rxBufferedBytes) + plen > byteLimit || @(ep.rxBufferedChunks) >= chunkLimit) {
+        ()
+    } else if (recordSeenTsn(ep, c.tsn)) {
+        let isUnordered = (c.flags & 4) != 0;
+        let isBegin = (c.flags & 2) != 0;
+        let isEnd = (c.flags & 1) != 0;
+        if (isUnordered) {
+            if (isBegin && isEnd) {
+                if (plen <= ep.localMaxMessageSize) {
+                    deliverCompleteMessage(ep, c.streamId, c.ppid, c.payload, events, nowMs)
+                }
+            } else {
+                let st = getOrCreateRxStream(ep, c.streamId);
+                vecPush(@(st.unorderedChunks), c);
+                ep.rxBufferedBytes <- @(ep.rxBufferedBytes) + plen;
+                ep.rxBufferedChunks <- @(ep.rxBufferedChunks) + 1;
+                drainUnorderedStream(ep, st, events, nowMs)
+            }
+        } else {
+            let st = getOrCreateRxStream(ep, c.streamId);
+            if (ssnDiff(c.ssn, @(st.nextExpectedSsn)) >= 0) {
+                vecPush(@(st.orderedChunks), c);
+                ep.rxBufferedBytes <- @(ep.rxBufferedBytes) + plen;
+                ep.rxBufferedChunks <- @(ep.rxBufferedChunks) + 1;
+                drainOrderedStream(ep, st, events, nowMs)
+            }
+        };
+        processDeferredPeerResets(ep, events, nowMs)
+    }
+}
+
+def handleForwardTsnChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, events: Vec SctpEvent, nowMs: Int): Void =
+    if (bLen >= 4 && ((bLen - 4) % 4) == 0) {
+        let newCum = readU32Be(pkt, bStart);
+        if (tsnDiff(newCum, @(ep.peerCumTsn)) > 0) {
+            if (@(ep.assocState) == stateShutdownSent()) {
+                ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + tsnDiff(newCum, @(ep.peerCumTsn))
+            };
+            ep.peerCumTsn <- newCum;
+            let curSeen = @(ep.rxSeenTsns);
+            let sn = vecLen(curSeen);
+            let nextSeen: Vec Int = vecNew();
+            let si = cell 0;
+            let advancing = cell true;
+            while (@si < sn) {
+                let x = vecGetOr(curSeen, @si, 0);
+                if (tsnDiff(x, @(ep.peerCumTsn)) <= 0) {
+                    ()
+                } else if (@advancing && tsnDiff(x, @(ep.peerCumTsn)) == 1) {
+                    ep.peerCumTsn <- x
+                } else {
+                    advancing <- false;
+                    vecPush(nextSeen, x)
+                };
+                si <- @si + 1
+            };
+            ep.rxSeenTsns <- nextSeen;
+
+            // RFC 3758 §3.6: FIRST deliver any already-complete ordered messages up to & past each listed (sid, abSsn)
+            // before pruning incomplete fragments <= newCum, so fully-received messages waiting behind an abandoned gap are never lost!
+            let pairCount = (bLen - 4) / 4;
+            let pi = cell 0;
+            while (@pi < pairCount) {
+                let sid = readU16Be(pkt, bStart + 4 + @pi * 4);
+                let abSsn = readU16Be(pkt, bStart + 4 + @pi * 4 + 2);
+                let st = getOrCreateRxStream(ep, sid);
+                let stepping = cell true;
+                while (@stepping) {
+                    drainOrderedStream(ep, st, events, nowMs);
+                    if (ssnDiff(abSsn, @(st.nextExpectedSsn)) >= 0) {
+                        // Current nextExpectedSsn is missing/incomplete and <= abSsn: skip ONLY this SSN and retry draining!
+                        let skipSsn = @(st.nextExpectedSsn);
+                        let oc = @(st.orderedChunks);
+                        let keepO: Vec RxChunk = vecNew();
+                        let oi = cell 0;
+                        while (@oi < vecLen(oc)) {
+                            let c = vecGetOr(oc, @oi, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+                            if (c.ssn != skipSsn) vecPush(keepO, c);
+                            oi <- @oi + 1
+                        };
+                        st.orderedChunks <- keepO;
+                        st.nextExpectedSsn <- u16(skipSsn + 1);
+                        recalcRxBufferedBytes(ep)
+                    } else {
+                        stepping <- false
+                    }
+                };
+                pi <- @pi + 1
+            };
+
+            // Now prune any remaining unreassemblable fragments with TSN <= newCum across all streams
+            let stCount = vecLen(ep.rxStreams);
+            let ri = cell 0;
+            while (@ri < stCount) {
+                let st = vecGetOr(ep.rxStreams, @ri, RxStreamState {
+                    streamId: -1, nextExpectedSsn: cell 0, orderedChunks: cell vecNew(), unorderedChunks: cell vecNew(),
+                });
+                drainUnorderedStream(ep, st, events, nowMs);
+                drainOrderedStream(ep, st, events, nowMs);
+
+                let oc = @(st.orderedChunks);
+                let keepO: Vec RxChunk = vecNew();
+                let oi = cell 0;
+                while (@oi < vecLen(oc)) {
+                    let c = vecGetOr(oc, @oi, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+                    if (tsnDiff(c.tsn, newCum) > 0) vecPush(keepO, c);
+                    oi <- @oi + 1
+                };
+                st.orderedChunks <- keepO;
+
+                let uc = @(st.unorderedChunks);
+                let keepU: Vec RxChunk = vecNew();
+                let ui = cell 0;
+                while (@ui < vecLen(uc)) {
+                    let c = vecGetOr(uc, @ui, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+                    if (tsnDiff(c.tsn, newCum) > 0) vecPush(keepU, c);
+                    ui <- @ui + 1
+                };
+                st.unorderedChunks <- keepU;
+                ri <- @ri + 1
+            };
+            recalcRxBufferedBytes(ep);
+            processDeferredPeerResets(ep, events, nowMs)
+        }
+    }
+
+// ---------------------------------------------------------------------------
+// Whole-packet validation & ingress
+// ---------------------------------------------------------------------------
+
+def extractCookieFromInitAck(pkt: Bytes, pStart: Int, pEnd: Int): Option Bytes = {
+    let pos = cell pStart;
+    let found = cell None;
+    while (@pos + 4 <= pEnd && match @found { Some(_) -> false, None -> true }) {
+        let ptype = readU16Be(pkt, @pos);
+        let plen = readU16Be(pkt, @pos + 2);
+        if (plen < 4 || @pos + plen > pEnd) {
+            pos <- pEnd
+        } else {
+            if (ptype == 0x0007) {
+                found <- Some(bytesSlice(pkt, @pos + 4, @pos + plen))
+            };
+            let padded = (plen + 3) & 0xFFFFFFFC;
+            pos <- @pos + padded
+        }
+    };
+    @found
+}
+
+// RFC 4960 §3.3.2 & §8.5: validate EVERY chunk framing, bundling rule, and VTag before acting.
+def validateWholePacket(ep: SctpEndpoint, pkt: Bytes, vtag: Int): Bool = {
+    let total = bytesLen(pkt);
+    let pos = cell 12;
+    let count = cell 0;
+    let hasUnbundleable = cell false;
+    let ok = cell true;
+    while (@pos < total && @ok) {
+        if (@pos + 4 > total) {
+            ok <- false
+        } else {
+            let ctype = bytesGet(pkt, @pos);
+            let cflags = bytesGet(pkt, @pos + 1);
+            let clen = readU16Be(pkt, @pos + 2);
+            if (clen < 4 || @pos + clen > total) {
+                ok <- false
+            } else {
+                let padded = (clen + 3) & 0xFFFFFFFC;
+                if (@pos + padded > total && @pos + clen != total) {
+                    ok <- false
+                } else {
+                    count <- @count + 1;
+                    if (ctype == 1 || ctype == 2 || ctype == 14) {
+                        hasUnbundleable <- true
+                    };
+                    let chunkVtagOk = if (ctype == 1) {
+                        vtag == 0
+                    } else if (ctype == 6 || ctype == 14) {
+                        vtag == ep.myVtag || ((cflags & 1) != 0 && @(ep.peerVtag) != 0 && vtag == @(ep.peerVtag))
+                    } else {
+                        vtag == ep.myVtag
+                    };
+                    if (!chunkVtagOk) ok <- false;
+                    pos <- @pos + padded
+                }
+            }
+        }
+    };
+    @ok && @count > 0 && (!@hasUnbundleable || @count == 1)
+}
+
+// RFC 9260 §8.4 Rule 5: check if an OOTB packet contains a valid SHUTDOWN-ACK (8) chunk.
+def ootbContainsShutdownAck(pkt: Bytes): Bool = {
+    let total = bytesLen(pkt);
+    let pos = cell 12;
+    let ok = cell true;
+    let hasAck = cell false;
+    while (@pos < total && @ok) {
+        if (@pos + 4 > total) {
+            ok <- false
+        } else {
+            let ctype = bytesGet(pkt, @pos);
+            let clen = readU16Be(pkt, @pos + 2);
+            if (clen < 4 || @pos + clen > total) {
+                ok <- false
+            } else {
+                let padded = (clen + 3) & 0xFFFFFFFC;
+                if (@pos + padded > total && @pos + clen != total) {
+                    ok <- false
+                } else {
+                    if (ctype == 8) hasAck <- true;
+                    pos <- @pos + padded
+                }
+            }
+        }
+    };
+    @ok && @hasAck
+}
+
+/// Process one decrypted SCTP packet from DTLS and return any resulting application events.
+pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = {
+    let events: Vec SctpEvent = vecNew();
+    let total = bytesLen(pkt);
+    if (total < 16 || !sctpVerifyChecksum(pkt)) {
+        events
+    } else if (@(ep.closed)) {
+        // RFC 9260 §8.4 Rule 5: respond to OOTB SHUTDOWN-ACK (e.g. lost SHUTDOWN-COMPLETE)
+        // with a reflected-VTag SHUTDOWN-COMPLETE carrying the T-bit (bounded to prevent amplification).
+        let srcPort = readU16Be(pkt, 0);
+        let dstPort = readU16Be(pkt, 2);
+        let vtag = readU32Be(pkt, 4);
+        if (dstPort == ep.localPort && srcPort == ep.remotePort && vtag != 0
+            && @(ep.ootbShutdownCompleteCount) < 16 && ootbContainsShutdownAck(pkt)) {
+            ep.ootbShutdownCompleteCount <- @(ep.ootbShutdownCompleteCount) + 1;
+            let chunks = bytesNew();
+            appendChunk(chunks, 14, 1, bytesNew()); // T-bit (0x01) set: Verification Tag reflected
+            queuePacket(ep, vtag, chunks)
+        };
+        events
+    } else {
+        let srcPort = readU16Be(pkt, 0);
+        let dstPort = readU16Be(pkt, 2);
+        let vtag = readU32Be(pkt, 4);
+        if (dstPort != ep.localPort || srcPort != ep.remotePort || !validateWholePacket(ep, pkt, vtag)) {
+            events
+        } else {
+            let pos = cell 12;
+            let sawData = cell false;
+            while (@pos + 4 <= total && !@(ep.closed)) {
+                let ctype = bytesGet(pkt, @pos);
+                let cflags = bytesGet(pkt, @pos + 1);
+                let clen = readU16Be(pkt, @pos + 2);
+                let bStart = @pos + 4;
+                let bLen = clen - 4;
+                if (ctype == 1 && bLen >= 16) {
+                    let initTag = readU32Be(pkt, bStart);
+                    let peerRwnd = readU32Be(pkt, bStart + 4);
+                    let os = readU16Be(pkt, bStart + 8);
+                    let mis = readU16Be(pkt, bStart + 10);
+                    let peerInitTsn = readU32Be(pkt, bStart + 12);
+                    if (initTag != 0 && peerRwnd >= 1500 && os > 0 && mis > 0) {
+                        let (peerFwd, peerReconf) = parseInitCapabilities(pkt, bStart + 16, bStart + bLen);
+                        let cookie = buildStateCookie(ep, initTag, peerInitTsn, peerRwnd, srcPort, peerFwd, peerReconf, nowMs);
+                        let ackBody = bytesNew();
+                        pushU32Be(ackBody, ep.myVtag);
+                        pushU32Be(ackBody, localRwndBytes());
+                        pushU16Be(ackBody, 1024);
+                        pushU16Be(ackBody, 1024);
+                        pushU32Be(ackBody, ep.myInitTsn);
+                        pushU16Be(ackBody, 0x0007);
+                        pushU16Be(ackBody, 4 + bytesLen(cookie));
+                        bytesPushBytes(ackBody, cookie);
+                        appendCommonInitParams(ackBody);
+                        let chunks = bytesNew();
+                        appendChunk(chunks, 2, 0, ackBody);
+                        queuePacket(ep, initTag, chunks)
+                    }
+                } else if (ctype == 2 && bLen >= 16 && @(ep.assocState) == stateCookieWait()) {
+                    let pTag = readU32Be(pkt, bStart);
+                    let pRwnd = readU32Be(pkt, bStart + 4);
+                    let os = readU16Be(pkt, bStart + 8);
+                    let mis = readU16Be(pkt, bStart + 10);
+                    let pInitTsn = readU32Be(pkt, bStart + 12);
+                    if (pTag != 0 && pRwnd >= 1500 && os > 0 && mis > 0) {
+                        let (peerFwd, peerReconf) = parseInitCapabilities(pkt, bStart + 16, bStart + bLen);
+                        match extractCookieFromInitAck(pkt, bStart + 16, bStart + bLen) {
+                            Some(cookie) if (bytesLen(cookie) > 0) -> {
+                                ep.peerVtag <- pTag;
+                                ep.peerRwnd <- pRwnd;
+                                ep.peerSupportsForwardTsn <- peerFwd;
+                                ep.peerSupportsReconfig <- peerReconf;
+                                ep.peerCumTsn <- u32(pInitTsn - 1);
+                                ep.peerTsnInit <- true;
+                                ep.peerReconfigSeq <- u32(pInitTsn - 1);
+                                ep.expectedPeerReconfigSeq <- pInitTsn;
+                                ep.hasPeerReconfigSeq <- false;
+                                ep.pendingCookie <- cookie;
+                                ep.assocState <- stateCookieEchoed();
+                                ep.hsSentMs <- nowMs;
+                                ep.hsRetries <- 0;
+                                let chunks = bytesNew();
+                                appendChunk(chunks, 10, 0, cookie);
+                                queuePacket(ep, pTag, chunks)
+                            },
+                            _ -> (),
+                        }
+                    }
+                } else if (ctype == 10) {
+                    let cookie = bytesSlice(pkt, bStart, bStart + bLen);
+                    match verifyStateCookie(ep, cookie, srcPort, nowMs) {
+                        Some((pTag, pInitTsn, pRwnd, peerFwd, peerReconf)) -> {
+                            let wasEst = @(ep.assocState) == stateEstablished();
+                            if (!wasEst) {
+                                ep.peerVtag <- pTag;
+                                ep.peerRwnd <- pRwnd;
+                                ep.peerSupportsForwardTsn <- peerFwd;
+                                ep.peerSupportsReconfig <- peerReconf;
+                                ep.peerCumTsn <- u32(pInitTsn - 1);
+                                ep.peerTsnInit <- true;
+                                ep.peerReconfigSeq <- u32(pInitTsn - 1);
+                                ep.expectedPeerReconfigSeq <- pInitTsn;
+                                ep.hasPeerReconfigSeq <- false;
+                                ep.pendingCookie <- bytesNew();
+                                ep.assocState <- stateEstablished();
+                                vecPush(events, SctpEstablished)
+                            };
+                            let chunks = bytesNew();
+                            appendChunk(chunks, 11, 0, bytesNew());
+                            queuePacket(ep, pTag, chunks)
+                        },
+                        None -> (),
+                    }
+                } else if (ctype == 11 && @(ep.assocState) == stateCookieEchoed()) {
+                    ep.pendingCookie <- bytesNew();
+                    ep.assocState <- stateEstablished();
+                    vecPush(events, SctpEstablished)
+                } else if (ctype == 4 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownReceived() || @(ep.assocState) == stateShutdownAckSent())) {
+                    let hbBody = bytesSlice(pkt, bStart, bStart + bLen);
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 5, 0, hbBody);
+                    queuePacket(ep, @(ep.peerVtag), chunks)
+                } else if (ctype == 3 && bLen >= 12 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived())) {
+                    handleSackChunk(ep, pkt, bStart, bLen, nowMs)
+                } else if (ctype == 0 && bLen >= 12 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
+                    let tsn = readU32Be(pkt, bStart);
+                    let sid = readU16Be(pkt, bStart + 4);
+                    let ssn = readU16Be(pkt, bStart + 6);
+                    let ppid = readU32Be(pkt, bStart + 8);
+                    let userPayload = bytesSlice(pkt, bStart + 12, bStart + bLen);
+                    sawData <- true;
+                    handleIncomingDataChunk(ep, RxChunk {
+                        tsn: tsn, streamId: sid, ssn: ssn, ppid: ppid, flags: cflags, payload: userPayload,
+                    }, events, nowMs)
+                } else if (ctype == 192 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownSent())) {
+                    sawData <- true;
+                    handleForwardTsnChunk(ep, pkt, bStart, bLen, events, nowMs)
+                } else if (ctype == 130 && (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived())) {
+                    handleReconfigChunk(ep, pkt, bStart, bLen, events, nowMs)
+                } else if (ctype == 7 && bLen >= 4) {
+                    // RFC 9260 §9.2: SHUTDOWN carries peer's Cumulative TSN Ack; drain our TX queue before sending SHUTDOWN-ACK!
+                    let st = @(ep.assocState);
+                    let sdCumAck = readU32Be(pkt, bStart);
+                    if (st == stateEstablished() || st == stateShutdownPending() || st == stateShutdownReceived()) {
+                        applyCumAckOnly(ep, sdCumAck, nowMs);
+                        if (vecLen(@(ep.txQueue)) == 0 && !@(ep.hasFwdTsn) && @(ep.upperTxDrained)) {
+                            sendShutdownAckChunk(ep, nowMs)
+                        } else {
+                            ep.assocState <- stateShutdownReceived()
+                        }
+                    } else if (st == stateShutdownSent()) {
+                        // Crossed/simultaneous shutdown: reply SHUTDOWN-ACK and await SHUTDOWN-COMPLETE (or peer's SHUTDOWN-ACK)
+                        applyCumAckOnly(ep, sdCumAck, nowMs);
+                        sendShutdownAckChunk(ep, nowMs)
+                    } else if (st == stateShutdownAckSent()) {
+                        // Peer retransmitted SHUTDOWN because our SHUTDOWN-ACK was lost: re-send SHUTDOWN-ACK!
+                        let chunks = bytesNew();
+                        appendChunk(chunks, 8, 0, bytesNew());
+                        queuePacket(ep, @(ep.peerVtag), chunks);
+                        ep.shutdownSentMs <- nowMs
+                    }
+                } else if (ctype == 8 && (@(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownAckSent())) {
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 14, 0, bytesNew());
+                    queuePacket(ep, @(ep.peerVtag), chunks);
+                    ep.sentShutdownComplete <- true;
+                    ep.assocState <- stateShutdownComplete();
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                } else if (ctype == 6) {
+                    ep.assocState <- stateShutdownComplete();
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                } else if (ctype == 14 && @(ep.assocState) == stateShutdownAckSent()) {
+                    ep.assocState <- stateShutdownComplete();
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                };
+                let padded = (clen + 3) & 0xFFFFFFFC;
+                pos <- @pos + padded
+            };
+            if (@sawData && !@(ep.closed)) {
+                if (@(ep.assocState) == stateShutdownSent()) {
+                    // RFC 9260 §9.2: in SHUTDOWN-SENT, respond to DATA with SHUTDOWN (+ SACK if gaps/dups) and restart T2-shutdown
+                    if (vecLen(@(ep.rxSeenTsns)) > 0 || vecLen(@(ep.dupTsns)) > 0) {
+                        sendSack(ep)
+                    };
+                    let body = bytesNew();
+                    pushU32Be(body, @(ep.peerCumTsn));
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 7, 0, body);
+                    queuePacket(ep, @(ep.peerVtag), chunks);
+                    ep.shutdownSentMs <- nowMs;
+                    ep.shutdownRetries <- 0;
+                    ep.shutdownRtoMs <- @(ep.baseRtoMs)
+                } else {
+                    sendSack(ep)
+                }
+            };
+            events
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Periodic timer: handshake, FORWARD-TSN, RE-CONFIG, DATA & SHUTDOWN RTO backoff
+// ---------------------------------------------------------------------------
+
+def abortAssociation(ep: SctpEndpoint, events: Vec SctpEvent): Void = {
+    if (@(ep.peerVtag) != 0) {
+        let chunks = bytesNew();
+        appendChunk(chunks, 6, 0, bytesNew());
+        queuePacket(ep, @(ep.peerVtag), chunks)
+    };
+    ep.assocState <- stateShutdownComplete();
+    ep.closed <- true;
+    vecPush(events, SctpClosed)
+}
+
+/// Drive periodic SCTP timers (handshake, PR-SCTP `FORWARD-TSN`, `RE-CONFIG`, DATA & `SHUTDOWN` RTO backoff).
+pub def sctpTick(ep: SctpEndpoint, nowMs: Int): Vec SctpEvent = {
+    let events: Vec SctpEvent = vecNew();
+    if (@(ep.closed)) {
+        events
+    } else if (@(ep.assocState) == stateCookieWait() || @(ep.assocState) == stateCookieEchoed()) {
+        let rto = 300 << (if (@(ep.hsRetries) > 5) 5 else @(ep.hsRetries));
+        if (nowMs - @(ep.hsSentMs) >= rto) {
+            if (@(ep.hsRetries) >= maxRetransmits()) {
+                ep.assocState <- stateShutdownComplete();
+                ep.closed <- true;
+                vecPush(events, SctpClosed)
+            } else {
+                ep.hsRetries <- @(ep.hsRetries) + 1;
+                ep.hsSentMs <- nowMs;
+                if (@(ep.assocState) == stateCookieWait()) {
+                    vecPush(@(ep.outPackets), buildInitChunkPacket(ep))
+                } else {
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 10, 0, @(ep.pendingCookie));
+                    queuePacket(ep, @(ep.peerVtag), chunks)
+                }
+            }
+        };
+        events
+    } else if (@(ep.assocState) == stateShutdownSent() || @(ep.assocState) == stateShutdownAckSent()) {
+        // RFC 9260 §9.2: retransmit SHUTDOWN or SHUTDOWN-ACK with exponential backoff until peer completes
+        if (nowMs - @(ep.shutdownSentMs) >= @(ep.shutdownRtoMs)) {
+            if (@(ep.shutdownRetries) >= maxRetransmits()) {
+                abortAssociation(ep, events)
+            } else {
+                ep.shutdownRetries <- @(ep.shutdownRetries) + 1;
+                let nextRto = @(ep.shutdownRtoMs) * 2;
+                ep.shutdownRtoMs <- if (nextRto > 10000) 10000 else nextRto;
+                ep.shutdownSentMs <- nowMs;
+                let chunks = bytesNew();
+                if (@(ep.assocState) == stateShutdownSent()) {
+                    let body = bytesNew();
+                    pushU32Be(body, @(ep.peerCumTsn));
+                    appendChunk(chunks, 7, 0, body)
+                } else {
+                    appendChunk(chunks, 8, 0, bytesNew())
+                };
+                queuePacket(ep, @(ep.peerVtag), chunks)
+            }
+        };
+        events
+    } else if (@(ep.assocState) == stateEstablished() || @(ep.assocState) == stateShutdownPending() || @(ep.assocState) == stateShutdownReceived()) {
+        let failed = cell false;
+
+        // 1. PR-SCTP abandonment + persistent FORWARD-TSN retransmission (RFC 3758 §3.5)
+        sweepAbandonedAndEmitForwardTsn(ep, nowMs);
+        if (@(ep.hasFwdTsn) && (nowMs - @(ep.fwdSentMs) >= @(ep.fwdRtoMs))) {
+            if (@(ep.fwdRetries) >= maxRetransmits()) {
+                failed <- true
+            } else {
+                ep.fwdRetries <- @(ep.fwdRetries) + 1;
+                let nextRto = @(ep.fwdRtoMs) * 2;
+                ep.fwdRtoMs <- if (nextRto > 10000) 10000 else nextRto;
+                ep.fwdSentMs <- nowMs;
+                buildForwardTsnChunkPacket(ep)
+            }
+        };
+
+        // 2. Pending RFC 6525 RE-CONFIG retransmission (RFC 6525 §5.1)
+        if (!@failed) {
+            let prs = @(ep.pendingReconfigs);
+            let pn = vecLen(prs);
+            let pi = cell 0;
+            while (@pi < pn && !@failed) {
+                let pr = vecGetOr(prs, @pi, PendingReconfig {
+                    reqSeq: 0, streamId: 0, channelGen: 0, body: bytesNew(),
+                    sentMs: cell 0, retries: cell 0, rtoMs: cell 300,
+                });
+                if (nowMs - @(pr.sentMs) >= @(pr.rtoMs)) {
+                    if (@(pr.retries) >= maxRetransmits()) {
+                        failed <- true
+                    } else {
+                        pr.retries <- @(pr.retries) + 1;
+                        let nextRto = @(pr.rtoMs) * 2;
+                        pr.rtoMs <- if (nextRto > 10000) 10000 else nextRto;
+                        pr.sentMs <- nowMs;
+                        let chunks = bytesNew();
+                        appendChunk(chunks, 130, 0, pr.body);
+                        queuePacket(ep, @(ep.peerVtag), chunks)
+                    }
+                };
+                pi <- @pi + 1
+            }
+        };
+
+        // 3. DATA chunk exponential RTO backoff & congestion window collapse
+        if (!@failed) {
+            let cur = @(ep.txQueue);
+            let n = vecLen(cur);
+            let sentCount = cell 0;
+            let hadTimeout = cell false;
+            let i = cell 0;
+            while (@i < n && @sentCount < 4 && !@failed) {
+                let item = vecGetOr(cur, @i, dummyOutChunk());
+                if (@(item.sent) && !@(item.gapAcked) && !@(item.abandoned)
+                    && (nowMs - @(item.sentMs) >= @(item.rtoMs))) {
+                    if (@(item.retries) >= maxRetransmits()) {
+                        failed <- true
+                    } else {
+                        hadTimeout <- true;
+                        item.retries <- @(item.retries) + 1;
+                        let nextRto = @(item.rtoMs) * 2;
+                        item.rtoMs <- if (nextRto > 10000) 10000 else nextRto;
+                        item.sentMs <- nowMs;
+                        queuePacket(ep, @(ep.peerVtag), buildDataChunkBytes(item));
+                        sentCount <- @sentCount + 1
+                    }
+                };
+                i <- @i + 1
+            };
+            if (!@failed) {
+                if (@hadTimeout) {
+                    let half = @(ep.cwnd) / 2;
+                    let minSs = maxFragBytes() * 4;
+                    ep.ssthresh <- if (half > minSs) half else minSs;
+                    ep.cwnd <- maxFragBytes()
+                };
+                pumpTxWindow(ep, nowMs);
+                maybeTransitionShutdownPending(ep, nowMs)
+            }
+        };
+
+        if (@failed) abortAssociation(ep, events);
+        events
+    } else {
+        events
+    }
+}
+
+/// Drain all queued outgoing SCTP packets ready to be passed to `dtlsWrite`.
+pub def sctpDrainOutgoing(ep: SctpEndpoint): Vec Bytes = {
+    let out = @(ep.outPackets);
+    ep.outPackets <- vecNew();
+    out
+}
