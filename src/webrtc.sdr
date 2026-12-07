@@ -28,7 +28,7 @@ use net.sctp.{
     sctpNewSeed, sctpFromSeed, sctpIsEstablished, sctpIsShutdownReceived, sctpSentShutdownComplete,
     sctpSetUpperTxPending, sctpSupportsReconfig, sctpSendInit, sctpShutdown, sctpResetOutgoingStream,
     sctpOnPacket, sctpSendMessage, sctpEnqueuePreAdmitted, sctpDrainOutgoing, sctpTick, sctpTakeAckedAppStats,
-    ppidBinary, ppidString
+    sctpTakeShutdownProgress, ppidBinary, ppidString
 }
 
 def maxTxPendingMsgs(): Int = 256
@@ -217,7 +217,7 @@ def nextConsentIntervalMs(): Int =
         Err(_) -> 5000,
     }
 
-def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendingBytes: AtomicInt): Int = {
+def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendingBytes: AtomicInt): Void = {
     let (m, b) = sctpTakeAckedAppStats(sctp);
     if (m > 0) {
         let _ = atomicAdd(txPendingMsgs, 0 - m);
@@ -226,8 +226,7 @@ def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendin
     if (b > 0) {
         let _ = atomicAdd(txPendingBytes, 0 - b);
         ()
-    };
-    m
+    }
 }
 
 def drainDtlsToUdp(sock: UdpSocket, dtls: DtlsSession, peerIp: String, peerPort: Int): Bool =
@@ -668,8 +667,9 @@ pub def webrtcAcceptOfferWithClose(
                                                         sctpSetUpperTxPending(sctp, true, nowTs)
                                                     };
                                                     let evs = sctpOnPacket(sctp, sctpPkt, nowTs);
-                                                    let ackedNow = releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
-                                                    if (ackedNow > 0 && @shuttingDown) {
+                                                    releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
+                                                    let progress = sctpTakeShutdownProgress(sctp);
+                                                    if (progress > 0 && @shuttingDown) {
                                                         shutdownStartMs <- nowTs
                                                     };
                                                     // Exact shutdown boundary: on peer-initiated SHUTDOWN, close txCh atomically so
@@ -928,8 +928,9 @@ pub def webrtcAcceptOfferWithClose(
                                                 lastTickMs <- tNow;
                                                 if (dtlsIsAuthenticated(dtls) && consentValid(tNow)) {
                                                     let tickEvs = sctpTick(sctp, tNow);
-                                                    let ackedTick = releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
-                                                    if (ackedTick > 0 && @shuttingDown) {
+                                                    releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
+                                                    let tickProgress = sctpTakeShutdownProgress(sctp);
+                                                    if (tickProgress > 0 && @shuttingDown) {
                                                         shutdownStartMs <- tNow
                                                     };
                                                     if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {

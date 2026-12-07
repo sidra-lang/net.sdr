@@ -410,6 +410,7 @@ pub opaque data SctpEndpoint {
     upperTxDrained: Cell Bool,
     sentShutdownComplete: Cell Bool,
     ootbShutdownCompleteCount: Cell Int,
+    shutdownProgressTicks: Cell Int,
 
     outPackets: Cell (Vec Bytes),
 }
@@ -500,6 +501,7 @@ pub def sctpFromSeed(seed: SctpSeed, localPort: Int, remotePort: Int, peerMaxMsg
         upperTxDrained: cell true,
         sentShutdownComplete: cell false,
         ootbShutdownCompleteCount: cell 0,
+        shutdownProgressTicks: cell 0,
 
         outPackets: cell vecNew(),
     }
@@ -538,6 +540,14 @@ pub def sctpTakeAckedAppStats(ep: SctpEndpoint): (Int, Int) = {
     ep.ackedAppMsgs <- 0;
     ep.ackedAppBytes <- 0;
     (m, b)
+}
+
+/// Return and reset strictly-validated forward cumulative TSN progress count (used to distinguish
+/// active multi-fragment shutdown draining from a stalled peer; duplicate/stale ACKs contribute 0).
+pub def sctpTakeShutdownProgress(ep: SctpEndpoint): Int = {
+    let p = @(ep.shutdownProgressTicks);
+    ep.shutdownProgressTicks <- 0;
+    p
 }
 
 pub def sctpSetPeerMaxMessageSize(ep: SctpEndpoint, maxBytes: Int): Void =
@@ -1562,6 +1572,10 @@ def applyCumAckOnly(ep: SctpEndpoint, cumAck: Int, nowMs: Int): Void = {
         cumAck == @(ep.lastPeerCumAck)
     };
     if (upperBoundOk && tsnDiff(cumAck, @(ep.lastPeerCumAck)) >= 0) {
+        let advanced = tsnDiff(cumAck, @(ep.lastPeerCumAck));
+        if (advanced > 0) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + advanced
+        };
         ep.lastPeerCumAck <- cumAck;
         if (@(ep.hasFwdTsn) && tsnDiff(cumAck, @(ep.fwdCumTsn)) >= 0) {
             ep.hasFwdTsn <- false;
@@ -1604,6 +1618,10 @@ def handleSackChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, nowMs:
     if (!upperBoundOk || tsnDiff(cumAck, @(ep.lastPeerCumAck)) < 0) {
         ()
     } else {
+        let advanced = tsnDiff(cumAck, @(ep.lastPeerCumAck));
+        if (advanced > 0) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + advanced
+        };
         ep.lastPeerCumAck <- cumAck;
         ep.peerRwnd <- peerARwnd;
 
@@ -1707,6 +1725,9 @@ def recordSeenTsn(ep: SctpEndpoint, tsn: Int): Bool = {
         false
     } else if (diff == 1) {
         // Cumulative-edge hole-filler: ALWAYS accept even if OOO table is full, freeing contiguous prefix!
+        if (@(ep.assocState) == stateShutdownSent()) {
+            ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + 1
+        };
         ep.peerCumTsn <- tsn;
         let cur = @(ep.rxSeenTsns);
         let rn = vecLen(cur);
@@ -1973,6 +1994,9 @@ def handleForwardTsnChunk(ep: SctpEndpoint, pkt: Bytes, bStart: Int, bLen: Int, 
     if (bLen >= 4 && ((bLen - 4) % 4) == 0) {
         let newCum = readU32Be(pkt, bStart);
         if (tsnDiff(newCum, @(ep.peerCumTsn)) > 0) {
+            if (@(ep.assocState) == stateShutdownSent()) {
+                ep.shutdownProgressTicks <- @(ep.shutdownProgressTicks) + tsnDiff(newCum, @(ep.peerCumTsn))
+            };
             ep.peerCumTsn <- newCum;
             let curSeen = @(ep.rxSeenTsns);
             let sn = vecLen(curSeen);
