@@ -603,45 +603,51 @@ def splitDtlsRecordsToDatagrams(raw: Bytes): Result (Vec Bytes) String = {
     let total = bytesLen(raw);
     let pos = cell 0;
     let cur = cell bytesNew();
-    let ok = cell true;
-    while (@pos < total && @ok) {
+    let errMsg = cell "";
+    while (@pos < total && strLen(@errMsg) == 0) {
         let rem = total - @pos;
         if (rem < 13) {
-            ok <- false
+            errMsg <- "incomplete DTLS output record header"
         } else {
             let bodyLen = (bytesGet(raw, @pos + 11) << 8) | bytesGet(raw, @pos + 12);
             let full = 13 + bodyLen;
             if (full > rem || full <= 13) {
-                ok <- false
+                errMsg <- "incomplete or malformed DTLS output record"
+            } else if (full > 1200) {
+                errMsg <- "DTLS output record exceeds 1200-byte MTU"
             } else {
                 if (bytesLen(@cur) > 0 && bytesLen(@cur) + full > 1200) {
                     vecPush(out, @cur);
                     cur <- bytesNew()
                 };
                 bytesPushSlice(@cur, raw, @pos, full);
+                if (bytesLen(@cur) > 1200) {
+                    errMsg <- "DTLS coalesced datagram exceeds 1200-byte MTU"
+                };
                 pos <- @pos + full
             }
         }
     };
-    if (!@ok) {
-        Err("incomplete or malformed DTLS output record")
+    if (strLen(@errMsg) > 0) {
+        Err(@errMsg)
     } else {
         if (bytesLen(@cur) > 0) vecPush(out, @cur);
         Ok(out)
     }
 }
 
-pub def dtlsDrain(sess: DtlsSession): Vec Bytes = {
+/// Drain outgoing DTLS datagrams, returning `Err` explicitly on malformed or oversized records.
+pub def dtlsDrainChecked(sess: DtlsSession): Result (Vec Bytes) String = {
     let st = mvarTake(sess.inner);
     let res = if (st.closed) {
-        vecNew()
+        Err("dtls session closed")
     } else {
         match ptrFromInt(st.wbioAddr) {
-            None -> vecNew(),
+            None -> Err("dtls session closed"),
             Some(wbio) -> {
                 let pending = c_BIO_ctrl(wbio, intToI32(10), 0, None);
                 if (pending <= 0) {
-                    vecNew()
+                    Ok(vecNew())
                 } else {
                     let cap = if (pending > 65536) 65536 else pending;
                     let buf = allocBytes(cap);
@@ -652,11 +658,8 @@ pub def dtlsDrain(sess: DtlsSession): Vec Bytes = {
                         if (n > 0) bytesPushPtr(raw, buf, n)
                         else keep <- false
                     };
-                    if (bytesLen(raw) == 0) vecNew()
-                    else match splitDtlsRecordsToDatagrams(raw) {
-                        Ok(pkts) -> pkts,
-                        Err(_) -> vecNew(),
-                    }
+                    if (bytesLen(raw) == 0) Ok(vecNew())
+                    else splitDtlsRecordsToDatagrams(raw)
                 }
             },
         }
@@ -664,6 +667,12 @@ pub def dtlsDrain(sess: DtlsSession): Vec Bytes = {
     mvarPut(sess.inner, st);
     res
 }
+
+pub def dtlsDrain(sess: DtlsSession): Vec Bytes =
+    match dtlsDrainChecked(sess) {
+        Ok(pkts) -> pkts,
+        Err(_) -> vecNew(),
+    }
 
 pub def dtlsPeerFingerprint(sess: DtlsSession): Option String = {
     let st = mvarTake(sess.inner);

@@ -521,6 +521,7 @@ pub data WebRtcOffer {
     fingerprint: String,
     setup: String,
     mid: String,
+    hasBundleGroup: Bool,
     bundleTagMid: String,
     sctpPort: Int,
     maxMessageSize: Int,
@@ -888,12 +889,14 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
         Err("SDP offer has invalid a=max-message-size")
     } else {
         // Resolve RFC 9143 BUNDLE group containing `dataMid`
+        let hasBundle = cell false;
         let bTagMid = cell @dataMid;
         let bgCount = vecLen(bundleGroups);
         let bi = cell 0;
         while (@bi < bgCount) {
             let grp = vecGetOr(bundleGroups, @bi, vecNew());
             if (vecLen(grp) > 0 && vecStrContains(grp, @dataMid)) {
+                hasBundle <- true;
                 let firstMid = vecGetOr(grp, 0, @dataMid);
                 if (firstMid != @dataMid) {
                     match findSectionByMid(sections, firstMid) {
@@ -926,6 +929,7 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
                     fingerprint: normFp,
                     setup: @dataSetup,
                     mid: @dataMid,
+                    hasBundleGroup: @hasBundle,
                     bundleTagMid: @bTagMid,
                     sctpPort: @dataSctpPort,
                     maxMessageSize: @dataMaxMsg,
@@ -984,18 +988,20 @@ pub def buildWebRtcAnswer(
         | (bytesGet(rb, 5) & 255);
     let b = bytesNew();
     let crlf = "\r\n";
-    let keepBundleTag = offer.bundleTagMid != offer.mid;
-    let bundleLine = if (keepBundleTag) {
-        "a=group:BUNDLE " + offer.bundleTagMid + " " + offer.mid
-    } else {
-        "a=group:BUNDLE " + offer.mid
-    };
+    let keepBundleTag = offer.hasBundleGroup && offer.bundleTagMid != offer.mid;
 
     bytesPushStr(b, "v=0" + crlf);
     bytesPushStr(b, "o=- " + intToStr(sessRand + 100000) + " 2 IN IP4 127.0.0.1" + crlf);
     bytesPushStr(b, "s=-" + crlf);
     bytesPushStr(b, "t=0 0" + crlf);
-    bytesPushStr(b, bundleLine + crlf);
+    if (offer.hasBundleGroup) {
+        let bundleLine = if (keepBundleTag) {
+            "a=group:BUNDLE " + offer.bundleTagMid + " " + offer.mid
+        } else {
+            "a=group:BUNDLE " + offer.mid
+        };
+        bytesPushStr(b, bundleLine + crlf)
+    };
     bytesPushStr(b, "a=msid-semantic: WMS" + crlf);
 
     let secCount = vecLen(offer.sections);

@@ -16,7 +16,7 @@ use net.dtls.{
     DtlsContext, DtlsSession, DtlsStep, DtlsHandshaking, DtlsReady, DtlsFailed,
     dtlsRandomBytes, dtlsCreateContext, dtlsFreeContext, dtlsContextFingerprint,
     dtlsNewAuthenticatedSession, dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated,
-    dtlsRead, dtlsWrite, dtlsDrain, dtlsHandleTimeout
+    dtlsRead, dtlsWrite, dtlsDrainChecked, dtlsHandleTimeout
 }
 use net.ice.{
     IceCandidate, StunPacket, WebRtcOffer, parseWebRtcOffer, buildWebRtcAnswer, randomIceToken,
@@ -34,7 +34,7 @@ def maxTxPendingMsgs(): Int = 256
 def maxTxPendingBytes(): Int = 524288
 def maxRxPendingMsgs(): Int = 256
 def consentTimeoutMs(): Int = 30000
-def shutdownGraceMs(): Int = 300
+def shutdownGraceMs(): Int = 15000
 
 pub data WebRtcConfig {
     stunServers: Vec String,
@@ -212,20 +212,25 @@ def releaseAckedAppBudget(sctp: SctpEndpoint, txPendingMsgs: AtomicInt, txPendin
     }
 }
 
-def drainDtlsToUdp(sock: UdpSocket, dtls: DtlsSession, peerIp: String, peerPort: Int): Void =
+def drainDtlsToUdp(sock: UdpSocket, dtls: DtlsSession, peerIp: String, peerPort: Int): Bool =
     if (strLen(peerIp) > 0 && peerPort > 0) {
-        let pkts = dtlsDrain(dtls);
-        let n = vecLen(pkts);
-        let i = cell 0;
-        while (@i < n) {
-            let p = vecGetOr(pkts, @i, bytesFromString(""));
-            if (bytesLen(p) > 0) {
-                let _ = udpSendTo(sock, peerIp, peerPort, p);
-                ()
-            };
-            i <- @i + 1
+        match dtlsDrainChecked(dtls) {
+            Err(_) -> false,
+            Ok(pkts) -> {
+                let n = vecLen(pkts);
+                let i = cell 0;
+                while (@i < n) {
+                    let p = vecGetOr(pkts, @i, bytesFromString(""));
+                    if (bytesLen(p) > 0) {
+                        let _ = udpSendTo(sock, peerIp, peerPort, p);
+                        ()
+                    };
+                    i <- @i + 1
+                };
+                true
+            },
         }
-    }
+    } else true
 
 def flushSctpToDtls(sock: UdpSocket, dtls: DtlsSession, sctp: SctpEndpoint, peerIp: String, peerPort: Int): Bool = {
     let pkts = sctpDrainOutgoing(sctp);
@@ -236,7 +241,7 @@ def flushSctpToDtls(sock: UdpSocket, dtls: DtlsSession, sctp: SctpEndpoint, peer
         let p = vecGetOr(pkts, @i, bytesFromString(""));
         if (bytesLen(p) > 0) {
             match dtlsWrite(dtls, p) {
-                Ok(()) -> drainDtlsToUdp(sock, dtls, peerIp, peerPort),
+                Ok(()) -> if (!drainDtlsToUdp(sock, dtls, peerIp, peerPort)) ok <- false,
                 Err(_) -> ok <- false,
             }
         };
@@ -484,13 +489,16 @@ pub def webrtcAcceptOfferWithClose(
                                     let peerIp = cell "";
                                     let peerPort = cell 0;
                                     let pairGen = cell 0;
-                                    let iceAuthed = cell false;
+                                    let pairKnown = cell false;
+                                    let pairConsentGranted = cell false;
+                                    let earlyDtlsBuf: Cell (Vec Bytes) = cell vecNew();
                                     let dtlsClientStarted = cell false;
                                     let dtlsReadyMs = cell 0;
                                     let sctpInitSent = cell false;
                                     let pendingChecks: Cell (Vec PendingStunCheck) = cell vecNew();
                                     let deferredCmd: Cell (Option DcOutCmd) = cell None;
                                     let startMs = monotonicMs();
+                                    let pairSelectedMs = cell startMs;
                                     let lastConsentMs = cell startMs;
                                     let lastConsentReqMs = cell startMs;
                                     let consentInterval = cell nextConsentIntervalMs();
@@ -522,8 +530,11 @@ pub def webrtcAcceptOfferWithClose(
                                         }
                                     };
 
+                                    // RFC 7675 §5.1: outbound DTLS/SCTP is permitted ONLY when our own STUN check
+                                    // for the active (peerIp, peerPort, pairGen) received an authenticated 0x0101 response
+                                    // within `effConsentTimeout`.
                                     let consentValid = (nowTs: Int) ->
-                                        !@iceAuthed || (nowTs - @lastConsentMs <= effConsentTimeout);
+                                        @pairConsentGranted && (nowTs - @lastConsentMs <= effConsentTimeout);
 
                                     let drainDtlsSctp = (nowTs: Int) -> {
                                         let reading = cell true;
@@ -591,6 +602,55 @@ pub def webrtcAcceptOfferWithClose(
                                         }
                                     };
 
+                                    let feedDtlsDatagram = (payload: Bytes, nowTs: Int) ->
+                                        if (@running && consentValid(nowTs)) {
+                                            let allowFeed = !dtlsIsAuthenticated(dtls)
+                                                || atomicLoad(rxPendingMsgs) < maxRxPendingMsgs();
+                                            if (allowFeed) {
+                                                let step = dtlsFeed(dtls, payload);
+                                                if (!drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)) {
+                                                    running <- false
+                                                } else {
+                                                    match step {
+                                                        DtlsFailed -> running <- false,
+                                                        DtlsHandshaking -> (),
+                                                        DtlsReady ->
+                                                            if (!dtlsIsAuthenticated(dtls)) {
+                                                                running <- false
+                                                            } else {
+                                                                if (@dtlsReadyMs == 0) dtlsReadyMs <- nowTs;
+                                                                if (!isDtlsServer && !@sctpInitSent) {
+                                                                    sctpInitSent <- true;
+                                                                    sctpSendInit(sctp, nowTs);
+                                                                    if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                                        running <- false
+                                                                    }
+                                                                };
+                                                                drainDtlsSctp(nowTs)
+                                                            },
+                                                    }
+                                                }
+                                            }
+                                        };
+
+                                    let onConsentGrantedForActivePair = (nowTs: Int) -> {
+                                        pairConsentGranted <- true;
+                                        lastConsentMs <- nowTs;
+                                        if (!isDtlsServer && !@dtlsClientStarted && strLen(@peerIp) > 0) {
+                                            dtlsClientStarted <- true;
+                                            let _ = dtlsFeed(dtls, bytesFromString(""));
+                                            if (!drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)) running <- false
+                                        };
+                                        let queued = @earlyDtlsBuf;
+                                        earlyDtlsBuf <- vecNew();
+                                        let qn = vecLen(queued);
+                                        let qi = cell 0;
+                                        while (@qi < qn && @running) {
+                                            feedDtlsDatagram(vecGetOr(queued, @qi, bytesFromString("")), nowTs);
+                                            qi <- @qi + 1
+                                        }
+                                    };
+
                                     // Kick off initial authenticated ICE checks
                                     punchAll();
                                     lastPunchMs <- startMs;
@@ -598,8 +658,8 @@ pub def webrtcAcceptOfferWithClose(
                                     while (@running && atomicLoad(srvClosed) == 0) {
                                         let now = monotonicMs();
 
-                                        // Enforce consent deadline BEFORE sending any queued data
-                                        if (@iceAuthed && !consentValid(now)) {
+                                        // Enforce active-pair consent deadline BEFORE sending any queued data
+                                        if (@pairConsentGranted && !consentValid(now)) {
                                             running <- false
                                         };
 
@@ -617,16 +677,18 @@ pub def webrtcAcceptOfferWithClose(
                                                     shuttingDown <- true;
                                                     shutdownStartMs <- now;
                                                     if (dtlsIsAuthenticated(dtls) && consentValid(now)) {
-                                                        sctpShutdown(sctp);
-                                                        let _ = flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort);
-                                                        ()
+                                                        // RFC 9260 §9.2: enters SHUTDOWN-PENDING to drain queued data before SHUTDOWN
+                                                        sctpShutdown(sctp, now);
+                                                        if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                            running <- false
+                                                        }
                                                     } else {
                                                         running <- false
                                                     };
                                                     keepDrain <- false
                                                 },
                                                 Some(DcCloseStream(sid)) -> {
-                                                    if (dtlsIsAuthenticated(dtls) && sctpIsEstablished(sctp)) {
+                                                    if (dtlsIsAuthenticated(dtls) && sctpIsEstablished(sctp) && consentValid(now)) {
                                                         match sctpResetOutgoingStream(sctp, sid, now) {
                                                             Ok(()) ->
                                                                 if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
@@ -641,7 +703,7 @@ pub def webrtcAcceptOfferWithClose(
                                                     }
                                                 },
                                                 Some(DcSend(sid, ppid, rawStr)) ->
-                                                    if (!dtlsIsAuthenticated(dtls) || !sctpIsEstablished(sctp)) {
+                                                    if (!dtlsIsAuthenticated(dtls) || !sctpIsEstablished(sctp) || !consentValid(now)) {
                                                         deferredCmd <- Some(DcSend(sid, ppid, rawStr));
                                                         keepDrain <- false
                                                     } else {
@@ -653,12 +715,10 @@ pub def webrtcAcceptOfferWithClose(
                                                                 processed <- @processed + 1
                                                             },
                                                             Err(e) if (e == "SCTP transmit queue full") -> {
-                                                                // Preserve strict FIFO order: retain message and retry once SACK frees space!
                                                                 deferredCmd <- Some(DcSend(sid, ppid, rawStr));
                                                                 keepDrain <- false
                                                             },
                                                             Err(_) -> {
-                                                                // Fatal non-retryable error (e.g. association closed): never drop silently!
                                                                 running <- false;
                                                                 keepDrain <- false
                                                             },
@@ -672,7 +732,7 @@ pub def webrtcAcceptOfferWithClose(
                                             match udpRecvTimeout(sock, 2048, pollMs) {
                                                 Err(_) -> running <- false,
                                                 Ok(None) ->
-                                                    if (dtlsIsAuthenticated(dtls)) drainDtlsSctp(now),
+                                                    if (dtlsIsAuthenticated(dtls) && consentValid(now)) drainDtlsSctp(now),
                                                 Ok(Some(dg)) -> {
                                                     let plen = bytesLen(dg.payload);
                                                     if (!dg.truncated && plen > 0) {
@@ -685,75 +745,55 @@ pub def webrtcAcceptOfferWithClose(
                                                                         if (stunVerifyIncomingRequest(dg.payload, sp, localUfrag, remoteUfrag, localPwd)) {
                                                                             let resp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, localPwd);
                                                                             let _ = udpSendTo(sock, dg.ip, dg.port, resp);
-                                                                            let switching = (sp.useCandidate && (dg.ip != @peerIp || dg.port != @peerPort))
-                                                                                || strLen(@peerIp) == 0;
+                                                                            let switching = !@pairKnown
+                                                                                || (sp.useCandidate && (dg.ip != @peerIp || dg.port != @peerPort));
                                                                             if (switching) {
+                                                                                // New candidate pair: require OUR STUN check response before sending DTLS/SCTP!
                                                                                 pairGen <- @pairGen + 1;
                                                                                 peerIp <- dg.ip;
                                                                                 peerPort <- dg.port;
-                                                                                iceAuthed <- true;
-                                                                                lastConsentMs <- now;
+                                                                                pairKnown <- true;
+                                                                                pairConsentGranted <- false;
+                                                                                earlyDtlsBuf <- vecNew();
+                                                                                pairSelectedMs <- now;
                                                                                 lastConsentReqMs <- now;
                                                                                 consentInterval <- nextConsentIntervalMs();
-                                                                                // Immediately verify consent for this specific candidate pair
                                                                                 sendIceCheck(sock, pendingChecks, dg.ip, dg.port, @pairGen, remoteUfrag, localUfrag, remotePwd, tieBreaker)
-                                                                            };
-                                                                            if (!isDtlsServer && !@dtlsClientStarted && strLen(@peerIp) > 0) {
-                                                                                dtlsClientStarted <- true;
-                                                                                let _ = dtlsFeed(dtls, bytesFromString(""));
-                                                                                drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
                                                                             }
                                                                         }
                                                                     } else if (sp.msgType == 0x0101) {
                                                                         match matchPendingStunResponse(pendingChecks, dg.payload, sp, dg.ip, dg.port, remotePwd) {
                                                                             None -> (),
                                                                             Some(respGen) ->
-                                                                                if (strLen(@peerIp) == 0) {
-                                                                                    pairGen <- @pairGen + 1;
+                                                                                if (!@pairKnown) {
+                                                                                    pairGen <- respGen;
                                                                                     peerIp <- dg.ip;
                                                                                     peerPort <- dg.port;
-                                                                                    iceAuthed <- true;
-                                                                                    lastConsentMs <- now;
+                                                                                    pairKnown <- true;
+                                                                                    pairSelectedMs <- now;
                                                                                     lastConsentReqMs <- now;
                                                                                     consentInterval <- nextConsentIntervalMs();
-                                                                                    if (!isDtlsServer && !@dtlsClientStarted) {
-                                                                                        dtlsClientStarted <- true;
-                                                                                        let _ = dtlsFeed(dtls, bytesFromString(""));
-                                                                                        drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
-                                                                                    }
+                                                                                    onConsentGrantedForActivePair(now)
                                                                                 } else if (dg.ip == @peerIp && dg.port == @peerPort && respGen == @pairGen) {
-                                                                                    // RFC 7675 §5.1: ONLY a response for the active candidate pair & generation refreshes consent!
-                                                                                    lastConsentMs <- now
+                                                                                    // RFC 7675 §5.1: matched authenticated response for active (ip, port, gen)
+                                                                                    if (!@pairConsentGranted) {
+                                                                                        onConsentGrantedForActivePair(now)
+                                                                                    } else {
+                                                                                        lastConsentMs <- now
+                                                                                    }
                                                                                 },
                                                                         }
                                                                     },
                                                             }
                                                         } else if (b0 >= 20 && b0 <= 63) {
-                                                            // DTLS packet: accept ONLY from active ICE-authenticated pair, respecting RX backpressure budget
-                                                            if (@iceAuthed && dg.ip == @peerIp && dg.port == @peerPort) {
-                                                                let allowFeed = !dtlsIsAuthenticated(dtls)
-                                                                    || atomicLoad(rxPendingMsgs) < maxRxPendingMsgs();
-                                                                if (allowFeed) {
-                                                                    let step = dtlsFeed(dtls, dg.payload);
-                                                                    drainDtlsToUdp(sock, dtls, @peerIp, @peerPort);
-                                                                    match step {
-                                                                        DtlsFailed -> running <- false,
-                                                                        DtlsHandshaking -> (),
-                                                                        DtlsReady ->
-                                                                            if (!dtlsIsAuthenticated(dtls)) {
-                                                                                running <- false
-                                                                            } else {
-                                                                                if (@dtlsReadyMs == 0) dtlsReadyMs <- now;
-                                                                                if (!isDtlsServer && !@sctpInitSent) {
-                                                                                    sctpInitSent <- true;
-                                                                                    sctpSendInit(sctp, now);
-                                                                                    if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
-                                                                                        running <- false
-                                                                                    }
-                                                                                };
-                                                                                drainDtlsSctp(now)
-                                                                            },
+                                                            if (@pairKnown && dg.ip == @peerIp && dg.port == @peerPort) {
+                                                                if (!@pairConsentGranted) {
+                                                                    // Buffer up to 4 early DTLS datagrams while awaiting our STUN 0x0101 consent check
+                                                                    if (vecLen(@earlyDtlsBuf) < 4) {
+                                                                        vecPush(@earlyDtlsBuf, dg.payload)
                                                                     }
+                                                                } else {
+                                                                    feedDtlsDatagram(dg.payload, now)
                                                                 }
                                                             }
                                                         }
@@ -767,25 +807,30 @@ pub def webrtcAcceptOfferWithClose(
                                                 running <- false
                                             };
 
-                                            // Pre-established ICE punching & DTLS retransmit timer
-                                            if (@running && (!@iceAuthed || !dtlsIsReady(dtls)) && tNow - @lastPunchMs >= 400) {
+                                            // Pre-established ICE punching, pending new-pair consent check & DTLS retransmit timer
+                                            if (@running && (!@pairConsentGranted || !dtlsIsReady(dtls)) && tNow - @lastPunchMs >= 400) {
                                                 lastPunchMs <- tNow;
-                                                punchAll();
-                                                if (@iceAuthed) {
+                                                if (@pairKnown && !@pairConsentGranted) {
+                                                    sendIceCheck(sock, pendingChecks, @peerIp, @peerPort, @pairGen, remoteUfrag, localUfrag, remotePwd, tieBreaker)
+                                                } else if (!@pairKnown) {
+                                                    punchAll()
+                                                };
+                                                if (@pairConsentGranted && consentValid(tNow)) {
                                                     dtlsHandleTimeout(dtls);
-                                                    drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
+                                                    if (!drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)) running <- false
                                                 }
                                             };
 
                                             // RFC 7675 §5.1 jittered periodic consent freshness check for active candidate pair
-                                            if (@running && @iceAuthed && strLen(@peerIp) > 0 && tNow - @lastConsentReqMs >= @consentInterval) {
+                                            if (@running && @pairConsentGranted && strLen(@peerIp) > 0 && tNow - @lastConsentReqMs >= @consentInterval) {
                                                 lastConsentReqMs <- tNow;
                                                 consentInterval <- nextConsentIntervalMs();
                                                 sendIceCheck(sock, pendingChecks, @peerIp, @peerPort, @pairGen, remoteUfrag, localUfrag, remotePwd, tieBreaker)
                                             };
 
                                             // RFC 8841 §9.3: both DTLS roles can initiate SCTP INIT (server waits 150ms to minimize collision)
-                                            if (@running && dtlsIsAuthenticated(dtls) && !@sctpInitSent && !sctpIsEstablished(sctp)
+                                            if (@running && dtlsIsAuthenticated(dtls) && consentValid(tNow)
+                                                && !@sctpInitSent && !sctpIsEstablished(sctp)
                                                 && @dtlsReadyMs > 0 && (tNow - @dtlsReadyMs >= 150)) {
                                                 sctpInitSent <- true;
                                                 sctpSendInit(sctp, tNow);
@@ -797,10 +842,10 @@ pub def webrtcAcceptOfferWithClose(
                                             // Periodic SCTP timers & consent/handshake deadline check
                                             if (@running && tNow - @lastTickMs >= 150) {
                                                 lastTickMs <- tNow;
-                                                if (dtlsIsAuthenticated(dtls)) {
+                                                if (dtlsIsAuthenticated(dtls) && consentValid(tNow)) {
                                                     let tickEvs = sctpTick(sctp, tNow);
                                                     releaseAckedAppBudget(sctp, txPendingMsgs, txPendingBytes);
-                                                    if (!consentValid(tNow) || !flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
+                                                    if (!flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)) {
                                                         running <- false
                                                     };
                                                     let tn = vecLen(tickEvs);
@@ -813,8 +858,10 @@ pub def webrtcAcceptOfferWithClose(
                                                         ti <- @ti + 1
                                                     }
                                                 };
-                                                if (!@iceAuthed) {
+                                                if (!@pairKnown) {
                                                     if (tNow - startMs > effConsentTimeout) running <- false
+                                                } else if (!@pairConsentGranted) {
+                                                    if (tNow - @pairSelectedMs > effConsentTimeout) running <- false
                                                 } else if (!consentValid(tNow)) {
                                                     running <- false
                                                 }
@@ -822,9 +869,9 @@ pub def webrtcAcceptOfferWithClose(
                                         }
                                     };
 
-                                    // If server closed abruptly, send SCTP SHUTDOWN best-effort before closing resources
-                                    if (atomicLoad(srvClosed) != 0 && dtlsIsAuthenticated(dtls) && !@shuttingDown) {
-                                        sctpShutdown(sctp);
+                                    // If server closed abruptly, send SCTP SHUTDOWN best-effort if consent is valid
+                                    if (atomicLoad(srvClosed) != 0 && dtlsIsAuthenticated(dtls) && consentValid(monotonicMs()) && !@shuttingDown) {
+                                        sctpShutdown(sctp, monotonicMs());
                                         let _ = flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort);
                                         ()
                                     };

@@ -51,13 +51,19 @@ pub data UdpDatagram {
 def isDarwin(): Bool =
     fileExists("/System/Library/CoreServices/SystemVersion.plist")
 
-def readErrno(): Int = {
+def resolveErrnoPtr(): Option Ptr = {
     let sym = if (isDarwin()) "__error" else "__errno_location";
     match dlSymDefault(sym) {
-        None -> 0,
-        Some(fp) -> readI32Le(c_call_errno_ptr(fp), 0),
+        None -> None,
+        Some(fp) -> Some(c_call_errno_ptr(fp)),
     }
 }
+
+def readErrnoPtr(errPtr: Option Ptr): Int =
+    match errPtr {
+        None -> 0,
+        Some(p) -> readI32Le(p, 0),
+    }
 
 def clampPollTimeoutMs(ms: Int): Int =
     if (ms < 0) 0
@@ -267,6 +273,8 @@ pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (
         let res = if (fd < 0) {
             Err("udp socket closed")
         } else {
+            // Resolve current thread's errno pointer BEFORE poll/recvfrom so no syscall clobbers EINTR.
+            let errnoPtr = resolveErrnoPtr();
             let effTimeout = clampPollTimeoutMs(timeoutMs);
             let deadline = monotonicMs() + effTimeout;
             let pfd = allocBytes(8);
@@ -287,7 +295,7 @@ pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (
                     outRes <- Ok(None);
                     done <- true
                 } else if (ready < 0) {
-                    if (readErrno() == 4 && monotonicMs() < deadline) {
+                    if (readErrnoPtr(errnoPtr) == 4 && monotonicMs() < deadline) {
                         () // EINTR: retry until deadline
                     } else {
                         outRes <- Err("poll failed on udp socket");
@@ -307,7 +315,7 @@ pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (
                         writeI32Le(slen, 0, 16);
                         let n = c_recvfrom(intToI32(fd), buf, allocCap, intToI32(0), sa, slen);
                         if (n < 0) {
-                            if (readErrno() == 4 && monotonicMs() < deadline) {
+                            if (readErrnoPtr(errnoPtr) == 4 && monotonicMs() < deadline) {
                                 () // EINTR: retry
                             } else {
                                 outRes <- Err("recvfrom failed on udp socket");
@@ -552,11 +560,12 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
             match dnsQuestionMatches(pkt, expectedQName) {
                 None -> None,
                 Some(ansStart) -> {
-                    let targetName = cell canonicalHostLower(expectedHost);
+                    // Collect all valid IN A and CNAME records first so out-of-order CNAME chains resolve cleanly.
+                    let cnames: Vec (String, String) = vecNew();
+                    let aRecs: Vec (String, String) = vecNew();
                     let off = cell ansStart;
                     let a = cell 0;
-                    let found = cell None;
-                    while (@a < anCount && @off < n && match @found { Some(_) -> false, None -> true }) {
+                    while (@a < anCount && @off < n) {
                         match decodeDnsName(pkt, @off) {
                             None -> off <- n,
                             Some((ownerName, nameEnd)) ->
@@ -570,12 +579,11 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
                                     if (rdataOff + rdlen > n) {
                                         off <- n
                                     } else {
-                                        if (rclass == 1 && ownerName == @targetName) {
+                                        if (rclass == 1) {
                                             if (rtype == 5) {
-                                                // Follow CNAME chain belonging to the queried owner
                                                 match decodeDnsName(pkt, rdataOff) {
                                                     Some((cnameTarget, _)) if (strLen(cnameTarget) > 0) ->
-                                                        targetName <- cnameTarget,
+                                                        vecPush(cnames, (ownerName, cnameTarget)),
                                                     _ -> (),
                                                 }
                                             } else if (rtype == 1 && rdlen == 4) {
@@ -584,7 +592,7 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
                                                 let ip2 = bytesGet(pkt, rdataOff + 2);
                                                 let ip3 = bytesGet(pkt, rdataOff + 3);
                                                 if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
-                                                    found <- Some(formatIpv4Quad(ip0, ip1, ip2, ip3))
+                                                    vecPush(aRecs, (ownerName, formatIpv4Quad(ip0, ip1, ip2, ip3)))
                                                 }
                                             }
                                         };
@@ -593,6 +601,37 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
                                 },
                         };
                         a <- @a + 1
+                    };
+
+                    // Follow bounded CNAME chain (<= 8 hops) starting from queried canonical owner name
+                    let curName = cell canonicalHostLower(expectedHost);
+                    let found = cell None;
+                    let hop = cell 0;
+                    while (@hop < 9 && match @found { Some(_) -> false, None -> true }) {
+                        // Look for A record matching curName
+                        let an = vecLen(aRecs);
+                        let ai = cell 0;
+                        while (@ai < an && match @found { Some(_) -> false, None -> true }) {
+                            let (own, ip) = vecGetOr(aRecs, @ai, ("", ""));
+                            if (own == @curName) found <- Some(ip);
+                            ai <- @ai + 1
+                        };
+                        if (match @found { Some(_) -> false, None -> true }) {
+                            // Advance one CNAME hop if available
+                            let cn = vecLen(cnames);
+                            let ci = cell 0;
+                            let nextCname = cell None;
+                            while (@ci < cn && match @nextCname { Some(_) -> false, None -> true }) {
+                                let (own, tgt) = vecGetOr(cnames, @ci, ("", ""));
+                                if (own == @curName) nextCname <- Some(tgt);
+                                ci <- @ci + 1
+                            };
+                            match @nextCname {
+                                Some(tgt) -> curName <- tgt,
+                                None -> hop <- 9,
+                            }
+                        };
+                        hop <- @hop + 1
                     };
                     @found
                 },
