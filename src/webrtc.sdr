@@ -42,7 +42,7 @@ pub def webrtcDefaultConfig(): WebRtcConfig = {
     }
 }
 
-pub data WebRtcServer {
+pub opaque data WebRtcServer {
     dtlsCtx: DtlsContext,
     activePeers: AtomicInt,
     closed: AtomicInt,
@@ -73,13 +73,17 @@ data DcOutCmd {
     DcShutdown,
 }
 
-pub data DataChannel {
+pub opaque data DataChannel {
     peerId: String,
     streamId: Int,
     label: String,
     txCh: Chan DcOutCmd,
     closed: AtomicInt,
 }
+
+pub def dcPeerId(dc: DataChannel): String = dc.peerId
+pub def dcStreamId(dc: DataChannel): Int = dc.streamId
+pub def dcLabel(dc: DataChannel): String = dc.label
 
 pub def dcSendRaw(dc: DataChannel, payload: String): Result Void String =
     if (atomicLoad(dc.closed) != 0) Err("datachannel closed")

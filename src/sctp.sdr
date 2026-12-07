@@ -172,7 +172,7 @@ data FragBuf {
     buf: Cell Bytes,
 }
 
-pub data SctpEndpoint {
+pub opaque data SctpEndpoint {
     localPort: Cell Int,
     remotePort: Cell Int,
     myVtag: Int,
