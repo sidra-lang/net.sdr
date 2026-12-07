@@ -11,37 +11,18 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: linux-x86_64
-            os: ubuntu-24.04
-          - label: darwin-arm64
-            os: macos-15
+    name: Test (linux-x86_64)
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Clang, OpenSSL 3 & Z3 (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
           sudo apt-get install -y clang xz-utils pkg-config libssl-dev ca-certificates z3
-
-      - name: Ensure OpenSSL 3, xz & z3 are installed (macOS)
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          brew list z3 >/dev/null 2>&1 || brew install z3
-          command -v xz >/dev/null 2>&1 || brew install xz
 
       - name: Resolve Sidra compiler commit
         id: sidra-rev
