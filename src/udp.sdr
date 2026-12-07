@@ -1,13 +1,13 @@
 // Pure-Sidra POSIX UDP sockets (`net.udp`) via direct libc FFI (zero C shims).
-// Supports macOS (Darwin arm64/x86_64) and Linux (x86_64/arm64):
-// - Atomic SOCK_CLOEXEC on Linux; non-variadic __fcntl syscall via dlSymDefault on Darwin
+// Supports macOS 14+ (Darwin arm64/x86_64) and Linux (x86_64/arm64):
+// - Atomic SOCK_CLOEXEC on Linux; non-variadic __fcntl syscall via dlSymDefault on Darwin (macOS 14+)
 // - Opaque UdpSocket protected by MVar for one-shot idempotent close (no FD-reuse races)
-// - Portable poll(2) timeouts, zero-byte datagram preservation, truncation detection,
-//   and validated RFC 1035 DNS A resolution.
+// - Portable poll(2) timeouts with EINTR retry & ABI bounds clamping, zero-byte datagram preservation,
+//   truncation detection, and validated RFC 1035 DNS A resolution (owner & CNAME chain verified).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesSlice, bytesWithPtr}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesToString, bytesWithPtr}
 use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
 use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
@@ -15,7 +15,7 @@ use std.rand.{fromEntropy, nextInt}
 use sys.fs.{fileExists, readFile}
 use sys.time.{monotonicMs}
 use sys.ffi.{
-    allocBytes, setByte, byteAt, readU16Le, writeU16Le, writeI32Le, readI64Le, writeI64Le,
+    allocBytes, setByte, byteAt, readU16Le, writeU16Le, readI32Le, writeI32Le, readI64Le, writeI64Le,
     ptrFromInt, dlSymDefault
 }
 
@@ -25,15 +25,17 @@ extern "getsockname" def c_getsockname(fd: Int32, addr: Ptr, addrLenPtr: Ptr): I
 extern "sendto" def c_sendto(fd: Int32, buf: ScopedPtr, len: Int, flags: Int32, addr: Ptr, addrLen: Int32): Int
 extern "sendto" def c_sendto_ptr(fd: Int32, buf: Ptr, len: Int, flags: Int32, addr: Ptr, addrLen: Int32): Int
 extern "recvfrom" def c_recvfrom(fd: Int32, buf: Ptr, len: Int, flags: Int32, addr: Ptr, addrLenPtr: Ptr): Int
-extern "poll" def c_poll(fds: Ptr, nfds: Int32, timeoutMs: Int32): Int32
+// nfds_t is unsigned long on 64-bit Linux and unsigned int on Darwin; 64-bit Int zero-extends cleanly on both.
+extern "poll" def c_poll(fds: Ptr, nfds: Int, timeoutMs: Int32): Int32
 extern "fcntl" def c_fcntl2(fd: Int32, cmd: Int32): Int32
 extern "close" def c_close(fd: Int32): Int32
 extern "getifaddrs" def c_getifaddrs(outPtr: Ptr): Int32
 extern "freeifaddrs" def c_freeifaddrs(ifa: Ptr): Void
 extern "getpid" def c_getpid(): Int32
 
-// Non-variadic 3-arg Darwin syscall stub (`__fcntl`) invoked via function pointer so Linux never links it.
+// Non-variadic 3-arg Darwin syscall stub (`__fcntl`, macOS 14+ libsystem_kernel) & errno accessor via dlsym.
 extern ptr def c_call_fcntl3(fp: Ptr, fd: Int32, cmd: Int32, arg: Int): Int32
+extern ptr def c_call_errno_ptr(fp: Ptr): Ptr
 
 pub opaque data UdpSocket {
     fdBox: MVar Int,
@@ -48,6 +50,19 @@ pub data UdpDatagram {
 
 def isDarwin(): Bool =
     fileExists("/System/Library/CoreServices/SystemVersion.plist")
+
+def readErrno(): Int = {
+    let sym = if (isDarwin()) "__error" else "__errno_location";
+    match dlSymDefault(sym) {
+        None -> 0,
+        Some(fp) -> readI32Le(c_call_errno_ptr(fp), 0),
+    }
+}
+
+def clampPollTimeoutMs(ms: Int): Int =
+    if (ms < 0) 0
+    else if (ms > 2147483647) 2147483647
+    else ms
 
 pub def parseIpv4Quad(ip: String): Option (Int, Int, Int, Int) = {
     let parts = strSplitChar(ip, '.');
@@ -113,7 +128,7 @@ def setCloexecDarwin(fd: Int): Result Void String =
                     Err("__fcntl(F_SETFD, FD_CLOEXEC) failed")
                 } else {
                     let after = i32ToInt(c_call_fcntl3(fp, intToI32(fd), intToI32(1), 0));
-                    if ((after & 1) == 1) Ok(()) else Err("FD_CLOEXEC verification failed")
+                    if (after >= 0 && (after & 1) == 1) Ok(()) else Err("FD_CLOEXEC verification failed")
                 }
             }
         },
@@ -129,7 +144,6 @@ def queryFdCloexec(fd: Int): Result Bool String =
             },
         }
     } else {
-        // 2-argument F_GETFD has no variadic arguments on Linux.
         let fl = i32ToInt(c_fcntl2(intToI32(fd), intToI32(1)));
         if (fl < 0) Err("fcntl(F_GETFD) failed") else Ok((fl & 1) == 1)
     }
@@ -242,52 +256,76 @@ pub def udpSendTo(sock: UdpSocket, ip: String, port: Int, payload: Bytes): Resul
     }
 
 /// Wait up to `timeoutMs` for an incoming UDP datagram.
-/// - Returns `Ok(None)` on timeout.
+/// - Returns `Ok(None)` on timeout; retries `EINTR` up to the deadline.
 /// - Preserves valid zero-byte datagrams (`Ok(Some(UdpDatagram { payload: empty, ... }))`).
-/// - Honors `maxBytes` strictly and sets `truncated = true` if the datagram exceeded `maxBytes`.
+/// - Honors `maxBytes` in `0..65535` strictly and sets `truncated = true` if exceeded.
 pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (Option UdpDatagram) String =
-    if (maxBytes < 0) {
-        Err("maxBytes must be >= 0")
+    if (maxBytes < 0 || maxBytes > 65535) {
+        Err("maxBytes must be in 0..65535")
     } else {
         let fd = mvarTake(sock.fdBox);
         let res = if (fd < 0) {
             Err("udp socket closed")
         } else {
+            let effTimeout = clampPollTimeoutMs(timeoutMs);
+            let deadline = monotonicMs() + effTimeout;
             let pfd = allocBytes(8);
             writeI32Le(pfd, 0, fd);
             writeU16Le(pfd, 4, 1); // POLLIN
             writeU16Le(pfd, 6, 0);
-            let waitMs = if (timeoutMs < 0) 0 else timeoutMs;
-            let ready = i32ToInt(c_poll(pfd, intToI32(1), intToI32(waitMs)));
-            if (ready == 0) {
-                Ok(None)
-            } else if (ready < 0) {
-                Err("poll failed on udp socket")
-            } else {
-                let revents = readU16Le(pfd, 6);
-                if ((revents & 1) == 0) {
-                    if ((revents & 56) != 0) Err("udp socket error or closed")
-                    else Ok(None)
-                } else {
-                    // Allocate maxBytes + 1 so we detect datagrams larger than maxBytes portably.
-                    let allocCap = maxBytes + 1;
-                    let buf = allocBytes(allocCap);
-                    let sa = allocBytes(16);
-                    let slen = allocBytes(4);
-                    writeI32Le(slen, 0, 16);
-                    let n = c_recvfrom(intToI32(fd), buf, allocCap, intToI32(0), sa, slen);
-                    if (n < 0) {
-                        Err("recvfrom failed on udp socket")
+
+            let done = cell false;
+            let outRes: Cell (Result (Option UdpDatagram) String) = cell Ok(None);
+            while (!@done) {
+                let rem = if (effTimeout == 0) 0 else {
+                    let r = deadline - monotonicMs();
+                    if (r < 0) 0 else clampPollTimeoutMs(r)
+                };
+                writeU16Le(pfd, 6, 0);
+                let ready = i32ToInt(c_poll(pfd, 1, intToI32(rem)));
+                if (ready == 0) {
+                    outRes <- Ok(None);
+                    done <- true
+                } else if (ready < 0) {
+                    if (readErrno() == 4 && monotonicMs() < deadline) {
+                        () // EINTR: retry until deadline
                     } else {
-                        let trunc = n > maxBytes;
-                        let keep = if (trunc) maxBytes else n;
-                        let out = bytesNew();
-                        if (keep > 0) bytesPushPtr(out, buf, keep);
-                        let (ip, port) = readSockaddrIn(sa);
-                        Ok(Some(UdpDatagram { payload: out, ip: ip, port: port, truncated: trunc }))
+                        outRes <- Err("poll failed on udp socket");
+                        done <- true
+                    }
+                } else {
+                    let revents = readU16Le(pfd, 6);
+                    if ((revents & 1) == 0) {
+                        if ((revents & 56) != 0) outRes <- Err("udp socket error or closed")
+                        else outRes <- Ok(None);
+                        done <- true
+                    } else {
+                        let allocCap = maxBytes + 1;
+                        let buf = allocBytes(allocCap);
+                        let sa = allocBytes(16);
+                        let slen = allocBytes(4);
+                        writeI32Le(slen, 0, 16);
+                        let n = c_recvfrom(intToI32(fd), buf, allocCap, intToI32(0), sa, slen);
+                        if (n < 0) {
+                            if (readErrno() == 4 && monotonicMs() < deadline) {
+                                () // EINTR: retry
+                            } else {
+                                outRes <- Err("recvfrom failed on udp socket");
+                                done <- true
+                            }
+                        } else {
+                            let trunc = n > maxBytes;
+                            let keep = if (trunc) maxBytes else n;
+                            let out = bytesNew();
+                            if (keep > 0) bytesPushPtr(out, buf, keep);
+                            let (ip, port) = readSockaddrIn(sa);
+                            outRes <- Ok(Some(UdpDatagram { payload: out, ip: ip, port: port, truncated: trunc }));
+                            done <- true
+                        }
                     }
                 }
-            }
+            };
+            @outRes
         };
         mvarPut(sock.fdBox, fd);
         res
@@ -346,7 +384,7 @@ pub def udpPrimaryIpv4(): String = {
 }
 
 // ---------------------------------------------------------------------------
-// Validated RFC 1035 DNS A resolution (prefers /etc/resolv.conf nameservers)
+// Validated RFC 1035 DNS A resolution (prefers /etc/resolv.conf, verifies owner/CNAME)
 // ---------------------------------------------------------------------------
 
 def encodeDnsQName(host: String): Bytes = {
@@ -364,7 +402,6 @@ def encodeDnsQName(host: String): Bytes = {
                     let i = cell 0;
                     while (@i < n) {
                         let ch = strByteAt(lbl, @i) & 255;
-                        // Canonical lowercase for case-insensitive matching
                         let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
                         bytesPushByte(out, lc);
                         i <- @i + 1
@@ -375,6 +412,32 @@ def encodeDnsQName(host: String): Bytes = {
     };
     bytesPushByte(out, 0);
     out
+}
+
+def canonicalHostLower(host: String): String = {
+    let out = bytesNew();
+    let cur = cell strSplitChar(host, '.');
+    let go = cell true;
+    while (@go) {
+        match @cur {
+            Nil -> go <- false,
+            Cons(lbl, rest) -> {
+                cur <- rest;
+                let n = strLen(lbl);
+                if (n > 0) {
+                    if (bytesLen(out) > 0) bytesPushByte(out, 46);
+                    let i = cell 0;
+                    while (@i < n) {
+                        let ch = strByteAt(lbl, @i) & 255;
+                        let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+                        bytesPushByte(out, lc);
+                        i <- @i + 1
+                    }
+                }
+            },
+        }
+    };
+    bytesToString(out)
 }
 
 def buildDnsAQuery(txId: Int, qname: Bytes): Bytes = {
@@ -398,23 +461,52 @@ def buildDnsAQuery(txId: Int, qname: Bytes): Bytes = {
     b
 }
 
-def skipDnsName(pkt: Bytes, startOff: Int): Int = {
+// Decode a DNS compressed name at `startOff`, returning `Some((canonicalLowerName, nextOffsetAfterName))`.
+def decodeDnsName(pkt: Bytes, startOff: Int): Option (String, Int) = {
     let n = bytesLen(pkt);
     let off = cell startOff;
+    let nextOff = cell -1;
+    let jumped = cell false;
+    let hops = cell 0;
+    let out = bytesNew();
+    let ok = cell true;
     let done = cell false;
-    while (@off < n && !@done) {
-        let b = bytesGet(pkt, @off);
-        if (b == 0) {
-            off <- @off + 1;
-            done <- true
-        } else if ((b & 192) == 192) {
-            off <- @off + 2;
-            done <- true
+    while (@ok && !@done) {
+        if (@off < 0 || @off >= n || @hops > 16 || bytesLen(out) > 255) {
+            ok <- false
         } else {
-            off <- @off + 1 + b
+            let b = bytesGet(pkt, @off) & 255;
+            if (b == 0) {
+                if (!@jumped) nextOff <- @off + 1;
+                done <- true
+            } else if ((b & 192) == 192) {
+                if (@off + 1 >= n) {
+                    ok <- false
+                } else {
+                    let ptr = ((b & 63) << 8) | (bytesGet(pkt, @off + 1) & 255);
+                    if (!@jumped) {
+                        nextOff <- @off + 2;
+                        jumped <- true
+                    };
+                    off <- ptr;
+                    hops <- @hops + 1
+                }
+            } else if ((b & 192) != 0 || @off + 1 + b > n) {
+                ok <- false
+            } else {
+                if (bytesLen(out) > 0) bytesPushByte(out, 46);
+                let i = cell 0;
+                while (@i < b) {
+                    let ch = bytesGet(pkt, @off + 1 + @i) & 255;
+                    let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+                    bytesPushByte(out, lc);
+                    i <- @i + 1
+                };
+                off <- @off + 1 + b
+            }
         }
     };
-    @off
+    if (@ok && @nextOff >= 0) Some((bytesToString(out), @nextOff)) else None
 }
 
 def dnsQuestionMatches(pkt: Bytes, expectedQName: Bytes): Option Int = {
@@ -441,7 +533,7 @@ def dnsQuestionMatches(pkt: Bytes, expectedQName: Bytes): Option Int = {
     }
 }
 
-def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedQName: Bytes): Option String = {
+def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expectedQName: Bytes): Option String = {
     let n = bytesLen(pkt);
     if (n < 12) {
         None
@@ -450,41 +542,55 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedQName: Bytes): Opti
         let flagsHi = bytesGet(pkt, 2);
         let flagsLo = bytesGet(pkt, 3);
         let isResponse = (flagsHi & 0x80) != 0;
+        let isTruncated = (flagsHi & 0x02) != 0;
         let rcode = flagsLo & 0x0F;
         let qdCount = (bytesGet(pkt, 4) << 8) | bytesGet(pkt, 5);
         let anCount = (bytesGet(pkt, 6) << 8) | bytesGet(pkt, 7);
-        if (tx != expectedTxId || !isResponse || rcode != 0 || qdCount != 1 || anCount <= 0) {
+        if (tx != expectedTxId || !isResponse || isTruncated || rcode != 0 || qdCount != 1 || anCount <= 0) {
             None
         } else {
             match dnsQuestionMatches(pkt, expectedQName) {
                 None -> None,
                 Some(ansStart) -> {
+                    let targetName = cell canonicalHostLower(expectedHost);
                     let off = cell ansStart;
                     let a = cell 0;
                     let found = cell None;
                     while (@a < anCount && @off < n && match @found { Some(_) -> false, None -> true }) {
-                        let nameEnd = skipDnsName(pkt, @off);
-                        if (nameEnd + 10 > n) {
-                            off <- n
-                        } else {
-                            let rtype = (bytesGet(pkt, nameEnd) << 8) | bytesGet(pkt, nameEnd + 1);
-                            let rclass = (bytesGet(pkt, nameEnd + 2) << 8) | bytesGet(pkt, nameEnd + 3);
-                            let rdlen = (bytesGet(pkt, nameEnd + 8) << 8) | bytesGet(pkt, nameEnd + 9);
-                            let rdataOff = nameEnd + 10;
-                            if (rdataOff + rdlen > n) {
-                                off <- n
-                            } else {
-                                if (rtype == 1 && rclass == 1 && rdlen == 4) {
-                                    let ip0 = bytesGet(pkt, rdataOff);
-                                    let ip1 = bytesGet(pkt, rdataOff + 1);
-                                    let ip2 = bytesGet(pkt, rdataOff + 2);
-                                    let ip3 = bytesGet(pkt, rdataOff + 3);
-                                    if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
-                                        found <- Some(formatIpv4Quad(ip0, ip1, ip2, ip3))
+                        match decodeDnsName(pkt, @off) {
+                            None -> off <- n,
+                            Some((ownerName, nameEnd)) ->
+                                if (nameEnd + 10 > n) {
+                                    off <- n
+                                } else {
+                                    let rtype = (bytesGet(pkt, nameEnd) << 8) | bytesGet(pkt, nameEnd + 1);
+                                    let rclass = (bytesGet(pkt, nameEnd + 2) << 8) | bytesGet(pkt, nameEnd + 3);
+                                    let rdlen = (bytesGet(pkt, nameEnd + 8) << 8) | bytesGet(pkt, nameEnd + 9);
+                                    let rdataOff = nameEnd + 10;
+                                    if (rdataOff + rdlen > n) {
+                                        off <- n
+                                    } else {
+                                        if (rclass == 1 && ownerName == @targetName) {
+                                            if (rtype == 5) {
+                                                // Follow CNAME chain belonging to the queried owner
+                                                match decodeDnsName(pkt, rdataOff) {
+                                                    Some((cnameTarget, _)) if (strLen(cnameTarget) > 0) ->
+                                                        targetName <- cnameTarget,
+                                                    _ -> (),
+                                                }
+                                            } else if (rtype == 1 && rdlen == 4) {
+                                                let ip0 = bytesGet(pkt, rdataOff);
+                                                let ip1 = bytesGet(pkt, rdataOff + 1);
+                                                let ip2 = bytesGet(pkt, rdataOff + 2);
+                                                let ip3 = bytesGet(pkt, rdataOff + 3);
+                                                if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
+                                                    found <- Some(formatIpv4Quad(ip0, ip1, ip2, ip3))
+                                                }
+                                            }
+                                        };
+                                        off <- rdataOff + rdlen
                                     }
-                                };
-                                off <- rdataOff + rdlen
-                            }
+                                },
                         };
                         a <- @a + 1
                     };
@@ -567,8 +673,8 @@ pub def udpResolveIpv4(host: String, timeoutMs: Int): Result String String =
                 let rem = deadline - monotonicMs();
                 let slice = if (rem > 100) 100 else (if (rem < 1) 1 else rem);
                 match udpRecvTimeout(sock, 1500, slice) {
-                    Ok(Some(dg)) if (dg.port == 53 && vecContainsStr(resolvers, dg.ip)) ->
-                        match parseDnsAResponse(dg.payload, txId, qname) {
+                    Ok(Some(dg)) if (!dg.truncated && dg.port == 53 && vecContainsStr(resolvers, dg.ip)) ->
+                        match parseDnsAResponse(dg.payload, txId, host, qname) {
                             Some(ip) -> found <- Some(ip),
                             None -> (),
                         },

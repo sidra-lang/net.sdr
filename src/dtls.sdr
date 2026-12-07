@@ -75,12 +75,12 @@ extern "X509_digest" def c_X509_digest(x: Ptr, md: Ptr, outBuf: Ptr, outLen: Ptr
 // WebRTC verifies peer identity via SDP a=fingerprint:sha-256 rather than WebPKI CAs.
 pub extern "sidra_net_dtls_verify_any" def dtlsVerifyAny(_preverify: Int32, _ctx: Option Ptr): Int32 = intToI32(1)
 
-pub def dtlsMaxAppPayload(): Int = 1150
+pub def dtlsMaxAppPayload(): Int = 1120
 
-/// Generate `count` cryptographically secure random bytes using OpenSSL `RAND_bytes`.
+/// Generate `count` (`0..65536`) cryptographically secure random bytes using OpenSSL `RAND_bytes`.
 pub def dtlsRandomBytes(count: Int): Result Bytes String =
-    if (count < 0) {
-        Err("count must be >= 0")
+    if (count < 0 || count > 65536) {
+        Err("random byte count out of range (0..65536)")
     } else if (count == 0) {
         Ok(bytesNew())
     } else {
@@ -348,7 +348,7 @@ pub def dtlsNewSession(ctx: DtlsContext, isServer: Bool): Result DtlsSession Str
                                     let _ = c_BIO_ctrl(wbio, intToI32(130), -1, None);
                                     // SSL_set_bio transfers ownership of both BIOs to `ssl`.
                                     c_SSL_set_bio(ssl, rbio, wbio);
-                                    let mtuRc = c_SSL_ctrl(ssl, intToI32(17), 1180, None);
+                                    let mtuRc = c_SSL_ctrl(ssl, intToI32(17), 1200, None);
                                     if (mtuRc <= 0) {
                                         c_SSL_free(ssl);
                                         Err("SSL_set_mtu failed")
@@ -372,6 +372,16 @@ pub def dtlsNewSession(ctx: DtlsContext, isServer: Bool): Result DtlsSession Str
             },
     }
 }
+
+/// Allocate a DTLS 1.2 session with a mandatory pinned 32-byte SHA-256 fingerprint (`95` chars).
+pub def dtlsNewAuthenticatedSession(ctx: DtlsContext, isServer: Bool, expectedFp: String): Result DtlsSession String =
+    if (strLen(expectedFp) != 95) {
+        Err("expectedFp must be a 95-char canonical SHA-256 fingerprint")
+    } else {
+        let sess = dtlsNewSession(ctx, isServer)?;
+        dtlsSetExpectedFingerprint(sess, expectedFp);
+        Ok(sess)
+    }
 
 /// Pin an expected uppercase SHA-256 peer certificate fingerprint on `sess`.
 pub def dtlsSetExpectedFingerprint(sess: DtlsSession, expectedFp: String): Void = {
@@ -429,9 +439,14 @@ pub def dtlsFeed(sess: DtlsSession, pkt: Bytes): DtlsStep = {
         match (ptrFromInt(st.sslAddr), ptrFromInt(st.rbioAddr)) {
             (Some(ssl), Some(rbio)) -> {
                 let plen = bytesLen(pkt);
+                let pendingIn = c_BIO_ctrl(rbio, intToI32(10), 0, None);
                 let writeOk = if (plen > 0) {
-                    let written = bytesWithPtr(pkt, (p, len) -> i32ToInt(c_BIO_write(rbio, p, intToI32(len))));
-                    written == plen
+                    if (pendingIn + plen > 65536) {
+                        false
+                    } else {
+                        let written = bytesWithPtr(pkt, (p, len) -> i32ToInt(c_BIO_write(rbio, p, intToI32(len))));
+                        written == plen
+                    }
                 } else true;
                 if (!writeOk) {
                     mvarPut(sess.inner, st);
@@ -450,7 +465,14 @@ pub def dtlsFeed(sess: DtlsSession, pkt: Bytes): DtlsStep = {
                     };
                     match doneNow {
                         DtlsReady ->
-                            if (strLen(st.expectedFp) > 0 && !st.peerVerified) {
+                            if (st.peerVerified) {
+                                mvarPut(sess.inner, st);
+                                DtlsReady
+                            } else if (strLen(st.expectedFp) != 95) {
+                                // Secure-by-default: refuse to enter Ready without a pinned 32-byte SHA-256 fingerprint.
+                                mvarPut(sess.inner, st);
+                                DtlsFailed
+                            } else {
                                 match readPeerFpLocked(ssl) {
                                     Some(actualFp) if (actualFp == st.expectedFp) -> {
                                         mvarPut(sess.inner, DtlsSessInner {
@@ -464,9 +486,6 @@ pub def dtlsFeed(sess: DtlsSession, pkt: Bytes): DtlsStep = {
                                         DtlsFailed
                                     },
                                 }
-                            } else {
-                                mvarPut(sess.inner, st);
-                                DtlsReady
                             },
                         other -> {
                             mvarPut(sess.inner, st);
@@ -506,7 +525,7 @@ pub def dtlsRead(sess: DtlsSession): Result (Option Bytes) String = {
     let st = mvarTake(sess.inner);
     let res = if (st.closed) {
         Err("dtls session closed")
-    } else if (strLen(st.expectedFp) > 0 && !st.peerVerified) {
+    } else if (!st.peerVerified) {
         Err("dtls peer fingerprint not verified")
     } else {
         match ptrFromInt(st.sslAddr) {
@@ -545,7 +564,7 @@ pub def dtlsWrite(sess: DtlsSession, payload: Bytes): Result Void String = {
         let st = mvarTake(sess.inner);
         let res = if (st.closed) {
             Err("dtls session closed")
-        } else if (strLen(st.expectedFp) > 0 && !st.peerVerified) {
+        } else if (!st.peerVerified) {
             Err("dtls peer fingerprint not verified")
         } else {
             match ptrFromInt(st.sslAddr) {
@@ -579,27 +598,37 @@ pub def dtlsHandleTimeout(sess: DtlsSession): Void = {
     mvarPut(sess.inner, st)
 }
 
-def splitDtlsRecordsToDatagrams(raw: Bytes): Vec Bytes = {
+def splitDtlsRecordsToDatagrams(raw: Bytes): Result (Vec Bytes) String = {
     let out: Vec Bytes = vecNew();
     let total = bytesLen(raw);
     let pos = cell 0;
     let cur = cell bytesNew();
-    while (@pos < total) {
+    let ok = cell true;
+    while (@pos < total && @ok) {
         let rem = total - @pos;
-        let recLen = if (rem >= 13) {
+        if (rem < 13) {
+            ok <- false
+        } else {
             let bodyLen = (bytesGet(raw, @pos + 11) << 8) | bytesGet(raw, @pos + 12);
             let full = 13 + bodyLen;
-            if (full <= rem && full > 13) full else rem
-        } else rem;
-        if (bytesLen(@cur) > 0 && bytesLen(@cur) + recLen > 1200) {
-            vecPush(out, @cur);
-            cur <- bytesNew()
-        };
-        bytesPushSlice(@cur, raw, @pos, recLen);
-        pos <- @pos + recLen
+            if (full > rem || full <= 13) {
+                ok <- false
+            } else {
+                if (bytesLen(@cur) > 0 && bytesLen(@cur) + full > 1200) {
+                    vecPush(out, @cur);
+                    cur <- bytesNew()
+                };
+                bytesPushSlice(@cur, raw, @pos, full);
+                pos <- @pos + full
+            }
+        }
     };
-    if (bytesLen(@cur) > 0) vecPush(out, @cur);
-    out
+    if (!@ok) {
+        Err("incomplete or malformed DTLS output record")
+    } else {
+        if (bytesLen(@cur) > 0) vecPush(out, @cur);
+        Ok(out)
+    }
 }
 
 pub def dtlsDrain(sess: DtlsSession): Vec Bytes = {
@@ -624,7 +653,10 @@ pub def dtlsDrain(sess: DtlsSession): Vec Bytes = {
                         else keep <- false
                     };
                     if (bytesLen(raw) == 0) vecNew()
-                    else splitDtlsRecordsToDatagrams(raw)
+                    else match splitDtlsRecordsToDatagrams(raw) {
+                        Ok(pkts) -> pkts,
+                        Err(_) -> vecNew(),
+                    }
                 }
             },
         }
