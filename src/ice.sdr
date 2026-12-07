@@ -1,4 +1,4 @@
-// Pure-Sidra SDP + STUN (RFC 5389) + ICE (RFC 8445) stack (`net.ice`, zero FFI).
+// Pure-Sidra SDP (RFC 3264/8841) + STUN (RFC 5389) + ICE (RFC 8445) stack (`net.ice`, zero FFI).
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -8,9 +8,9 @@ use std.bytes.{
 }
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
-use std.rand.{fromEntropy, nextInt}
 use sys.time.{monotonicMs}
 use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4}
+use net.dtls.{dtlsRandomBytes}
 
 // ---------------------------------------------------------------------------
 // Pure-Sidra byte helpers, CRC32 (IEEE 802.3), SHA-1 & HMAC-SHA1
@@ -41,6 +41,22 @@ def readU32Be(b: Bytes, off: Int): Int =
     | ((bytesGet(b, off + 1) & 255) << 16)
     | ((bytesGet(b, off + 2) & 255) << 8)
     | (bytesGet(b, off + 3) & 255)
+
+def bytesEqConstTime(a: Bytes, b: Bytes): Bool = {
+    let la = bytesLen(a);
+    let lb = bytesLen(b);
+    if (la != lb) {
+        false
+    } else {
+        let diff = cell 0;
+        let i = cell 0;
+        while (@i < la) {
+            diff <- @diff | (bytesGet(a, @i) ^ bytesGet(b, @i));
+            i <- @i + 1
+        };
+        @diff == 0
+    }
+}
 
 /// Standard IEEE 802.3 CRC32 (`0xEDB88320`) used by STUN FINGERPRINT.
 pub def crc32Ieee(b: Bytes, len: Int): Int = {
@@ -165,7 +181,51 @@ pub def hmacSha1(keyStr: String, msg: Bytes): Bytes = {
 }
 
 // ---------------------------------------------------------------------------
-// STUN (RFC 5389) encode & decode
+// CSPRNG helpers (backed by OpenSSL RAND_bytes in leaf `net.dtls`)
+// ---------------------------------------------------------------------------
+
+/// Generate a cryptographically random 12-byte (96-bit) STUN transaction ID.
+pub def stunRandomTxId(): Bytes =
+    match dtlsRandomBytes(12) {
+        Ok(b) -> b,
+        Err(_) -> bytesNew(),
+    }
+
+/// Generate a cryptographically random 64-bit ICE tie-breaker.
+pub def iceRandomTieBreaker(): Int =
+    match dtlsRandomBytes(8) {
+        Ok(b) ->
+            ((bytesGet(b, 0) & 255) << 56)
+            | ((bytesGet(b, 1) & 255) << 48)
+            | ((bytesGet(b, 2) & 255) << 40)
+            | ((bytesGet(b, 3) & 255) << 32)
+            | ((bytesGet(b, 4) & 255) << 24)
+            | ((bytesGet(b, 5) & 255) << 16)
+            | ((bytesGet(b, 6) & 255) << 8)
+            | (bytesGet(b, 7) & 255),
+        Err(_) -> 1,
+    }
+
+/// Generate a cryptographically random ICE token (`length` alphanumeric chars, ~5.95 bits/char).
+pub def randomIceToken(length: Int): String = {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+    let randB = match dtlsRandomBytes(length) {
+        Ok(b) -> b,
+        Err(_) -> bytesNew(),
+    };
+    let n = bytesLen(randB);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let idx = bytesGet(randB, @i) & 63;
+        bytesPushByte(out, strByteAt(alphabet, idx));
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+// ---------------------------------------------------------------------------
+// STUN (RFC 5389) encode, strict framing parse & authentication
 // ---------------------------------------------------------------------------
 
 def stunMagicCookie(): Int = 0x2112A442
@@ -177,6 +237,10 @@ pub data StunPacket {
     mappedIp: String,
     mappedPort: Int,
     useCandidate: Bool,
+    hasIntegrity: Bool,
+    integrityOffset: Int,
+    integrityMac: Bytes,
+    hasFingerprint: Bool,
 }
 
 def appendStunAttr(pkt: Bytes, attrType: Int, val: Bytes): Void = {
@@ -199,13 +263,11 @@ def setStunLength(pkt: Bytes, bodyLen: Int): Void = {
 
 def appendMessageIntegrityAndFingerprint(pkt: Bytes, pwd: String): Void = {
     if (strLen(pwd) > 0) {
-        // RFC 5389 §15.4: length field includes MESSAGE-INTEGRITY (24 bytes), excludes FINGERPRINT.
         let bodyWithMi = (bytesLen(pkt) - 20) + 24;
         setStunLength(pkt, bodyWithMi);
         let mac = hmacSha1(pwd, pkt);
         appendStunAttr(pkt, 0x0008, mac)
     };
-    // RFC 5389 §15.5: length field includes FINGERPRINT (8 bytes).
     let bodyWithFp = (bytesLen(pkt) - 20) + 8;
     setStunLength(pkt, bodyWithFp);
     let fp = u32(crc32Ieee(pkt, bytesLen(pkt)) ^ 0x5354554E);
@@ -214,31 +276,17 @@ def appendMessageIntegrityAndFingerprint(pkt: Bytes, pwd: String): Void = {
     appendStunAttr(pkt, 0x8028, fpBytes)
 }
 
-/// Generate a random 12-byte STUN transaction ID.
-pub def stunRandomTxId(): Bytes = {
-    let rng = cell fromEntropy();
-    let out = bytesNew();
-    let i = cell 0;
-    while (@i < 12) {
-        let (v, next) = nextInt(@rng, 256);
-        rng <- next;
-        bytesPushByte(out, v);
-        i <- @i + 1
-    };
-    out
-}
-
 /// Build a plain STUN Binding Request for server-reflexive (`srflx`) discovery.
 pub def stunBuildDiscoveryRequest(txId: Bytes): Bytes = {
     let pkt = bytesNew();
-    pushU16Be(pkt, 0x0001); // Binding Request
+    pushU16Be(pkt, 0x0001);
     pushU16Be(pkt, 0);
     pushU32Be(pkt, stunMagicCookie());
     bytesPushSlice(pkt, txId, 0, 12);
     pkt
 }
 
-/// Build an authenticated ICE connectivity check Binding Request (`ICE-CONTROLLED`).
+/// Build an authenticated ICE connectivity/consent check Binding Request (`ICE-CONTROLLED`).
 pub def stunBuildIceCheckRequest(
     txId: Bytes,
     remoteUfrag: String,
@@ -260,7 +308,7 @@ pub def stunBuildIceCheckRequest(
     let tieB = bytesNew();
     pushU32Be(tieB, u32(tieBreaker >> 32));
     pushU32Be(tieB, u32(tieBreaker));
-    appendStunAttr(pkt, 0x8029, tieB); // ICE-CONTROLLED
+    appendStunAttr(pkt, 0x8029, tieB);
 
     appendMessageIntegrityAndFingerprint(pkt, remotePwd);
     pkt
@@ -274,7 +322,7 @@ pub def stunBuildBindingSuccessResponse(
     localPwd: String,
 ): Bytes = {
     let pkt = bytesNew();
-    pushU16Be(pkt, 0x0101); // Binding Success Response
+    pushU16Be(pkt, 0x0101);
     pushU16Be(pkt, 0);
     pushU32Be(pkt, stunMagicCookie());
     bytesPushSlice(pkt, txId, 0, 12);
@@ -283,7 +331,7 @@ pub def stunBuildBindingSuccessResponse(
         Some((a, b, c, d)) -> {
             let xma = bytesNew();
             bytesPushByte(xma, 0);
-            bytesPushByte(xma, 1); // IPv4
+            bytesPushByte(xma, 1);
             let xPort = (mappedPort & 0xFFFF) ^ 0x2112;
             pushU16Be(xma, xPort);
             let ip32 = ((a & 255) << 24) | ((b & 255) << 16) | ((c & 255) << 8) | (d & 255);
@@ -297,68 +345,144 @@ pub def stunBuildBindingSuccessResponse(
     pkt
 }
 
-/// Parse an incoming STUN packet (validating magic cookie `0x2112A442`).
+/// Strictly parse an incoming STUN packet (validates framing, magic cookie, and FINGERPRINT if present).
 pub def stunParsePacket(pkt: Bytes): Option StunPacket = {
     let total = bytesLen(pkt);
     if (total < 20) {
+        None
+    } else if ((bytesGet(pkt, 0) & 0xC0) != 0) {
         None
     } else if (readU32Be(pkt, 4) != stunMagicCookie()) {
         None
     } else {
         let msgType = readU16Be(pkt, 0);
         let msgLen = readU16Be(pkt, 2);
-        let end = if (20 + msgLen <= total) 20 + msgLen else total;
-        let txId = bytesSlice(pkt, 8, 20);
-        let uname = cell "";
-        let mip = cell "";
-        let mport = cell 0;
-        let useCand = cell false;
-        let pos = cell 20;
-        while (@pos + 4 <= end) {
-            let atype = readU16Be(pkt, @pos);
-            let alen = readU16Be(pkt, @pos + 2);
-            let vstart = @pos + 4;
-            if (vstart + alen > end) {
-                pos <- end
+        if ((msgLen & 3) != 0 || 20 + msgLen > total) {
+            None
+        } else {
+            let end = 20 + msgLen;
+            let txId = bytesSlice(pkt, 8, 20);
+            let uname = cell "";
+            let mip = cell "";
+            let mport = cell 0;
+            let useCand = cell false;
+            let hasMi = cell false;
+            let miOff = cell -1;
+            let miMac = cell bytesNew();
+            let hasFp = cell false;
+            let valid = cell true;
+            let pos = cell 20;
+            while (@pos < end && @valid) {
+                if (@pos + 4 > end) {
+                    valid <- false
+                } else {
+                    let atype = readU16Be(pkt, @pos);
+                    let alen = readU16Be(pkt, @pos + 2);
+                    let vstart = @pos + 4;
+                    let padded = (alen + 3) & 0xFFFFFFFC;
+                    if (vstart + alen > end || vstart + padded > end) {
+                        valid <- false
+                    } else {
+                        if (atype == 0x0006) {
+                            uname <- bytesToString(bytesSlice(pkt, vstart, vstart + alen))
+                        } else if (atype == 0x0025) {
+                            useCand <- true
+                        } else if (atype == 0x0008) {
+                            if (alen != 20) {
+                                valid <- false
+                            } else {
+                                hasMi <- true;
+                                miOff <- @pos;
+                                miMac <- bytesSlice(pkt, vstart, vstart + 20)
+                            }
+                        } else if (atype == 0x8028) {
+                            // RFC 5389 §15.5: FINGERPRINT must be 4 bytes and match CRC32 ^ 0x5354554E.
+                            if (alen != 4 || vstart + 4 != end) {
+                                valid <- false
+                            } else {
+                                let expectedFp = u32(crc32Ieee(pkt, @pos) ^ 0x5354554E);
+                                let actualFp = readU32Be(pkt, vstart);
+                                if (actualFp != expectedFp) valid <- false
+                                else hasFp <- true
+                            }
+                        } else if (atype == 0x0020 && alen >= 8) {
+                            let family = bytesGet(pkt, vstart + 1);
+                            if (family == 1) {
+                                let xp = readU16Be(pkt, vstart + 2) ^ 0x2112;
+                                let xip = u32(readU32Be(pkt, vstart + 4) ^ stunMagicCookie());
+                                mip <- formatIpv4Quad((xip >> 24) & 255, (xip >> 16) & 255, (xip >> 8) & 255, xip & 255);
+                                mport <- xp
+                            }
+                        } else if (atype == 0x0001 && alen >= 8 && strLen(@mip) == 0) {
+                            let family = bytesGet(pkt, vstart + 1);
+                            if (family == 1) {
+                                let p = readU16Be(pkt, vstart + 2);
+                                let ip32 = readU32Be(pkt, vstart + 4);
+                                mip <- formatIpv4Quad((ip32 >> 24) & 255, (ip32 >> 16) & 255, (ip32 >> 8) & 255, ip32 & 255);
+                                mport <- p
+                            }
+                        };
+                        pos <- vstart + padded
+                    }
+                }
+            };
+            if (!@valid) {
+                None
             } else {
-                if (atype == 0x0006) {
-                    uname <- bytesToString(bytesSlice(pkt, vstart, vstart + alen))
-                } else if (atype == 0x0025) {
-                    useCand <- true
-                } else if (atype == 0x0020 && alen >= 8) {
-                    let family = bytesGet(pkt, vstart + 1);
-                    if (family == 1) {
-                        let xp = readU16Be(pkt, vstart + 2) ^ 0x2112;
-                        let xip = u32(readU32Be(pkt, vstart + 4) ^ stunMagicCookie());
-                        mip <- formatIpv4Quad((xip >> 24) & 255, (xip >> 16) & 255, (xip >> 8) & 255, xip & 255);
-                        mport <- xp
-                    }
-                } else if (atype == 0x0001 && alen >= 8 && strLen(@mip) == 0) {
-                    let family = bytesGet(pkt, vstart + 1);
-                    if (family == 1) {
-                        let p = readU16Be(pkt, vstart + 2);
-                        let ip32 = readU32Be(pkt, vstart + 4);
-                        mip <- formatIpv4Quad((ip32 >> 24) & 255, (ip32 >> 16) & 255, (ip32 >> 8) & 255, ip32 & 255);
-                        mport <- p
-                    }
-                };
-                let padded = (alen + 3) & (0xFFFFFFFC);
-                pos <- vstart + padded
+                Some(StunPacket {
+                    msgType: msgType,
+                    txId: txId,
+                    username: @uname,
+                    mappedIp: @mip,
+                    mappedPort: @mport,
+                    useCandidate: @useCand,
+                    hasIntegrity: @hasMi,
+                    integrityOffset: @miOff,
+                    integrityMac: @miMac,
+                    hasFingerprint: @hasFp,
+                })
             }
-        };
-        Some(StunPacket {
-            msgType: msgType,
-            txId: txId,
-            username: @uname,
-            mappedIp: @mip,
-            mappedPort: @mport,
-            useCandidate: @useCand,
-        })
+        }
     }
 }
 
+/// Verify STUN `MESSAGE-INTEGRITY` HMAC-SHA1 against `pwd` (constant-time comparison).
+pub def stunVerifyIntegrity(pkt: Bytes, parsed: StunPacket, pwd: String): Bool =
+    if (!parsed.hasIntegrity || parsed.integrityOffset < 20 || strLen(pwd) == 0) {
+        false
+    } else {
+        let prefix = bytesSlice(pkt, 0, parsed.integrityOffset);
+        let bodyLenWithMi = (parsed.integrityOffset - 20) + 24;
+        setStunLength(prefix, bodyLenWithMi);
+        let expected = hmacSha1(pwd, prefix);
+        bytesEqConstTime(expected, parsed.integrityMac)
+    }
+
+/// Verify an incoming STUN Binding Request for ICE short-term credentials (`USERNAME` + `MESSAGE-INTEGRITY`).
+pub def stunVerifyIncomingRequest(
+    pkt: Bytes,
+    parsed: StunPacket,
+    localUfrag: String,
+    remoteUfrag: String,
+    localPwd: String,
+): Bool =
+    parsed.msgType == 0x0001
+    && parsed.username == (localUfrag + ":" + remoteUfrag)
+    && stunVerifyIntegrity(pkt, parsed, localPwd)
+
+/// Verify an incoming STUN Binding Success Response matches `expectedTxId` and `MESSAGE-INTEGRITY`.
+pub def stunVerifyIncomingResponse(
+    pkt: Bytes,
+    parsed: StunPacket,
+    expectedTxId: Bytes,
+    remotePwd: String,
+): Bool =
+    parsed.msgType == 0x0101
+    && bytesEqConstTime(parsed.txId, expectedTxId)
+    && stunVerifyIntegrity(pkt, parsed, remotePwd)
+
 // ---------------------------------------------------------------------------
-// SDP Offer parser & Answer builder (RFC 8841 WebRTC DataChannel)
+// SDP Offer parser & Answer builder (RFC 3264 §6 + RFC 8841 WebRTC DataChannel)
 // ---------------------------------------------------------------------------
 
 pub data IceCandidate {
@@ -368,6 +492,15 @@ pub data IceCandidate {
     priority: Int,
 }
 
+pub data SdpMediaSection {
+    media: String,
+    port: Int,
+    proto: String,
+    fmts: String,
+    mid: String,
+    isDataChannel: Bool,
+}
+
 pub data WebRtcOffer {
     iceUfrag: String,
     icePwd: String,
@@ -375,12 +508,52 @@ pub data WebRtcOffer {
     setup: String,
     mid: String,
     sctpPort: Int,
+    maxMessageSize: Int,
     candidates: Vec IceCandidate,
+    sections: Vec SdpMediaSection,
 }
 
 def stripPrefix(s: String, prefix: String): Option String =
     if (strStartsWith(s, prefix)) Some(strSlice(s, strLen(prefix), strLen(s)))
     else None
+
+def asciiUpper(s: String): String = {
+    let n = strLen(s);
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i) & 255;
+        if (c >= 97 && c <= 122) bytesPushByte(b, c - 32)
+        else bytesPushByte(b, c);
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def isHexUpperChar(c: Int): Bool =
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70)
+
+/// Validate and normalize an RFC 8122 SHA-256 fingerprint (strictly 32 colon-separated hex bytes).
+pub def normalizeSha256Fingerprint(raw: String): Option String = {
+    let up = asciiUpper(strTrim(raw));
+    // 32 bytes * 2 hex chars + 31 colons = 95 chars
+    if (strLen(up) != 95) {
+        None
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < 95 && @ok) {
+            let c = strByteAt(up, @i) & 255;
+            if ((@i % 3) == 2) {
+                if (c != 58) ok <- false
+            } else {
+                if (!isHexUpperChar(c)) ok <- false
+            };
+            i <- @i + 1
+        };
+        if (@ok) Some(up) else None
+    }
+}
 
 def splitWords(s: String): Vec String = {
     let out: Vec String = vecNew();
@@ -399,8 +572,19 @@ def splitWords(s: String): Vec String = {
     out
 }
 
+def joinWordsFrom(ws: Vec String, startIdx: Int): String = {
+    let n = vecLen(ws);
+    let b = bytesNew();
+    let i = cell startIdx;
+    while (@i < n) {
+        if (@i > startIdx) bytesPushByte(b, 32);
+        bytesPushStr(b, vecGetOr(ws, @i, ""));
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
 def parseCandidateLine(raw: String): Option IceCandidate = {
-    // Format: <foundation> <component> <protocol> <priority> <ip> <port> typ <type> ...
     let ws = splitWords(raw);
     if (vecLen(ws) < 8) {
         None
@@ -422,15 +606,72 @@ def parseCandidateLine(raw: String): Option IceCandidate = {
     }
 }
 
-/// Parse a browser's WebRTC DataChannel SDP Offer.
+def isValidSetupRole(s: String): Bool =
+    s == "actpass" || s == "active" || s == "passive"
+
+/// Parse a browser's WebRTC SDP Offer section-by-section (RFC 3264 + RFC 8841).
 pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
-    let ufrag = cell "";
-    let pwd = cell "";
-    let fp = cell "";
-    let setup = cell "actpass";
-    let mid = cell "0";
-    let sctpPort = cell 5000;
-    let cands: Vec IceCandidate = vecNew();
+    // Session-level defaults
+    let sessUfrag = cell "";
+    let sessPwd = cell "";
+    let sessFp = cell "";
+    let sessSetup = cell "";
+
+    // Current m-section state
+    let inSection = cell false;
+    let curMedia = cell "";
+    let curPort = cell 0;
+    let curProto = cell "";
+    let curFmts = cell "";
+    let curMid = cell "";
+    let curUfrag = cell "";
+    let curPwd = cell "";
+    let curFp = cell "";
+    let curSetup = cell "";
+    let curSctpPort = cell 5000;
+    let curMaxMsg = cell 262144;
+    let curCands: Cell (Vec IceCandidate) = cell vecNew();
+
+    // Accepted DataChannel section + full ordered section list
+    let sections: Vec SdpMediaSection = vecNew();
+    let foundData = cell false;
+    let dataUfrag = cell "";
+    let dataPwd = cell "";
+    let dataFp = cell "";
+    let dataSetup = cell "";
+    let dataMid = cell "0";
+    let dataSctpPort = cell 5000;
+    let dataMaxMsg = cell 262144;
+    let dataCands: Cell (Vec IceCandidate) = cell vecNew();
+
+    let flushSection = () ->
+        if (@inSection) {
+            let effMid = if (strLen(@curMid) > 0) @curMid else intToStr(vecLen(sections));
+            let isDc = !@foundData
+                && @curMedia == "application"
+                && @curPort != 0
+                && (@curProto == "UDP/DTLS/SCTP" || @curProto == "DTLS/SCTP")
+                && @curFmts == "webrtc-datachannel";
+            vecPush(sections, SdpMediaSection {
+                media: @curMedia,
+                port: @curPort,
+                proto: @curProto,
+                fmts: @curFmts,
+                mid: effMid,
+                isDataChannel: isDc,
+            });
+            if (isDc) {
+                foundData <- true;
+                dataMid <- effMid;
+                dataUfrag <- if (strLen(@curUfrag) > 0) @curUfrag else @sessUfrag;
+                dataPwd <- if (strLen(@curPwd) > 0) @curPwd else @sessPwd;
+                dataFp <- if (strLen(@curFp) > 0) @curFp else @sessFp;
+                dataSetup <- if (strLen(@curSetup) > 0) @curSetup else (if (strLen(@sessSetup) > 0) @sessSetup else "actpass");
+                dataSctpPort <- @curSctpPort;
+                dataMaxMsg <- @curMaxMsg;
+                dataCands <- @curCands
+            }
+        };
 
     let cur = cell strSplitChar(sdp, '\n');
     let go = cell true;
@@ -440,121 +681,179 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
             Cons(rawLine, rest) -> {
                 cur <- rest;
                 let line = strTrim(rawLine);
-                match stripPrefix(line, "a=ice-ufrag:") {
-                    Some(v) -> ufrag <- strTrim(v),
-                    None -> (),
-                };
-                match stripPrefix(line, "a=ice-pwd:") {
-                    Some(v) -> pwd <- strTrim(v),
-                    None -> (),
-                };
-                match stripPrefix(line, "a=fingerprint:sha-256 ") {
-                    Some(v) -> fp <- strTrim(v),
-                    None -> (),
-                };
-                match stripPrefix(line, "a=setup:") {
-                    Some(v) -> setup <- strTrim(v),
-                    None -> (),
-                };
-                match stripPrefix(line, "a=mid:") {
-                    Some(v) -> mid <- strTrim(v),
-                    None -> (),
-                };
-                match stripPrefix(line, "a=sctp-port:") {
-                    Some(v) -> match parseInt(strTrim(v)) { Ok(p) -> sctpPort <- p, Err(_) -> () },
-                    None -> (),
-                };
-                match stripPrefix(line, "a=candidate:") {
-                    Some(v) ->
-                        match parseCandidateLine(v) {
-                            Some(c) -> vecPush(cands, c),
+                match stripPrefix(line, "m=") {
+                    Some(mval) -> {
+                        flushSection();
+                        let ws = splitWords(mval);
+                        inSection <- true;
+                        curMedia <- vecGetOr(ws, 0, "");
+                        curPort <- match parseInt(vecGetOr(ws, 1, "0")) { Ok(p) -> p, Err(_) -> 0 };
+                        curProto <- vecGetOr(ws, 2, "");
+                        curFmts <- joinWordsFrom(ws, 3);
+                        curMid <- "";
+                        curUfrag <- "";
+                        curPwd <- "";
+                        curFp <- "";
+                        curSetup <- "";
+                        curSctpPort <- 5000;
+                        curMaxMsg <- 262144;
+                        curCands <- vecNew()
+                    },
+                    None -> {
+                        match stripPrefix(line, "a=ice-ufrag:") {
+                            Some(v) -> if (@inSection) curUfrag <- strTrim(v) else sessUfrag <- strTrim(v),
                             None -> (),
-                        },
-                    None -> (),
+                        };
+                        match stripPrefix(line, "a=ice-pwd:") {
+                            Some(v) -> if (@inSection) curPwd <- strTrim(v) else sessPwd <- strTrim(v),
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=fingerprint:") {
+                            Some(v) -> {
+                                let ws = splitWords(v);
+                                if (vecLen(ws) >= 2 && asciiUpper(vecGetOr(ws, 0, "")) == "SHA-256") {
+                                    let fpVal = vecGetOr(ws, 1, "");
+                                    if (@inSection) curFp <- fpVal else sessFp <- fpVal
+                                }
+                            },
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=setup:") {
+                            Some(v) -> if (@inSection) curSetup <- strTrim(v) else sessSetup <- strTrim(v),
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=mid:") {
+                            Some(v) -> if (@inSection) curMid <- strTrim(v),
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=sctp-port:") {
+                            Some(v) -> if (@inSection) {
+                                match parseInt(strTrim(v)) { Ok(p) -> curSctpPort <- p, Err(_) -> () }
+                            },
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=max-message-size:") {
+                            Some(v) -> if (@inSection) {
+                                match parseInt(strTrim(v)) { Ok(m) if (m > 0) -> curMaxMsg <- m, _ -> () }
+                            },
+                            None -> (),
+                        };
+                        match stripPrefix(line, "a=candidate:") {
+                            Some(v) ->
+                                if (@inSection) {
+                                    match parseCandidateLine(v) {
+                                        Some(c) -> vecPush(@curCands, c),
+                                        None -> (),
+                                    }
+                                },
+                            None -> (),
+                        }
+                    },
                 }
             },
         }
     };
+    flushSection();
 
-    if (strLen(@ufrag) == 0 || strLen(@pwd) == 0) {
+    if (!@foundData) {
+        Err("SDP offer has no active application UDP/DTLS/SCTP webrtc-datachannel section")
+    } else if (strLen(@dataUfrag) == 0 || strLen(@dataPwd) == 0) {
         Err("SDP offer missing a=ice-ufrag or a=ice-pwd")
-    } else if (strLen(@fp) == 0) {
-        Err("SDP offer missing a=fingerprint:sha-256")
+    } else if (!isValidSetupRole(@dataSetup)) {
+        Err("SDP offer has invalid a=setup role: " + @dataSetup)
+    } else if (@dataSctpPort <= 0 || @dataSctpPort > 65535) {
+        Err("SDP offer has invalid a=sctp-port")
     } else {
-        Ok(WebRtcOffer {
-            iceUfrag: @ufrag,
-            icePwd: @pwd,
-            fingerprint: @fp,
-            setup: @setup,
-            mid: @mid,
-            sctpPort: @sctpPort,
-            candidates: cands,
-        })
+        match normalizeSha256Fingerprint(@dataFp) {
+            None -> Err("SDP offer has invalid SHA-256 a=fingerprint (expected 32 colon-separated hex bytes)"),
+            Some(normFp) -> Ok(WebRtcOffer {
+                iceUfrag: @dataUfrag,
+                icePwd: @dataPwd,
+                fingerprint: normFp,
+                setup: @dataSetup,
+                mid: @dataMid,
+                sctpPort: @dataSctpPort,
+                maxMessageSize: @dataMaxMsg,
+                candidates: @dataCands,
+                sections: sections,
+            }),
+        }
     }
 }
 
-pub def randomIceToken(length: Int): String = {
-    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let alen = strLen(alphabet);
-    let rng = cell fromEntropy();
-    let b = bytesNew();
-    let i = cell 0;
-    while (@i < length) {
-        let (idx, next) = nextInt(@rng, alen);
-        rng <- next;
-        bytesPushByte(b, strByteAt(alphabet, idx));
-        i <- @i + 1
-    };
-    bytesToString(b)
-}
-
-/// Build a browser-compatible WebRTC DataChannel SDP Answer.
+/// Build an RFC 3264 §6 + RFC 8841 browser-compatible SDP Answer matching every Offer m-section.
 pub def buildWebRtcAnswer(
+    offer: WebRtcOffer,
     localUfrag: String,
     localPwd: String,
     localFp: String,
     setupRole: String,
-    mid: String,
-    sctpPort: Int,
     hostIp: String,
     hostPort: Int,
     srflx: Option (String, Int),
 ): String = {
-    let (sessId, _) = nextInt(fromEntropy(), 900000000000000);
+    let sessRand = match dtlsRandomBytes(6) {
+        Ok(rb) ->
+            ((bytesGet(rb, 0) & 255) << 40)
+            | ((bytesGet(rb, 1) & 255) << 32)
+            | ((bytesGet(rb, 2) & 255) << 24)
+            | ((bytesGet(rb, 3) & 255) << 16)
+            | ((bytesGet(rb, 4) & 255) << 8)
+            | (bytesGet(rb, 5) & 255),
+        Err(_) -> 100001,
+    };
     let b = bytesNew();
     let crlf = "\r\n";
     bytesPushStr(b, "v=0" + crlf);
-    bytesPushStr(b, "o=- " + intToStr(sessId + 100000) + " 2 IN IP4 127.0.0.1" + crlf);
+    bytesPushStr(b, "o=- " + intToStr(sessRand + 100000) + " 2 IN IP4 127.0.0.1" + crlf);
     bytesPushStr(b, "s=-" + crlf);
     bytesPushStr(b, "t=0 0" + crlf);
-    bytesPushStr(b, "a=group:BUNDLE " + mid + crlf);
+    bytesPushStr(b, "a=group:BUNDLE " + offer.mid + crlf);
     bytesPushStr(b, "a=msid-semantic: WMS" + crlf);
-    bytesPushStr(b, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel" + crlf);
-    bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
-    bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
-    bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
-    bytesPushStr(b, "a=ice-options:trickle" + crlf);
-    bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
-    bytesPushStr(b, "a=setup:" + setupRole + crlf);
-    bytesPushStr(b, "a=mid:" + mid + crlf);
-    bytesPushStr(b, "a=sctp-port:" + intToStr(sctpPort) + crlf);
-    bytesPushStr(b, "a=max-message-size:262144" + crlf);
-    bytesPushStr(b, "a=candidate:1 1 udp 2122260223 " + hostIp + " " + intToStr(hostPort) + " typ host" + crlf);
-    if (hostIp != "127.0.0.1") {
-        bytesPushStr(b, "a=candidate:2 1 udp 2122194687 127.0.0.1 " + intToStr(hostPort) + " typ host" + crlf)
+
+    let secCount = vecLen(offer.sections);
+    let i = cell 0;
+    while (@i < secCount) {
+        let sec = vecGetOr(offer.sections, @i, SdpMediaSection {
+            media: "application", port: 9, proto: "UDP/DTLS/SCTP", fmts: "webrtc-datachannel", mid: offer.mid, isDataChannel: true,
+        });
+        if (sec.isDataChannel) {
+            bytesPushStr(b, "m=application 9 " + sec.proto + " webrtc-datachannel" + crlf);
+            bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
+            bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
+            bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
+            bytesPushStr(b, "a=ice-options:trickle" + crlf);
+            bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
+            bytesPushStr(b, "a=setup:" + setupRole + crlf);
+            bytesPushStr(b, "a=mid:" + sec.mid + crlf);
+            bytesPushStr(b, "a=sctp-port:" + intToStr(offer.sctpPort) + crlf);
+            bytesPushStr(b, "a=max-message-size:262144" + crlf);
+            bytesPushStr(b, "a=candidate:1 1 udp 2122260223 " + hostIp + " " + intToStr(hostPort) + " typ host" + crlf);
+            if (hostIp != "127.0.0.1") {
+                bytesPushStr(b, "a=candidate:2 1 udp 2122194687 127.0.0.1 " + intToStr(hostPort) + " typ host" + crlf)
+            };
+            match srflx {
+                Some((pubIp, pubPort)) ->
+                    if (pubIp != hostIp || pubPort != hostPort) {
+                        bytesPushStr(
+                            b,
+                            "a=candidate:3 1 udp 1686052607 " + pubIp + " " + intToStr(pubPort)
+                                + " typ srflx raddr " + hostIp + " rport " + intToStr(hostPort) + crlf
+                        )
+                    },
+                None -> (),
+            };
+            bytesPushStr(b, "a=end-of-candidates" + crlf)
+        } else {
+            // RFC 3264 §6: reject unsupported media sections with port 0 while preserving order & mid.
+            let fmts = if (strLen(sec.fmts) > 0) sec.fmts else "0";
+            bytesPushStr(b, "m=" + sec.media + " 0 " + sec.proto + " " + fmts + crlf);
+            bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
+            bytesPushStr(b, "a=mid:" + sec.mid + crlf);
+            bytesPushStr(b, "a=inactive" + crlf)
+        };
+        i <- @i + 1
     };
-    match srflx {
-        Some((pubIp, pubPort)) ->
-            if (pubIp != hostIp) {
-                bytesPushStr(
-                    b,
-                    "a=candidate:3 1 udp 1686052607 " + pubIp + " " + intToStr(pubPort)
-                        + " typ srflx raddr " + hostIp + " rport " + intToStr(hostPort) + crlf
-                )
-            },
-        None -> (),
-    };
-    bytesPushStr(b, "a=end-of-candidates" + crlf);
     bytesToString(b)
 }
 
@@ -578,41 +877,64 @@ def parseStunHostPort(raw: String): Option (String, Int) = {
     }
 }
 
-/// Gather a server-reflexive (`srflx`) public IPv4:port via STUN Binding Requests on `sock`.
+def endpointInList(eps: Vec (String, Int), ip: String, port: Int): Bool = {
+    let n = vecLen(eps);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !@found) {
+        let (eip, ept) = vecGetOr(eps, @i, ("", 0));
+        if (eip == ip && ept == port) found <- true;
+        i <- @i + 1
+    };
+    @found
+}
+
+/// Gather a server-reflexive (`srflx`) public IPv4:port via validated STUN responses under a single shared deadline.
 pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
     let n = vecLen(stunServers);
     if (n == 0) {
         None
     } else {
+        let budget = if (timeoutMs <= 0) 1200 else timeoutMs;
+        let deadline = monotonicMs() + budget;
         let txId = stunRandomTxId();
         let req = stunBuildDiscoveryRequest(txId);
-        let sentAny = cell false;
+        let queried: Vec (String, Int) = vecNew();
         let i = cell 0;
-        while (@i < n) {
-            let entry = vecGetOr(stunServers, @i, "");
-            match parseStunHostPort(entry) {
-                Some((host, port)) ->
-                    match udpResolveIpv4(host, 600) {
-                        Ok(ip) -> {
-                            let _ = udpSendTo(sock, ip, port, req);
-                            sentAny <- true
-                        },
-                        Err(_) -> (),
+        while (@i < n && monotonicMs() < deadline) {
+            let rem = deadline - monotonicMs();
+            if (rem > 50) {
+                let entry = vecGetOr(stunServers, @i, "");
+                match parseStunHostPort(entry) {
+                    Some((host, port)) -> {
+                        let dnsBudget = if (rem > 450) 450 else rem;
+                        match udpResolveIpv4(host, dnsBudget) {
+                            Ok(ip) -> {
+                                let _ = udpSendTo(sock, ip, port, req);
+                                vecPush(queried, (ip, port))
+                            },
+                            Err(_) -> (),
+                        }
                     },
-                None -> (),
+                    None -> (),
+                }
             };
             i <- @i + 1
         };
-        if (!@sentAny) {
+        if (vecLen(queried) == 0) {
             None
         } else {
-            let deadline = monotonicMs() + (if (timeoutMs <= 0) 1200 else timeoutMs);
             let found = cell None;
             while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
-                match udpRecvTimeout(sock, 1500, 80) {
-                    Ok(Some(dg)) ->
+                let rem = deadline - monotonicMs();
+                let slice = if (rem > 80) 80 else (if (rem < 1) 1 else rem);
+                match udpRecvTimeout(sock, 1500, slice) {
+                    Ok(Some(dg)) if (endpointInList(queried, dg.ip, dg.port)) ->
                         match stunParsePacket(dg.payload) {
-                            Some(sp) if (sp.msgType == 0x0101 && strLen(sp.mappedIp) > 0 && sp.mappedPort > 0) ->
+                            Some(sp) if (sp.msgType == 0x0101
+                                && bytesEqConstTime(sp.txId, txId)
+                                && strLen(sp.mappedIp) > 0
+                                && sp.mappedPort > 0) ->
                                 found <- Some((sp.mappedIp, sp.mappedPort)),
                             _ -> (),
                         },

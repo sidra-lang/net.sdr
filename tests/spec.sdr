@@ -1,9 +1,9 @@
 // Verification suite for `net.sdr` (`tests/spec.sdr`).
 
-use std.option.{Some, None}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushStr, bufToString}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strIndexOfByte}
 use std.task.{spawn, await}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener}
 use sys.io.eprintLn
@@ -19,22 +19,63 @@ use net.http.{
     HttpHeader, httpsGet, httpHeaderGet, urlEncode, decodeChunkedBody,
     parseUrl, parseStatusLine, parseHeadersList, buildHttpRequest
 }
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesFromString, bytesToString}
-use std.vec.{vecLen, vecGetOr}
-use net.udp.{udpBind, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesSet, bytesPushByte, bytesPushBytes,
+    bytesFromString, bytesToString
+}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use net.udp.{
+    udpBind, udpLocalPort, udpIsCloseOnExec, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4
+}
 use net.dtls.{
-    DtlsReady, DtlsFailed, dtlsCreateContext, dtlsFreeContext, dtlsNewSession, dtlsClose,
-    dtlsFeed, dtlsIsReady, dtlsRead, dtlsWrite, dtlsDrain, dtlsPeerFingerprint
+    DtlsReady, DtlsFailed, dtlsRandomBytes, dtlsMaxAppPayload, dtlsCreateContext,
+    dtlsFreeContext, dtlsContextFingerprint, dtlsNewSession, dtlsSetExpectedFingerprint,
+    dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated, dtlsRead, dtlsWrite, dtlsDrain,
+    dtlsPeerFingerprint
 }
 use net.ice.{
     crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildBindingSuccessResponse,
-    stunBuildIceCheckRequest, stunParsePacket, parseWebRtcOffer, buildWebRtcAnswer
+    stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
+    stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
 }
-use net.sctp.{crc32c, sctpNew, sctpOnPacket, sctpDrainOutgoing, dcepBuildAck}
-use net.webrtc.{webrtcServerNew, webrtcServerClose, webrtcServerFingerprint}
+use net.sctp.{
+    SctpEndpoint, SctpEvent, SctpEstablished, SctpChannelOpen, SctpMessage,
+    SctpChannelClosed, SctpClosed, crc32c, sctpVerifyChecksum, sctpNew, sctpIsEstablished,
+    sctpSetPeerMaxMessageSize, sctpSendInit, sctpResetOutgoingStream, sctpSendMessage,
+    sctpOnPacket, sctpTick, sctpDrainOutgoing, dcepBuildAck, ppidDcep, ppidString, ppidBinary
+}
+use net.webrtc.{
+    webrtcDefaultConfig, webrtcServerNew, webrtcServerClose, webrtcServerFingerprint,
+    webrtcAcceptOffer
+}
 
 def assertTrue(label: String, ok: Bool): Result Void String =
     if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
+
+def strContains(haystack: String, needle: String): Bool = {
+    let hn = strLen(haystack);
+    let nn = strLen(needle);
+    if (nn == 0) {
+        true
+    } else if (nn > hn) {
+        false
+    } else {
+        let first = strByteAt(needle, 0);
+        let pos = cell 0;
+        let found = cell false;
+        while (@pos <= hn - nn && !@found) {
+            match strIndexOfByte(haystack, first, @pos) {
+                None -> pos <- hn,
+                Some(idx) if (idx > hn - nn) -> pos <- hn,
+                Some(idx) -> {
+                    if (strSlice(haystack, idx, idx + nn) == needle) found <- true;
+                    pos <- idx + 1
+                },
+            }
+        };
+        @found
+    }
+}
 
 def testLoopbackWs(): Result Void String = {
     let listener = tcpListen("127.0.0.1", 0)?;
@@ -163,7 +204,7 @@ def testHttpHelpers(): Result Void String = {
 
 def testLiveHttps(): Result Void String = {
     let resp = httpsGet("example.com", "/")?;
-    assertTrue("HTTPS example.com status == 200", resp.status == 200)?;
+    assertTrue("HTTPS example.com status == 200 (got " + intToStr(resp.status) + ")", resp.status == 200)?;
     assertTrue("HTTPS example.com body non-empty", strLen(resp.body) > 100)?;
     printLn("  [PASS] net.tls + net.http: live TLS 1.2/1.3 HTTPS GET example.com (CA+SNI verified, " + intToStr(strLen(resp.body)) + " bytes)");
     Ok(())
@@ -184,26 +225,74 @@ def bytesToHexLower(b: Bytes): String = {
 }
 
 def testUdpLoopback(): Result Void String = {
+    // Reject invalid bind ports
+    let badHi = match udpBind("127.0.0.1", 65536) { Ok(_) -> false, Err(_) -> true };
+    let badLo = match udpBind("127.0.0.1", -1) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("udpBind rejects port 65536", badHi)?;
+    assertTrue("udpBind rejects negative port", badLo)?;
+
     let a = udpBind("127.0.0.1", 0)?;
     let b = udpBind("127.0.0.1", 0)?;
     let pb = udpLocalPort(b);
     assertTrue("udp local port > 0", pb > 0)?;
+
+    // Verify FD_CLOEXEC is actually set in kernel (Darwin __fcntl / Linux SOCK_CLOEXEC)
+    let cloA = udpIsCloseOnExec(a)?;
+    let cloB = udpIsCloseOnExec(b)?;
+    assertTrue("udp socket a has FD_CLOEXEC=1", cloA)?;
+    assertTrue("udp socket b has FD_CLOEXEC=1", cloB)?;
+
+    // Standard loopback roundtrip
     let _ = udpSendTo(a, "127.0.0.1", pb, bytesFromString("ping-udp"))?;
     let dgOpt = udpRecvTimeout(b, 1500, 1000)?;
-    udpClose(a);
-    udpClose(b);
-    match dgOpt {
+    let _ = match dgOpt {
         None -> Err("udp loopback timed out"),
         Some(dg) -> {
             assertTrue("udp payload matches", bytesToString(dg.payload) == "ping-udp")?;
-            assertTrue("udp primary ipv4 non-empty", strLen(udpPrimaryIpv4()) >= 7)?;
-            printLn("  [PASS] net.udp: POSIX FFI UDP loopback + primary IPv4");
+            assertTrue("udp non-truncated flag false", !dg.truncated)?;
             Ok(())
         },
-    }
+    }?;
+
+    // Valid zero-byte datagram preservation
+    let sent0 = udpSendTo(a, "127.0.0.1", pb, bytesNew())?;
+    assertTrue("udp sendto 0-byte returns 0", sent0 == 0)?;
+    let dg0 = udpRecvTimeout(b, 64, 1000)?;
+    let _ = match dg0 {
+        None -> Err("0-byte udp datagram lost"),
+        Some(dg) -> {
+            assertTrue("0-byte udp datagram length 0", bytesLen(dg.payload) == 0)?;
+            assertTrue("0-byte udp not truncated", !dg.truncated)?;
+            Ok(())
+        },
+    }?;
+
+    // Strict maxBytes truncation detection
+    let _ = udpSendTo(a, "127.0.0.1", pb, bytesFromString("0123456789abcdefghij"))?;
+    let dgTrunc = udpRecvTimeout(b, 8, 1000)?;
+    let _ = match dgTrunc {
+        None -> Err("truncated udp datagram lost"),
+        Some(dg) -> {
+            assertTrue("truncated udp keeps exact maxBytes=8", bytesLen(dg.payload) == 8)?;
+            assertTrue("truncated udp sets truncated=true", dg.truncated)?;
+            assertTrue("truncated udp prefix matches", bytesToString(dg.payload) == "01234567")?;
+            Ok(())
+        },
+    }?;
+
+    // Idempotent double close + post-close error
+    udpClose(a);
+    udpClose(a);
+    let afterClose = match udpSendTo(a, "127.0.0.1", pb, bytesFromString("x")) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("udpSendTo fails after udpClose", afterClose)?;
+    udpClose(b);
+
+    assertTrue("udp primary ipv4 non-empty", strLen(udpPrimaryIpv4()) >= 7)?;
+    printLn("  [PASS] net.udp: FD_CLOEXEC, port validation, 0-byte datagram, truncation detection & idempotent close");
+    Ok(())
 }
 
-def testIceAndSctpPrimitives(): Result Void String = {
+def testIceAndSdpStrictness(): Result Void String = {
     let checkBytes = bytesFromString("123456789");
     assertTrue("CRC32 IEEE 123456789 == 0xCBF43926", crc32Ieee(checkBytes, 9) == 0xCBF43926)?;
     assertTrue("CRC32c Castagnoli 123456789 == 0xE3069283", crc32c(checkBytes) == 0xE3069283)?;
@@ -212,47 +301,313 @@ def testIceAndSctpPrimitives(): Result Void String = {
     let hmac = bytesToHexLower(hmacSha1("key", bytesFromString("The quick brown fox jumps over the lazy dog")));
     assertTrue("HMAC-SHA1 vector", hmac == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9")?;
 
+    // STUN authenticated request + response + rejection of forged MAC / bad FINGERPRINT / truncated framing
     let tx = stunRandomTxId();
-    let req = stunBuildIceCheckRequest(tx, "remU", "locU", "secretpwd12345678901234", 12345, 999);
+    assertTrue("STUN txId is 12 bytes", bytesLen(tx) == 12)?;
+    let req = stunBuildIceCheckRequest(tx, "locU", "remU", "localpwd12345678901234", 12345, 999);
     let _ = match stunParsePacket(req) {
         None -> Err("failed to parse STUN request"),
         Some(p) -> {
             assertTrue("STUN req type 0x0001", p.msgType == 0x0001)?;
-            assertTrue("STUN req username", p.username == "remU:locU")?;
+            assertTrue("STUN req username", p.username == "locU:remU")?;
+            assertTrue("STUN req valid auth", stunVerifyIncomingRequest(req, p, "locU", "remU", "localpwd12345678901234"))?;
+            assertTrue("STUN req rejects wrong pwd", !stunVerifyIncomingRequest(req, p, "locU", "remU", "wrongpwd12345678901234"))?;
+            assertTrue("STUN req rejects wrong ufrag", !stunVerifyIncomingRequest(req, p, "other", "remU", "localpwd12345678901234"))?;
             Ok(())
         },
     }?;
-    let resp = stunBuildBindingSuccessResponse(tx, "203.0.113.42", 54321, "localpwd12345678901234");
+
+    // Corrupt FINGERPRINT byte -> stunParsePacket MUST return None
+    let badFp = bytesNew();
+    bytesPushBytes(badFp, req);
+    let lastIdx = bytesLen(badFp) - 1;
+    bytesSet(badFp, lastIdx, (bytesGet(badFp, lastIdx) ^ 1) & 255);
+    assertTrue("STUN rejects corrupted FINGERPRINT", match stunParsePacket(badFp) { None -> true, Some(_) -> false })?;
+
+    // Truncated STUN packet -> stunParsePacket MUST return None
+    let truncStun = bytesNew();
+    bytesPushBytes(truncStun, req);
+    bytesSet(truncStun, 2, 0x04); // claim huge length > packet size
+    assertTrue("STUN rejects length overrun", match stunParsePacket(truncStun) { None -> true, Some(_) -> false })?;
+
+    let resp = stunBuildBindingSuccessResponse(tx, "203.0.113.42", 54321, "remotepwd12345678901234");
     let _ = match stunParsePacket(resp) {
         None -> Err("failed to parse STUN response"),
         Some(p) -> {
             assertTrue("STUN resp type 0x0101", p.msgType == 0x0101)?;
             assertTrue("STUN XOR-MAPPED-ADDRESS IP", p.mappedIp == "203.0.113.42")?;
             assertTrue("STUN XOR-MAPPED-ADDRESS port", p.mappedPort == 54321)?;
+            assertTrue("STUN resp valid auth+txId", stunVerifyIncomingResponse(resp, p, tx, "remotepwd12345678901234"))?;
+            assertTrue("STUN resp rejects wrong txId", !stunVerifyIncomingResponse(resp, p, stunRandomTxId(), "remotepwd12345678901234"))?;
             Ok(())
         },
     }?;
 
-    let sampleOffer = "v=0\r\na=ice-ufrag:u123\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=candidate:1 1 udp 2122260223 192.168.1.10 51000 typ host\r\n";
-    let off = parseWebRtcOffer(sampleOffer)?;
-    assertTrue("SDP ufrag", off.iceUfrag == "u123")?;
-    assertTrue("SDP candidate count", vecLen(off.candidates) == 1)?;
-    let ans = buildWebRtcAnswer("locu", "locp", "11:22:33", "passive", off.mid, off.sctpPort, "127.0.0.1", 52000, Some(("1.2.3.4", 62000)));
-    assertTrue("SDP answer contains srflx", strStartsWith(ans, "v=0"))?;
-    let ep = sctpNew(5000);
-    let _ = sctpOnPacket(ep, bytesNew(), 0);
-    assertTrue("DCEP ACK byte", bytesGet(dcepBuildAck(), 0) == 0x02)?;
-    printLn("  [PASS] net.ice + net.sctp: CRC32/CRC32c, SHA-1, HMAC-SHA1, STUN RFC 5389, SDP & SCTP");
+    // SDP strict validation: reject 3-byte fingerprint & invalid setup role
+    let validFp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let badFpOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\n";
+    assertTrue("SDP rejects short 3-byte SHA-256 fingerprint", match parseWebRtcOffer(badFpOffer) { Ok(_) -> false, Err(_) -> true })?;
+    let badSetupOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:bogus\r\na=mid:0\r\n";
+    assertTrue("SDP rejects invalid a=setup role", match parseWebRtcOffer(badSetupOffer) { Ok(_) -> false, Err(_) -> true })?;
+
+    // Mixed audio + DataChannel Offer (RFC 3264 section ordering & rejected audio m=0)
+    let mixedOffer = "v=0\r\n"
+        + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        + "a=ice-ufrag:audioU\r\n"
+        + "a=ice-pwd:audiopwd123456789012345\r\n"
+        + "a=fingerprint:sha-256 " + validFp + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:0\r\n"
+        + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        + "a=ice-ufrag:dataU\r\n"
+        + "a=ice-pwd:datapwd1234567890123456\r\n"
+        + "a=fingerprint:sha-256 " + validFp + "\r\n"
+        + "a=setup:actpass\r\n"
+        + "a=mid:1\r\n"
+        + "a=sctp-port:5000\r\n"
+        + "a=max-message-size:65536\r\n"
+        + "a=candidate:1 1 udp 2122260223 192.168.1.10 51000 typ host\r\n";
+    let off = parseWebRtcOffer(mixedOffer)?;
+    assertTrue("Mixed SDP picks DataChannel ufrag", off.iceUfrag == "dataU")?;
+    assertTrue("Mixed SDP picks DataChannel mid=1", off.mid == "1")?;
+    assertTrue("Mixed SDP parses max-message-size", off.maxMessageSize == 65536)?;
+    assertTrue("Mixed SDP keeps both m= sections", vecLen(off.sections) == 2)?;
+    let ans = buildWebRtcAnswer(off, "locu", "locpwd123456789012345678", validFp, "passive", "192.168.1.2", 52000, Some(("192.168.1.2", 62000)));
+    assertTrue("Mixed Answer bundles only mid=1", strContains(ans, "a=group:BUNDLE 1\r\n"))?;
+    assertTrue("Mixed Answer rejects audio with port 0", strContains(ans, "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n"))?;
+    assertTrue("Mixed Answer keeps audio mid=0 + inactive", strContains(ans, "a=mid:0\r\na=inactive\r\n"))?;
+    assertTrue("Mixed Answer keeps application mid=1", strContains(ans, "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"))?;
+    assertTrue("Mixed Answer emits srflx when same IP has mapped port", strContains(ans, "192.168.1.2 62000 typ srflx"))?;
+
+    printLn("  [PASS] net.ice: strict STUN auth/framing, RFC 8122 fingerprint validation & mixed-media RFC 3264 SDP");
     Ok(())
 }
 
-def testDtlsHandshakeLoopback(): Result Void String = {
+def buildDcepOpenBytes(ctype: Int, relParam: Int, label: String): Bytes = {
+    let lb = bytesFromString(label);
+    let b = bytesNew();
+    bytesPushByte(b, 0x03);
+    bytesPushByte(b, ctype & 255);
+    bytesPushByte(b, 0); bytesPushByte(b, 0); // priority
+    bytesPushByte(b, (relParam >> 24) & 255);
+    bytesPushByte(b, (relParam >> 16) & 255);
+    bytesPushByte(b, (relParam >> 8) & 255);
+    bytesPushByte(b, relParam & 255);
+    let ll = bytesLen(lb);
+    bytesPushByte(b, (ll >> 8) & 255); bytesPushByte(b, ll & 255);
+    bytesPushByte(b, 0); bytesPushByte(b, 0); // protoLen = 0
+    bytesPushBytes(b, lb);
+    b
+}
+
+def pumpSctp(fromEp: SctpEndpoint, toEp: SctpEndpoint, nowMs: Int): Vec SctpEvent = {
+    let out: Vec SctpEvent = vecNew();
+    let pkts = sctpDrainOutgoing(fromEp);
+    let n = vecLen(pkts);
+    let i = cell 0;
+    while (@i < n) {
+        let p = vecGetOr(pkts, @i, bytesNew());
+        let evs = sctpOnPacket(toEp, p, nowMs);
+        let j = cell 0;
+        while (@j < vecLen(evs)) {
+            vecPush(out, vecGetOr(evs, @j, SctpEstablished));
+            j <- @j + 1
+        };
+        i <- @i + 1
+    };
+    out
+}
+
+def testSctpProtocolAndSecurity(): Result Void String = {
+    let cli = sctpNew(5000);
+    let srv = sctpNew(5000);
+
+    // 1. Active INIT -> INIT-ACK (HMAC cookie) -> COOKIE-ECHO -> COOKIE-ACK
+    sctpSendInit(cli, 1000);
+    let initPkts = sctpDrainOutgoing(cli);
+    assertTrue("SCTP active INIT emitted 1 packet", vecLen(initPkts) == 1)?;
+    let initPkt = vecGetOr(initPkts, 0, bytesNew());
+    assertTrue("SCTP INIT packet passes CRC32c", sctpVerifyChecksum(initPkt))?;
+
+    // Negative check: corrupt CRC32c MUST be dropped
+    let badCrc = bytesNew();
+    bytesPushBytes(badCrc, initPkt);
+    bytesSet(badCrc, bytesLen(badCrc) - 1, (bytesGet(badCrc, bytesLen(badCrc) - 1) ^ 0xFF) & 255);
+    let _ = sctpOnPacket(srv, badCrc, 1001);
+    assertTrue("SCTP drops corrupted CRC32c INIT", vecLen(sctpDrainOutgoing(srv)) == 0)?;
+
+    // Deliver valid INIT -> srv returns INIT-ACK
+    let _ = sctpOnPacket(srv, initPkt, 1002);
+    let initAckPkts = sctpDrainOutgoing(srv);
+    assertTrue("SCTP srv emitted INIT-ACK", vecLen(initAckPkts) == 1)?;
+
+    // Deliver INIT-ACK -> cli returns COOKIE-ECHO
+    let _ = sctpOnPacket(cli, vecGetOr(initAckPkts, 0, bytesNew()), 1005);
+    let cookieEchoPkts = sctpDrainOutgoing(cli);
+    assertTrue("SCTP cli emitted COOKIE-ECHO", vecLen(cookieEchoPkts) == 1)?;
+    let cookiePkt = vecGetOr(cookieEchoPkts, 0, bytesNew());
+
+    // Negative check: forged cookie MAC (with recomputed valid CRC32c) MUST be rejected!
+    let forged = bytesNew();
+    bytesPushBytes(forged, cookiePkt);
+    bytesSet(forged, 24, (bytesGet(forged, 24) ^ 0x55) & 255);
+    // Recompute valid CRC32c on forged cookie packet
+    bytesSet(forged, 8, 0); bytesSet(forged, 9, 0); bytesSet(forged, 10, 0); bytesSet(forged, 11, 0);
+    let fcsum = crc32c(forged);
+    bytesSet(forged, 8, fcsum & 255);
+    bytesSet(forged, 9, (fcsum >> 8) & 255);
+    bytesSet(forged, 10, (fcsum >> 16) & 255);
+    bytesSet(forged, 11, (fcsum >> 24) & 255);
+    let _ = sctpOnPacket(srv, forged, 1006);
+    assertTrue("SCTP rejects forged HMAC State Cookie", !sctpIsEstablished(srv))?;
+
+    // Deliver genuine COOKIE-ECHO -> srv established + emits COOKIE-ACK
+    let _ = sctpOnPacket(srv, cookiePkt, 1007);
+    assertTrue("SCTP srv established after valid COOKIE-ECHO", sctpIsEstablished(srv))?;
+    let _ = pumpSctp(srv, cli, 1008);
+    assertTrue("SCTP cli established after COOKIE-ACK", sctpIsEstablished(cli))?;
+
+    // 2. DCEP open on stream 0 ("ch-a") & stream 2 ("ch-b") + reject invalid channelType 0x77 on stream 4
+    let _ = sctpSendMessage(cli, 0, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ch-a"), 1010)?;
+    let _ = sctpSendMessage(cli, 2, ppidDcep(), buildDcepOpenBytes(0x00, 0, "ch-b"), 1010)?;
+    let _ = sctpSendMessage(cli, 4, ppidDcep(), buildDcepOpenBytes(0x77, 0, "bad"), 1010)?;
+    let openEvs = pumpSctp(cli, srv, 1011);
+    let openedA = cell false;
+    let openedB = cell false;
+    let openedBad = cell false;
+    let oi = cell 0;
+    while (@oi < vecLen(openEvs)) {
+        match vecGetOr(openEvs, @oi, SctpEstablished) {
+            SctpChannelOpen(0, "ch-a") -> openedA <- true,
+            SctpChannelOpen(2, "ch-b") -> openedB <- true,
+            SctpChannelOpen(4, _) -> openedBad <- true,
+            _ -> (),
+        };
+        oi <- @oi + 1
+    };
+    assertTrue("DCEP opened stream 0 (ch-a)", @openedA)?;
+    assertTrue("DCEP opened stream 2 (ch-b)", @openedB)?;
+    assertTrue("DCEP rejected invalid channelType 0x77 on stream 4", !@openedBad)?;
+    // Drain srv SACKs / DCEP ACKs / RE-CONFIG for stream 4 completely in both directions
+    let _ = pumpSctp(srv, cli, 1012);
+    let _ = pumpSctp(cli, srv, 1013);
+    let _ = pumpSctp(srv, cli, 1014);
+    let _ = pumpSctp(cli, srv, 1015);
+    let _ = pumpSctp(srv, cli, 1016);
+
+    // 3. Out-of-order + duplicate TSN + NO cross-stream HOL blocking!
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("A1"), 1020)?;
+    let dA1 = sctpDrainOutgoing(cli);
+    assertTrue("A1 emits 1 packet", vecLen(dA1) == 1)?;
+    let pA1 = vecGetOr(dA1, 0, bytesNew());
+    let _ = sctpSendMessage(cli, 0, ppidString(), bytesFromString("A2"), 1020)?;
+    let dA2 = sctpDrainOutgoing(cli);
+    assertTrue("A2 emits 1 packet", vecLen(dA2) == 1)?;
+    let pA2 = vecGetOr(dA2, 0, bytesNew());
+    let _ = sctpSendMessage(cli, 2, ppidString(), bytesFromString("B1"), 1020)?;
+    let dB1 = sctpDrainOutgoing(cli);
+    assertTrue("B1 emits 1 packet", vecLen(dB1) == 1)?;
+    let pB1 = vecGetOr(dB1, 0, bytesNew());
+
+    // Deliver A2 TWICE (OOO + duplicate) and B1 while A1 is missing!
+    let evA2_1 = sctpOnPacket(srv, pA2, 1021);
+    let evA2_2 = sctpOnPacket(srv, pA2, 1022);
+    assertTrue("OOO A2 buffered behind missing A1", vecLen(evA2_1) == 0 && vecLen(evA2_2) == 0)?;
+    let evB1 = sctpOnPacket(srv, pB1, 1023);
+    let gotB1 = match vecGetOr(evB1, 0, SctpEstablished) {
+        SctpMessage(2, _, raw) -> bytesToString(raw) == "B1",
+        _ -> false,
+    };
+    assertTrue("Stream 2 delivers B1 immediately despite stream 0 gap (no cross-stream HOL)", gotB1)?;
+
+    // Now deliver missing A1 -> MUST deliver A1 then A2 EXACTLY ONCE (no duplicate A2!)
+    let evA1 = sctpOnPacket(srv, pA1, 1024);
+    assertTrue("Missing A1 triggers exactly 2 deliveries (got " + intToStr(vecLen(evA1)) + ")", vecLen(evA1) == 2)?;
+    let gotA1 = match vecGetOr(evA1, 0, SctpEstablished) {
+        SctpMessage(0, _, raw) -> bytesToString(raw) == "A1",
+        _ -> false,
+    };
+    let gotA2 = match vecGetOr(evA1, 1, SctpEstablished) {
+        SctpMessage(0, _, raw) -> bytesToString(raw) == "A2",
+        _ -> false,
+    };
+    assertTrue("In-order A1 delivered first", gotA1)?;
+    assertTrue("Deduplicated A2 delivered second", gotA2)?;
+    let _ = pumpSctp(srv, cli, 1025);
+
+    // 4. RFC 6525 RE-CONFIG single-stream close: close stream 0, verify stream 2 keeps working!
+    sctpResetOutgoingStream(srv, 0)?;
+    let closeEvs = pumpSctp(srv, cli, 1030);
+    let closed0 = cell false;
+    let ci = cell 0;
+    while (@ci < vecLen(closeEvs)) {
+        match vecGetOr(closeEvs, @ci, SctpEstablished) {
+            SctpChannelClosed(0) -> closed0 <- true,
+            _ -> (),
+        };
+        ci <- @ci + 1
+    };
+    assertTrue("RFC 6525 RE-CONFIG emitted SctpChannelClosed(0) on peer", @closed0)?;
+    let _ = pumpSctp(cli, srv, 1031);
+    let _ = pumpSctp(srv, cli, 1032);
+    assertTrue("Association stays established after single-stream close", sctpIsEstablished(srv) && sctpIsEstablished(cli))?;
+
+    let _ = sctpSendMessage(cli, 2, ppidString(), bytesFromString("B2-still-alive"), 1035)?;
+    let evB2 = pumpSctp(cli, srv, 1036);
+    let gotB2 = match vecGetOr(evB2, 0, SctpEstablished) {
+        SctpMessage(2, _, raw) -> bytesToString(raw) == "B2-still-alive",
+        _ -> false,
+    };
+    assertTrue("Sibling stream 2 continues delivering after stream 0 closed", gotB2)?;
+    let _ = pumpSctp(srv, cli, 1037);
+
+    // 5. PR-SCTP timed channel + RFC 3758 FORWARD-TSN abandonment
+    let _ = sctpSendMessage(cli, 6, ppidDcep(), buildDcepOpenBytes(0x02, 50, "pr-timed"), 1040)?;
+    let _ = pumpSctp(cli, srv, 1041);
+    let _ = pumpSctp(srv, cli, 1042);
+    // Re-open channel metadata on sender side via srv->cli DCEP or direct test: open srv->cli PR-SCTP on stream 6
+    // Here srv already learned stream 6 is pr-timed (max lifetime 50ms) from cli's DCEP OPEN!
+    let _ = sctpSendMessage(srv, 6, ppidString(), bytesFromString("P1-dropped"), 2000)?;
+    let _droppedP1 = sctpDrainOutgoing(srv); // dropped in transit!
+    let _ = sctpSendMessage(srv, 6, ppidString(), bytesFromString("P2-after-gap"), 2010)?;
+    let evP2Early = pumpSctp(srv, cli, 2011);
+    assertTrue("P2 buffered behind dropped ordered P1 before FORWARD-TSN", vecLen(evP2Early) == 0)?;
+    let _ = pumpSctp(cli, srv, 2012);
+    // Advance past 50ms lifetime -> srv emits FORWARD-TSN (chunk 192), cli advances & delivers P2!
+    let _ = sctpTick(srv, 2100);
+    let evFwd = pumpSctp(srv, cli, 2101);
+    let gotP2 = match vecGetOr(evFwd, 0, SctpEstablished) {
+        SctpMessage(6, _, raw) -> bytesToString(raw) == "P2-after-gap",
+        _ -> false,
+    };
+    assertTrue("RFC 3758 FORWARD-TSN unblocked and delivered P2", gotP2)?;
+
+    // 6. Enforce peerMaxMessageSize
+    sctpSetPeerMaxMessageSize(cli, 8);
+    let overMax = match sctpSendMessage(cli, 2, ppidString(), bytesFromString("123456789"), 2200) {
+        Ok(()) -> false,
+        Err(_) -> true,
+    };
+    assertTrue("SCTP rejects payload > peerMaxMessageSize", overMax)?;
+
+    printLn("  [PASS] net.sctp: CRC32c/VTag/HMAC-cookie, OOO dedup, no cross-stream HOL, RFC 6525 RE-CONFIG & RFC 3758 FORWARD-TSN");
+    Ok(())
+}
+
+def testDtlsHandshakeAndWebRtcLifecycle(): Result Void String = {
+    // CSPRNG check
+    let r1 = dtlsRandomBytes(16)?;
+    let r2 = dtlsRandomBytes(16)?;
+    assertTrue("dtlsRandomBytes returns 16 bytes", bytesLen(r1) == 16 && bytesLen(r2) == 16)?;
+    assertTrue("dtlsRandomBytes produces distinct entropy", bytesToString(r1) != bytesToString(r2))?;
+
     let ctxSrv = dtlsCreateContext()?;
     let ctxCli = dtlsCreateContext()?;
     let srv = dtlsNewSession(ctxSrv, true)?;
     let cli = dtlsNewSession(ctxCli, false)?;
+    dtlsSetExpectedFingerprint(srv, dtlsContextFingerprint(ctxCli));
+    dtlsSetExpectedFingerprint(cli, dtlsContextFingerprint(ctxSrv));
 
-    // Kick off client Hello and pump DTLS flights in memory until both sides reach DtlsReady
     let _ = dtlsFeed(cli, bytesNew());
     let round = cell 0;
     let failed = cell false;
@@ -279,44 +634,95 @@ def testDtlsHandshakeLoopback(): Result Void String = {
     };
 
     let bothReady = !@failed && dtlsIsReady(srv) && dtlsIsReady(cli);
+    assertTrue("DTLS 1.2 handshake completed", bothReady)?;
+    assertTrue("DTLS 1.2 pinned fingerprint authenticated on both sides", dtlsIsAuthenticated(srv) && dtlsIsAuthenticated(cli))?;
     let fpOk = match (dtlsPeerFingerprint(srv), dtlsPeerFingerprint(cli)) {
         (Some(fpFromSrv), Some(fpFromCli)) ->
-            fpFromSrv == ctxCli.fingerprint && fpFromCli == ctxSrv.fingerprint,
+            fpFromSrv == dtlsContextFingerprint(ctxCli) && fpFromCli == dtlsContextFingerprint(ctxSrv),
         _ -> false,
     };
+    assertTrue("DTLS 1.2 mutual SHA-256 fingerprints match", fpOk)?;
 
-    // Send encrypted application payload client -> server
-    let dataOk = if (bothReady) {
-        match dtlsWrite(cli, bytesFromString("hello-dtls-1.2")) {
-            Err(_) -> false,
-            Ok(()) -> {
-                let dgs = dtlsDrain(cli);
-                let i = cell 0;
-                while (@i < vecLen(dgs)) {
-                    let _ = dtlsFeed(srv, vecGetOr(dgs, @i, bytesNew()));
-                    i <- @i + 1
-                };
-                match dtlsRead(srv) {
-                    Ok(Some(got)) -> bytesToString(got) == "hello-dtls-1.2",
-                    _ -> false,
-                }
-            },
-        }
-    } else false;
+    // Oversized write (> dtlsMaxAppPayload()) MUST be rejected
+    let big = bytesNew();
+    let bi = cell 0;
+    while (@bi < dtlsMaxAppPayload() + 1) {
+        bytesPushByte(big, 65);
+        bi <- @bi + 1
+    };
+    let bigRejected = match dtlsWrite(cli, big) { Ok(()) -> false, Err(_) -> true };
+    assertTrue("dtlsWrite rejects payload > dtlsMaxAppPayload()", bigRejected)?;
 
+    // Valid encrypted payload roundtrip
+    dtlsWrite(cli, bytesFromString("hello-dtls-1.2"))?;
+    let dgs = dtlsDrain(cli);
+    let di = cell 0;
+    while (@di < vecLen(dgs)) {
+        let _ = dtlsFeed(srv, vecGetOr(dgs, @di, bytesNew()));
+        di <- @di + 1
+    };
+    let gotPayload = match dtlsRead(srv) {
+        Ok(Some(got)) -> bytesToString(got) == "hello-dtls-1.2",
+        _ -> false,
+    };
+    assertTrue("DTLS 1.2 encrypted payload roundtrip", gotPayload)?;
+
+    // Mismatched pinned fingerprint MUST fail authentication and block I/O
+    let badSrv = dtlsNewSession(ctxSrv, true)?;
+    let badCli = dtlsNewSession(ctxCli, false)?;
+    dtlsSetExpectedFingerprint(badSrv, "FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF");
+    let _ = dtlsFeed(badCli, bytesNew());
+    let br = cell 0;
+    let sawMismatchFail = cell false;
+    while (@br < 24 && !@sawMismatchFail) {
+        let co = dtlsDrain(badCli);
+        let j = cell 0;
+        while (@j < vecLen(co)) {
+            match dtlsFeed(badSrv, vecGetOr(co, @j, bytesNew())) {
+                DtlsFailed -> sawMismatchFail <- true,
+                _ -> (),
+            };
+            j <- @j + 1
+        };
+        let so = dtlsDrain(badSrv);
+        let k = cell 0;
+        while (@k < vecLen(so)) {
+            let _ = dtlsFeed(badCli, vecGetOr(so, @k, bytesNew()));
+            k <- @k + 1
+        };
+        br <- @br + 1
+    };
+    assertTrue("DTLS rejects mismatched pinned fingerprint with DtlsFailed", @sawMismatchFail)?;
+    assertTrue("DTLS mismatched session not authenticated", !dtlsIsAuthenticated(badSrv))?;
+    let blockedWrite = match dtlsWrite(badSrv, bytesFromString("nope")) { Ok(()) -> false, Err(_) -> true };
+    assertTrue("DTLS blocks dtlsWrite on unverified peer", blockedWrite)?;
+
+    // Idempotent close & post-free safety
+    dtlsClose(badCli);
+    dtlsClose(badSrv);
+    dtlsClose(cli);
     dtlsClose(cli);
     dtlsClose(srv);
     dtlsFreeContext(ctxCli);
+    dtlsFreeContext(ctxCli);
     dtlsFreeContext(ctxSrv);
+    let postFree = match dtlsNewSession(ctxSrv, true) { Ok(_) -> false, Err(_) -> true };
+    assertTrue("dtlsNewSession fails cleanly after dtlsFreeContext", postFree)?;
 
-    assertTrue("DTLS 1.2 handshake completed", bothReady)?;
-    assertTrue("DTLS 1.2 mutual SHA-256 fingerprints match", fpOk)?;
-    assertTrue("DTLS 1.2 encrypted payload roundtrip", dataOk)?;
-
+    // WebRtcServer lifecycle + closed-server admission rejection
     let wrtc = webrtcServerNew()?;
-    assertTrue("WebRtcServer fingerprint non-empty", strLen(webrtcServerFingerprint(wrtc)) == 95)?;
+    assertTrue("WebRtcServer fingerprint is 95 chars", strLen(webrtcServerFingerprint(wrtc)) == 95)?;
     webrtcServerClose(wrtc);
-    printLn("  [PASS] net.dtls + net.webrtc: OpenSSL 3 DTLS 1.2 FFI handshake, mutual cert fingerprints & encrypted I/O");
+    webrtcServerClose(wrtc);
+    let validFp = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+    let closedOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\n";
+    let closedReject = match webrtcAcceptOffer(wrtc, closedOffer, webrtcDefaultConfig(), (_) -> (), (_, _) -> (), (_) -> ()) {
+        Ok(_) -> false,
+        Err(_) -> true,
+    };
+    assertTrue("webrtcAcceptOffer rejects after webrtcServerClose", closedReject)?;
+
+    printLn("  [PASS] net.dtls + net.webrtc: CSPRNG, pinned fingerprint auth, MTU cap, idempotent close & server lifecycle");
     Ok(())
 }
 
@@ -324,8 +730,9 @@ def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
     testUdpLoopback()?;
-    testIceAndSctpPrimitives()?;
-    testDtlsHandshakeLoopback()?;
+    testIceAndSdpStrictness()?;
+    testSctpProtocolAndSecurity()?;
+    testDtlsHandshakeAndWebRtcLifecycle()?;
     testLiveHttps()?;
     Ok(())
 }
