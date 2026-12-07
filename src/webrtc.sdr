@@ -1,0 +1,431 @@
+// Pure-Sidra WebRTC DataChannel server (`net.webrtc`, zero FFI).
+// Layers `net.udp` + `net.dtls` + `net.ice` + `net.sctp` into a `Send`-safe
+// DataChannel transport for browser-to-Sidra P2P connections.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesLen, bytesGet, bytesFromString, bytesToString}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.conc.{AtomicInt, Chan, atomicNew, atomicLoad, atomicStore, atomicAdd, chanNew, chanSend, chanTryRecv, chanClose, spawn}
+use std.rand.{fromEntropy, nextInt}
+use sys.time.{monotonicMs}
+use net.udp.{UdpSocket, udpBind, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
+use net.dtls.{
+    DtlsContext, DtlsSession, DtlsStep, DtlsHandshaking, DtlsReady, DtlsFailed,
+    dtlsCreateContext, dtlsFreeContext, dtlsNewSession, dtlsClose, dtlsFeed, dtlsIsReady,
+    dtlsRead, dtlsWrite, dtlsDrain, dtlsHandleTimeout, dtlsPeerFingerprint
+}
+use net.ice.{
+    IceCandidate, WebRtcOffer, parseWebRtcOffer, buildWebRtcAnswer, randomIceToken,
+    iceGatherSrflx, stunParsePacket, stunBuildBindingSuccessResponse, stunBuildIceCheckRequest, stunRandomTxId
+}
+use net.sctp.{
+    SctpEndpoint, SctpEvent, SctpEstablished, SctpChannelOpen, SctpMessage, SctpClosed,
+    sctpNew, sctpOnPacket, sctpSendMessage, sctpDrainOutgoing, sctpTick, ppidBinary, ppidString
+}
+
+pub data WebRtcConfig {
+    stunServers: Vec String,
+    iceGatherTimeoutMs: Int,
+    idleTimeoutMs: Int,
+}
+
+pub def webrtcDefaultConfig(): WebRtcConfig = {
+    let stuns: Vec String = vecNew();
+    vecPush(stuns, "stun:stun.cloudflare.com:3478");
+    vecPush(stuns, "stun:stun.miwifi.com:3478");
+    vecPush(stuns, "stun:stun.l.google.com:19302");
+    WebRtcConfig {
+        stunServers: stuns,
+        iceGatherTimeoutMs: 1200,
+        idleTimeoutMs: 65000,
+    }
+}
+
+pub data WebRtcServer {
+    dtlsCtx: DtlsContext,
+    activePeers: AtomicInt,
+    closed: AtomicInt,
+}
+
+pub def webrtcServerNew(): Result WebRtcServer String = {
+    let ctx = dtlsCreateContext()?;
+    Ok(WebRtcServer {
+        dtlsCtx: ctx,
+        activePeers: atomicNew(0),
+        closed: atomicNew(0),
+    })
+}
+
+pub def webrtcServerActivePeers(srv: WebRtcServer): Int =
+    atomicLoad(srv.activePeers)
+
+pub def webrtcServerFingerprint(srv: WebRtcServer): String =
+    srv.dtlsCtx.fingerprint
+
+pub def webrtcServerClose(srv: WebRtcServer): Void = {
+    atomicStore(srv.closed, 1);
+    dtlsFreeContext(srv.dtlsCtx)
+}
+
+data DcOutCmd {
+    DcSend(Int, Int, String), // streamId, ppid, raw bytes as String (preserves NULs, Send-safe)
+    DcShutdown,
+}
+
+pub data DataChannel {
+    peerId: String,
+    streamId: Int,
+    label: String,
+    txCh: Chan DcOutCmd,
+    closed: AtomicInt,
+}
+
+pub def dcSendRaw(dc: DataChannel, payload: String): Result Void String =
+    if (atomicLoad(dc.closed) != 0) Err("datachannel closed")
+    else if (chanSend(dc.txCh, DcSend(dc.streamId, ppidBinary(), payload))) Ok(())
+    else Err("datachannel send queue closed")
+
+pub def dcSendBinary(dc: DataChannel, payload: Bytes): Result Void String =
+    dcSendRaw(dc, bytesToString(payload))
+
+pub def dcSendText(dc: DataChannel, text: String): Result Void String =
+    if (atomicLoad(dc.closed) != 0) Err("datachannel closed")
+    else if (chanSend(dc.txCh, DcSend(dc.streamId, ppidString(), text))) Ok(())
+    else Err("datachannel send queue closed")
+
+pub def dcClose(dc: DataChannel): Void = {
+    atomicStore(dc.closed, 1);
+    let _ = chanSend(dc.txCh, DcShutdown);
+    ()
+}
+
+pub def dcIsClosed(dc: DataChannel): Bool =
+    atomicLoad(dc.closed) != 0
+
+pub data WebRtcAnswer {
+    peerId: String,
+    sdp: String,
+    hostIp: String,
+    hostPort: Int,
+    srflxIp: String,
+    srflxPort: Int,
+}
+
+def drainDtlsToUdp(sock: UdpSocket, dtls: DtlsSession, peerIp: String, peerPort: Int): Void =
+    if (strLen(peerIp) > 0 && peerPort > 0) {
+        let pkts = dtlsDrain(dtls);
+        let n = vecLen(pkts);
+        let i = cell 0;
+        while (@i < n) {
+            let p = vecGetOr(pkts, @i, bytesFromString(""));
+            if (bytesLen(p) > 0) {
+                let _ = udpSendTo(sock, peerIp, peerPort, p);
+                ()
+            };
+            i <- @i + 1
+        }
+    }
+
+def flushSctpToDtls(sock: UdpSocket, dtls: DtlsSession, sctp: SctpEndpoint, peerIp: String, peerPort: Int): Void = {
+    let pkts = sctpDrainOutgoing(sctp);
+    let n = vecLen(pkts);
+    let i = cell 0;
+    while (@i < n) {
+        let p = vecGetOr(pkts, @i, bytesFromString(""));
+        if (bytesLen(p) > 0) {
+            let _ = dtlsWrite(dtls, p);
+            drainDtlsToUdp(sock, dtls, peerIp, peerPort)
+        };
+        i <- @i + 1
+    }
+}
+
+def punchCandidates(
+    sock: UdpSocket,
+    cands: Vec IceCandidate,
+    remoteUfrag: String,
+    localUfrag: String,
+    remotePwd: String,
+    tieBreaker: Int,
+): Void = {
+    let n = vecLen(cands);
+    let i = cell 0;
+    while (@i < n) {
+        let c = vecGetOr(cands, @i, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
+        if (strLen(c.ip) > 0 && c.port > 0) {
+            let txId = stunRandomTxId();
+            let req = stunBuildIceCheckRequest(txId, remoteUfrag, localUfrag, remotePwd, 1853824767, tieBreaker);
+            let _ = udpSendTo(sock, c.ip, c.port, req);
+            ()
+        };
+        i <- @i + 1
+    }
+}
+
+/// Accept a WebRTC DataChannel SDP Offer, gather ICE candidates (including STUN `srflx`),
+/// spawn the pure-Sidra ICE+DTLS+SCTP+DCEP peer loop, and return the SDP Answer.
+pub def webrtcAcceptOffer(
+    srv: WebRtcServer,
+    offerSdp: String,
+    cfg: WebRtcConfig,
+    onOpen: (DataChannel) -> Void,
+    onMessage: (DataChannel, String) -> Void,
+    onClose: (String) -> Void,
+): Result WebRtcAnswer String = {
+    let offer = parseWebRtcOffer(offerSdp)?;
+    let sock = udpBind("0.0.0.0", 0)?;
+    let localPort = udpLocalPort(sock);
+    if (localPort <= 0) {
+        udpClose(sock);
+        Err("failed to read bound UDP port")
+    } else {
+        let hostIp = udpPrimaryIpv4();
+        let srflx = iceGatherSrflx(sock, cfg.stunServers, cfg.iceGatherTimeoutMs);
+
+        let localUfrag = randomIceToken(8);
+        let localPwd = randomIceToken(24);
+        let peerId = randomIceToken(12);
+
+        let isDtlsServer = offer.setup != "passive";
+        let setupRole = if (isDtlsServer) "passive" else "active";
+        match dtlsNewSession(srv.dtlsCtx, isDtlsServer) {
+            Err(e) -> { udpClose(sock); Err(e) },
+            Ok(dtls) -> {
+                let answerSdp = buildWebRtcAnswer(
+                    localUfrag,
+                    localPwd,
+                    srv.dtlsCtx.fingerprint,
+                    setupRole,
+                    offer.mid,
+                    offer.sctpPort,
+                    hostIp,
+                    localPort,
+                    srflx,
+                );
+
+                let (tieRaw, _) = nextInt(fromEntropy(), 0x7FFFFFFF);
+                punchCandidates(sock, offer.candidates, offer.iceUfrag, localUfrag, offer.icePwd, tieRaw);
+
+                let txCh: Chan DcOutCmd = chanNew(256);
+                let closedFlag = atomicNew(0);
+                let activeCounter = srv.activePeers;
+                let srvClosed = srv.closed;
+                let idleMs = if (cfg.idleTimeoutMs <= 0) 65000 else cfg.idleTimeoutMs;
+
+                let candCount = vecLen(offer.candidates);
+                let candListCell: Cell (List (String, Int)) = cell Nil;
+                let ci = cell (candCount - 1);
+                while (@ci >= 0) {
+                    let c = vecGetOr(offer.candidates, @ci, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
+                    candListCell <- Cons((c.ip, c.port), @candListCell);
+                    ci <- @ci - 1
+                };
+                let candList = @candListCell;
+                let remoteUfrag = offer.iceUfrag;
+                let remotePwd = offer.icePwd;
+                let expectedFp = offer.fingerprint;
+                let sctpPort = offer.sctpPort;
+
+                let _ = atomicAdd(activeCounter, 1);
+                let _ = spawn(() -> {
+                    let sctp = sctpNew(sctpPort);
+                    let peerIp = cell "";
+                    let peerPort = cell 0;
+                    let peerVerified = cell false;
+                    let dtlsClientStarted = cell false;
+                    let lastRxMs = cell monotonicMs();
+                    let lastPunchMs = cell monotonicMs();
+                    let lastTickMs = cell monotonicMs();
+                    let running = cell true;
+                    let channels: Vec DataChannel = vecNew();
+
+                    while (@running && atomicLoad(srvClosed) == 0 && atomicLoad(closedFlag) == 0) {
+                        let now = monotonicMs();
+
+                        let draining = cell true;
+                        while (@draining) {
+                            match chanTryRecv(txCh) {
+                                None -> draining <- false,
+                                Some(DcShutdown) -> {
+                                    draining <- false;
+                                    running <- false
+                                },
+                                Some(DcSend(sid, ppid, rawStr)) ->
+                                    if (dtlsIsReady(dtls) && @peerVerified) {
+                                        sctpSendMessage(sctp, sid, ppid, bytesFromString(rawStr), now);
+                                        flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)
+                                    },
+                            }
+                        };
+
+                        if (@running) {
+                            let pollMs = if (dtlsIsReady(dtls)) 10 else 25;
+                            match udpRecvTimeout(sock, 4096, pollMs) {
+                                Err(_) -> running <- false,
+                                Ok(None) -> (),
+                                Ok(Some(dg)) -> {
+                                    let plen = bytesLen(dg.payload);
+                                    if (plen > 0) {
+                                        let b0 = bytesGet(dg.payload, 0);
+                                        if (b0 <= 3) {
+                                            match stunParsePacket(dg.payload) {
+                                                Some(sp) -> {
+                                                    lastRxMs <- now;
+                                                    if (sp.msgType == 0x0001) {
+                                                        let resp = stunBuildBindingSuccessResponse(sp.txId, dg.ip, dg.port, localPwd);
+                                                        let _ = udpSendTo(sock, dg.ip, dg.port, resp);
+                                                        if (sp.useCandidate || strLen(@peerIp) == 0) {
+                                                            peerIp <- dg.ip;
+                                                            peerPort <- dg.port
+                                                        };
+                                                        if (!isDtlsServer && !@dtlsClientStarted && strLen(@peerIp) > 0) {
+                                                            dtlsClientStarted <- true;
+                                                            let _ = dtlsFeed(dtls, bytesFromString(""));
+                                                            drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
+                                                        }
+                                                    } else if (sp.msgType == 0x0101 && strLen(@peerIp) == 0) {
+                                                        peerIp <- dg.ip;
+                                                        peerPort <- dg.port;
+                                                        if (!isDtlsServer && !@dtlsClientStarted) {
+                                                            dtlsClientStarted <- true;
+                                                            let _ = dtlsFeed(dtls, bytesFromString(""));
+                                                            drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
+                                                        }
+                                                    }
+                                                },
+                                                None -> (),
+                                            }
+                                        } else if (b0 >= 20 && b0 <= 63) {
+                                            lastRxMs <- now;
+                                            peerIp <- dg.ip;
+                                            peerPort <- dg.port;
+                                            let step = dtlsFeed(dtls, dg.payload);
+                                            drainDtlsToUdp(sock, dtls, @peerIp, @peerPort);
+                                            match step {
+                                                DtlsFailed -> running <- false,
+                                                DtlsHandshaking -> (),
+                                                DtlsReady -> {
+                                                    if (!@peerVerified) {
+                                                        match dtlsPeerFingerprint(dtls) {
+                                                            Some(actualFp) if (actualFp == expectedFp) -> peerVerified <- true,
+                                                            _ -> running <- false,
+                                                        }
+                                                    };
+                                                    if (@peerVerified && @running) {
+                                                        let reading = cell true;
+                                                        while (@reading && @running) {
+                                                            match dtlsRead(dtls) {
+                                                                Err(_) -> running <- false,
+                                                                Ok(None) -> reading <- false,
+                                                                Ok(Some(sctpPkt)) -> {
+                                                                    let evs = sctpOnPacket(sctp, sctpPkt, now);
+                                                                    flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort);
+                                                                    let en = vecLen(evs);
+                                                                    let ei = cell 0;
+                                                                    while (@ei < en) {
+                                                                        match vecGetOr(evs, @ei, SctpEstablished) {
+                                                                            SctpEstablished -> (),
+                                                                            SctpClosed -> running <- false,
+                                                                            SctpChannelOpen(sid, label) -> {
+                                                                                let dc = DataChannel {
+                                                                                    peerId: peerId,
+                                                                                    streamId: sid,
+                                                                                    label: label,
+                                                                                    txCh: txCh,
+                                                                                    closed: closedFlag,
+                                                                                };
+                                                                                vecPush(channels, dc);
+                                                                                onOpen(dc)
+                                                                            },
+                                                                            SctpMessage(sid, _ppid, msgBytes) -> {
+                                                                                let cn = vecLen(channels);
+                                                                                let ci2 = cell 0;
+                                                                                let target = cell None;
+                                                                                while (@ci2 < cn && match @target { Some(_) -> false, None -> true }) {
+                                                                                    let d = vecGetOr(channels, @ci2, DataChannel {
+                                                                                        peerId: peerId, streamId: -1, label: "", txCh: txCh, closed: closedFlag,
+                                                                                    });
+                                                                                    if (d.streamId == sid) target <- Some(d);
+                                                                                    ci2 <- @ci2 + 1
+                                                                                };
+                                                                                let dc = match @target {
+                                                                                    Some(d) -> d,
+                                                                                    None -> DataChannel {
+                                                                                        peerId: peerId, streamId: sid, label: "", txCh: txCh, closed: closedFlag,
+                                                                                    },
+                                                                                };
+                                                                                onMessage(dc, bytesToString(msgBytes))
+                                                                            },
+                                                                        };
+                                                                        ei <- @ei + 1
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                },
+                            };
+
+                            let tNow = monotonicMs();
+                            if (!dtlsIsReady(dtls) && tNow - @lastPunchMs >= 400) {
+                                lastPunchMs <- tNow;
+                                let curC = cell candList;
+                                let moreC = cell true;
+                                while (@moreC) {
+                                    match @curC {
+                                        Nil -> moreC <- false,
+                                        Cons((ip, pt), rest) -> {
+                                            curC <- rest;
+                                            if (strLen(ip) > 0 && pt > 0) {
+                                                let req = stunBuildIceCheckRequest(stunRandomTxId(), remoteUfrag, localUfrag, remotePwd, 1853824767, tieRaw);
+                                                let _ = udpSendTo(sock, ip, pt, req);
+                                                ()
+                                            }
+                                        },
+                                    }
+                                };
+                                dtlsHandleTimeout(dtls);
+                                drainDtlsToUdp(sock, dtls, @peerIp, @peerPort)
+                            };
+                            if (tNow - @lastTickMs >= 150) {
+                                lastTickMs <- tNow;
+                                if (dtlsIsReady(dtls) && @peerVerified) {
+                                    sctpTick(sctp, tNow);
+                                    flushSctpToDtls(sock, dtls, sctp, @peerIp, @peerPort)
+                                };
+                                if (tNow - @lastRxMs > idleMs) {
+                                    running <- false
+                                }
+                            }
+                        }
+                    };
+
+                    atomicStore(closedFlag, 1);
+                    chanClose(txCh);
+                    dtlsClose(dtls);
+                    udpClose(sock);
+                    let _ = atomicAdd(activeCounter, -1);
+                    onClose(peerId)
+                });
+
+                let (srflxIp, srflxPort) = match srflx {
+                    Some((ip, pt)) -> (ip, pt),
+                    None -> ("", 0),
+                };
+                Ok(WebRtcAnswer {
+                    peerId: peerId,
+                    sdp: answerSdp,
+                    hostIp: hostIp,
+                    hostPort: localPort,
+                    srflxIp: srflxIp,
+                    srflxPort: srflxPort,
+                })
+            },
+        }
+    }
+}

@@ -1,0 +1,429 @@
+// Pure-Sidra OpenSSL 3 DTLS 1.2 adapter (`net.dtls`) via direct FFI (zero C shims).
+// Uses OpenSSL memory BIOs (`BIO_s_mem`) with pure-Sidra DTLS 1.2 record framing into
+// MTU-safe UDP datagrams and a Sidra `pub extern def` verify callback via `sys.ffi.fnPtrRaw`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushSlice, bytesPushPtr, bytesToString, bytesWithPtr}
+use std.vec.{Vec, vecNew, vecPush}
+use std.str.{intToStr}
+use std.rand.{fromEntropy, nextInt}
+use sys.ffi.{
+    allocBytes, byteAt, readI32Le, readI64Le, writeI64Le, ptrFromInt, toInt, fnPtrTyped, fnPtrRaw
+}
+
+// OpenSSL 3 exported symbols (libssl + libcrypto already linked by net.sdr)
+extern "DTLS_server_method" def c_DTLS_server_method(): Option Ptr
+extern "DTLS_client_method" def c_DTLS_client_method(): Option Ptr
+extern "SSL_CTX_new" def c_SSL_CTX_new(method: Ptr): Option Ptr
+extern "SSL_CTX_free" def c_SSL_CTX_free(ctx: Ptr): Void
+extern "SSL_CTX_ctrl" def c_SSL_CTX_ctrl(ctx: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+extern "SSL_CTX_set_options" def c_SSL_CTX_set_options(ctx: Ptr, opts: Int): Int
+extern "SSL_CTX_set_verify" def c_SSL_CTX_set_verify(ctx: Ptr, mode: Int32, cb: Option Ptr): Void
+extern "SSL_CTX_use_certificate" def c_SSL_CTX_use_certificate(ctx: Ptr, cert: Ptr): Int32
+extern "SSL_CTX_use_PrivateKey" def c_SSL_CTX_use_PrivateKey(ctx: Ptr, pkey: Ptr): Int32
+extern "SSL_CTX_set_cipher_list" def c_SSL_CTX_set_cipher_list(ctx: Ptr, ciphers: String): Int32
+
+extern "SSL_new" def c_SSL_new(ctx: Ptr): Option Ptr
+extern "SSL_free" def c_SSL_free(ssl: Ptr): Void
+extern "SSL_ctrl" def c_SSL_ctrl(ssl: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+extern "SSL_set_bio" def c_SSL_set_bio(ssl: Ptr, rbio: Ptr, wbio: Ptr): Void
+extern "SSL_set_accept_state" def c_SSL_set_accept_state(ssl: Ptr): Void
+extern "SSL_set_connect_state" def c_SSL_set_connect_state(ssl: Ptr): Void
+extern "SSL_do_handshake" def c_SSL_do_handshake(ssl: Ptr): Int32
+extern "SSL_is_init_finished" def c_SSL_is_init_finished(ssl: Ptr): Int32
+extern "SSL_read" def c_SSL_read(ssl: Ptr, buf: Ptr, num: Int32): Int32
+extern "SSL_write" def c_SSL_write(ssl: Ptr, buf: ScopedPtr, num: Int32): Int32
+extern "SSL_get_error" def c_SSL_get_error(ssl: Ptr, ret: Int32): Int32
+extern "SSL_get1_peer_certificate" def c_SSL_get1_peer_certificate(ssl: Ptr): Option Ptr
+
+extern "BIO_s_mem" def c_BIO_s_mem(): Option Ptr
+extern "BIO_new" def c_BIO_new(method: Ptr): Option Ptr
+extern "BIO_read" def c_BIO_read(bio: Ptr, buf: Ptr, len: Int32): Int32
+extern "BIO_write" def c_BIO_write(bio: Ptr, buf: ScopedPtr, len: Int32): Int32
+extern "BIO_ctrl" def c_BIO_ctrl(bio: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+
+extern "EVP_PKEY_CTX_new_id" def c_EVP_PKEY_CTX_new_id(id: Int32, engine: Option Ptr): Option Ptr
+extern "EVP_PKEY_CTX_free" def c_EVP_PKEY_CTX_free(ctx: Ptr): Void
+extern "EVP_PKEY_keygen_init" def c_EVP_PKEY_keygen_init(ctx: Ptr): Int32
+extern "EVP_PKEY_CTX_set_ec_paramgen_curve_nid" def c_EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx: Ptr, nid: Int32): Int32
+extern "EVP_PKEY_keygen" def c_EVP_PKEY_keygen(ctx: Ptr, pkeyOut: Ptr): Int32
+extern "EVP_PKEY_free" def c_EVP_PKEY_free(pkey: Ptr): Void
+extern "EVP_sha256" def c_EVP_sha256(): Option Ptr
+
+extern "X509_new" def c_X509_new(): Option Ptr
+extern "X509_free" def c_X509_free(x: Ptr): Void
+extern "X509_set_version" def c_X509_set_version(x: Ptr, version: Int): Int32
+extern "X509_get_serialNumber" def c_X509_get_serialNumber(x: Ptr): Option Ptr
+extern "ASN1_INTEGER_set" def c_ASN1_INTEGER_set(a: Ptr, v: Int): Int32
+extern "X509_getm_notBefore" def c_X509_getm_notBefore(x: Ptr): Option Ptr
+extern "X509_getm_notAfter" def c_X509_getm_notAfter(x: Ptr): Option Ptr
+extern "X509_gmtime_adj" def c_X509_gmtime_adj(s: Ptr, adj: Int): Option Ptr
+extern "X509_set_pubkey" def c_X509_set_pubkey(x: Ptr, pkey: Ptr): Int32
+extern "X509_get_subject_name" def c_X509_get_subject_name(x: Ptr): Option Ptr
+extern "X509_NAME_add_entry_by_txt" def c_X509_NAME_add_entry_by_txt(
+    name: Ptr, field: String, typ: Int32, bytes: String, len: Int32, loc: Int32, set: Int32
+): Int32
+extern "X509_set_issuer_name" def c_X509_set_issuer_name(x: Ptr, name: Ptr): Int32
+extern "X509_sign" def c_X509_sign(x: Ptr, pkey: Ptr, md: Ptr): Int32
+extern "X509_digest" def c_X509_digest(x: Ptr, md: Ptr, outBuf: Ptr, outLen: Ptr): Int32
+
+// WebRTC verifies peer identity via SDP a=fingerprint:sha-256 rather than WebPKI CAs.
+pub extern "sidra_net_dtls_verify_any" def dtlsVerifyAny(_preverify: Int32, _ctx: Option Ptr): Int32 = intToI32(1)
+
+pub data DtlsStep {
+    DtlsHandshaking,
+    DtlsReady,
+    DtlsFailed,
+}
+
+pub data DtlsContext {
+    serverCtxAddr: Int,
+    clientCtxAddr: Int,
+    fingerprint: String,
+}
+
+pub data DtlsSession {
+    sslAddr: Int,
+    rbioAddr: Int,
+    wbioAddr: Int,
+    isServer: Bool,
+}
+
+def hexDigitUpper(v: Int): Int =
+    if (v < 10) 48 + v else 55 + v
+
+def formatFingerprint(mdBuf: Ptr, mdLen: Int): String = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < mdLen) {
+        if (@i > 0) bytesPushByte(b, 58);
+        let v = byteAt(mdBuf, @i) & 255;
+        bytesPushByte(b, hexDigitUpper((v >> 4) & 15));
+        bytesPushByte(b, hexDigitUpper(v & 15));
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def certSha256Fingerprint(cert: Ptr): Result String String =
+    match c_EVP_sha256() {
+        None -> Err("EVP_sha256 unavailable"),
+        Some(md) -> {
+            let outBuf = allocBytes(64);
+            let outLen = allocBytes(4);
+            if (i32ToInt(c_X509_digest(cert, md, outBuf, outLen)) != 1) {
+                Err("X509_digest failed")
+            } else {
+                Ok(formatFingerprint(outBuf, readI32Le(outLen, 0)))
+            }
+        },
+    }
+
+def generateP256Key(): Result Ptr String =
+    // NID_X9_62_id_ecPublicKey = 408, NID_X9_62_prime256v1 = 415
+    match c_EVP_PKEY_CTX_new_id(intToI32(408), None) {
+        None -> Err("EVP_PKEY_CTX_new_id(EC) failed"),
+        Some(pctx) -> {
+            let initOk = i32ToInt(c_EVP_PKEY_keygen_init(pctx)) > 0;
+            let curveOk = initOk && i32ToInt(c_EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, intToI32(415))) > 0;
+            let outSlot = allocBytes(8);
+            writeI64Le(outSlot, 0, 0);
+            let genOk = curveOk && i32ToInt(c_EVP_PKEY_keygen(pctx, outSlot)) > 0;
+            c_EVP_PKEY_CTX_free(pctx);
+            if (!genOk) {
+                Err("EVP_PKEY_keygen(P-256) failed")
+            } else {
+                match ptrFromInt(readI64Le(outSlot, 0)) {
+                    Some(pk) -> Ok(pk),
+                    None -> Err("EVP_PKEY_keygen returned null"),
+                }
+            }
+        },
+    }
+
+def generateSelfSignedCert(pkey: Ptr): Result Ptr String =
+    match c_X509_new() {
+        None -> Err("X509_new failed"),
+        Some(cert) -> {
+            let _ = c_X509_set_version(cert, 2);
+            let (serial, _) = nextInt(fromEntropy(), 2000000000);
+            match c_X509_get_serialNumber(cert) {
+                Some(sn) -> { let _ = c_ASN1_INTEGER_set(sn, serial + 1); () },
+                None -> (),
+            };
+            match c_X509_getm_notBefore(cert) {
+                Some(nb) -> { let _ = c_X509_gmtime_adj(nb, -86400); () },
+                None -> (),
+            };
+            match c_X509_getm_notAfter(cert) {
+                Some(na) -> { let _ = c_X509_gmtime_adj(na, 86400 * 365); () },
+                None -> (),
+            };
+            if (i32ToInt(c_X509_set_pubkey(cert, pkey)) != 1) {
+                c_X509_free(cert);
+                Err("X509_set_pubkey failed")
+            } else {
+                match c_X509_get_subject_name(cert) {
+                    Some(name) -> {
+                        let _ = c_X509_NAME_add_entry_by_txt(
+                            name, "CN", intToI32(4097), "Sidra WebRTC", intToI32(-1), intToI32(-1), intToI32(0)
+                        );
+                        let _ = c_X509_set_issuer_name(cert, name);
+                        ()
+                    },
+                    None -> (),
+                };
+                match c_EVP_sha256() {
+                    None -> { c_X509_free(cert); Err("EVP_sha256 unavailable") },
+                    Some(md) ->
+                        if (i32ToInt(c_X509_sign(cert, pkey, md)) == 0) {
+                            c_X509_free(cert);
+                            Err("X509_sign failed")
+                        } else {
+                            Ok(cert)
+                        },
+                }
+            }
+        },
+    }
+
+def configureDtlsCtx(ctx: Ptr, cert: Ptr, pkey: Ptr): Result Void String = {
+    let _ = c_SSL_CTX_ctrl(ctx, intToI32(123), 0xfefd, None);
+    let _ = c_SSL_CTX_ctrl(ctx, intToI32(124), 0xfefd, None);
+    if (i32ToInt(c_SSL_CTX_use_certificate(ctx, cert)) != 1) {
+        Err("SSL_CTX_use_certificate failed")
+    } else if (i32ToInt(c_SSL_CTX_use_PrivateKey(ctx, pkey)) != 1) {
+        Err("SSL_CTX_use_PrivateKey failed")
+    } else {
+        let verifyCb = fnPtrRaw(fnPtrTyped(dtlsVerifyAny));
+        c_SSL_CTX_set_verify(ctx, intToI32(3), Some(verifyCb));
+        let _ = c_SSL_CTX_set_cipher_list(ctx, "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:DEFAULT");
+        let _ = c_SSL_CTX_set_options(ctx, 0x1000);
+        Ok(())
+    }
+}
+
+/// Create a fresh DTLS 1.2 server+client context with a newly generated ECDSA P-256 certificate.
+pub def dtlsCreateContext(): Result DtlsContext String = {
+    let pkey = generateP256Key()?;
+    let certRes = generateSelfSignedCert(pkey);
+    match certRes {
+        Err(e) -> { c_EVP_PKEY_free(pkey); Err(e) },
+        Ok(cert) -> {
+            let fpRes = certSha256Fingerprint(cert);
+            match fpRes {
+                Err(e) -> { c_X509_free(cert); c_EVP_PKEY_free(pkey); Err(e) },
+                Ok(fp) ->
+                    match (c_DTLS_server_method(), c_DTLS_client_method()) {
+                        (Some(sm), Some(cm)) ->
+                            match (c_SSL_CTX_new(sm), c_SSL_CTX_new(cm)) {
+                                (Some(sctx), Some(cctx)) -> {
+                                    let r1 = configureDtlsCtx(sctx, cert, pkey);
+                                    let r2 = configureDtlsCtx(cctx, cert, pkey);
+                                    c_X509_free(cert);
+                                    c_EVP_PKEY_free(pkey);
+                                    match (r1, r2) {
+                                        (Ok(()), Ok(())) -> Ok(DtlsContext {
+                                            serverCtxAddr: toInt(sctx),
+                                            clientCtxAddr: toInt(cctx),
+                                            fingerprint: fp,
+                                        }),
+                                        (Err(e), _) -> { c_SSL_CTX_free(sctx); c_SSL_CTX_free(cctx); Err(e) },
+                                        (_, Err(e)) -> { c_SSL_CTX_free(sctx); c_SSL_CTX_free(cctx); Err(e) },
+                                    }
+                                },
+                                (Some(sctx), None) -> { c_SSL_CTX_free(sctx); c_X509_free(cert); c_EVP_PKEY_free(pkey); Err("SSL_CTX_new(client) failed") },
+                                (None, Some(cctx)) -> { c_SSL_CTX_free(cctx); c_X509_free(cert); c_EVP_PKEY_free(pkey); Err("SSL_CTX_new(server) failed") },
+                                (None, None) -> { c_X509_free(cert); c_EVP_PKEY_free(pkey); Err("SSL_CTX_new failed") },
+                            },
+                        _ -> { c_X509_free(cert); c_EVP_PKEY_free(pkey); Err("DTLS_*_method unavailable") },
+                    },
+            }
+        },
+    }
+}
+
+pub def dtlsFreeContext(ctx: DtlsContext): Void = {
+    match ptrFromInt(ctx.serverCtxAddr) {
+        Some(p) -> c_SSL_CTX_free(p),
+        None -> (),
+    };
+    match ptrFromInt(ctx.clientCtxAddr) {
+        Some(p) -> c_SSL_CTX_free(p),
+        None -> (),
+    }
+}
+
+pub def dtlsNewSession(ctx: DtlsContext, isServer: Bool): Result DtlsSession String =
+    match ptrFromInt(if (isServer) ctx.serverCtxAddr else ctx.clientCtxAddr) {
+        None -> Err("invalid DTLS context"),
+        Some(ctxPtr) ->
+            match c_SSL_new(ctxPtr) {
+                None -> Err("SSL_new failed"),
+                Some(ssl) ->
+                    match c_BIO_s_mem() {
+                        None -> { c_SSL_free(ssl); Err("BIO_s_mem failed") },
+                        Some(memMeth) ->
+                            match (c_BIO_new(memMeth), c_BIO_new(memMeth)) {
+                                (Some(rbio), Some(wbio)) -> {
+                                    let _ = c_BIO_ctrl(rbio, intToI32(130), -1, None);
+                                    let _ = c_BIO_ctrl(wbio, intToI32(130), -1, None);
+                                    c_SSL_set_bio(ssl, rbio, wbio);
+                                    let _ = c_SSL_ctrl(ssl, intToI32(17), 1180, None);
+                                    if (isServer) c_SSL_set_accept_state(ssl) else c_SSL_set_connect_state(ssl);
+                                    Ok(DtlsSession {
+                                        sslAddr: toInt(ssl),
+                                        rbioAddr: toInt(rbio),
+                                        wbioAddr: toInt(wbio),
+                                        isServer: isServer,
+                                    })
+                                },
+                                _ -> { c_SSL_free(ssl); Err("BIO_new failed") },
+                            },
+                    },
+            },
+    }
+
+pub def dtlsClose(sess: DtlsSession): Void =
+    match ptrFromInt(sess.sslAddr) {
+        Some(ssl) -> c_SSL_free(ssl),
+        None -> (),
+    }
+
+pub def dtlsFeed(sess: DtlsSession, pkt: Bytes): DtlsStep =
+    match (ptrFromInt(sess.sslAddr), ptrFromInt(sess.rbioAddr)) {
+        (Some(ssl), Some(rbio)) -> {
+            if (bytesLen(pkt) > 0) {
+                let _ = bytesWithPtr(pkt, (p, len) -> i32ToInt(c_BIO_write(rbio, p, intToI32(len))));
+                ()
+            };
+            if (i32ToInt(c_SSL_is_init_finished(ssl)) != 0) {
+                DtlsReady
+            } else {
+                let r = c_SSL_do_handshake(ssl);
+                if (i32ToInt(r) == 1) {
+                    DtlsReady
+                } else {
+                    let err = i32ToInt(c_SSL_get_error(ssl, r));
+                    if (err == 2 || err == 3) DtlsHandshaking else DtlsFailed
+                }
+            }
+        },
+        _ -> DtlsFailed,
+    }
+
+pub def dtlsIsReady(sess: DtlsSession): Bool =
+    match ptrFromInt(sess.sslAddr) {
+        Some(ssl) -> i32ToInt(c_SSL_is_init_finished(ssl)) != 0,
+        None -> false,
+    }
+
+pub def dtlsRead(sess: DtlsSession): Result (Option Bytes) String =
+    match ptrFromInt(sess.sslAddr) {
+        None -> Err("dtls session closed"),
+        Some(ssl) ->
+            if (i32ToInt(c_SSL_is_init_finished(ssl)) == 0) {
+                Ok(None)
+            } else {
+                let buf = allocBytes(16384);
+                let r = c_SSL_read(ssl, buf, intToI32(16384));
+                let n = i32ToInt(r);
+                if (n > 0) {
+                    let out = bytesNew();
+                    bytesPushPtr(out, buf, n);
+                    Ok(Some(out))
+                } else {
+                    let err = i32ToInt(c_SSL_get_error(ssl, r));
+                    if (err == 2 || err == 3) Ok(None)
+                    else Err("DTLS read failed (ssl_err=" + intToStr(err) + ")")
+                }
+            },
+    }
+
+pub def dtlsWrite(sess: DtlsSession, payload: Bytes): Result Void String =
+    match ptrFromInt(sess.sslAddr) {
+        None -> Err("dtls session closed"),
+        Some(ssl) ->
+            if (bytesLen(payload) <= 0) {
+                Ok(())
+            } else if (i32ToInt(c_SSL_is_init_finished(ssl)) == 0) {
+                Err("DTLS handshake not finished")
+            } else {
+                let r = bytesWithPtr(payload, (p, len) -> i32ToInt(c_SSL_write(ssl, p, intToI32(len))));
+                if (r > 0) Ok(()) else Err("DTLS write failed")
+            },
+    }
+
+pub def dtlsHandleTimeout(sess: DtlsSession): Void =
+    match ptrFromInt(sess.sslAddr) {
+        Some(ssl) ->
+            if (i32ToInt(c_SSL_is_init_finished(ssl)) == 0) {
+                let _ = c_SSL_ctrl(ssl, intToI32(74), 0, None);
+                ()
+            },
+        None -> (),
+    }
+
+def splitDtlsRecordsToDatagrams(raw: Bytes): Vec Bytes = {
+    let out: Vec Bytes = vecNew();
+    let total = bytesLen(raw);
+    let pos = cell 0;
+    let cur = cell bytesNew();
+    while (@pos < total) {
+        let rem = total - @pos;
+        let recLen = if (rem >= 13) {
+            let bodyLen = (bytesGet(raw, @pos + 11) << 8) | bytesGet(raw, @pos + 12);
+            let full = 13 + bodyLen;
+            if (full <= rem && full > 13) full else rem
+        } else rem;
+        if (bytesLen(@cur) > 0 && bytesLen(@cur) + recLen > 1200) {
+            vecPush(out, @cur);
+            cur <- bytesNew()
+        };
+        bytesPushSlice(@cur, raw, @pos, recLen);
+        pos <- @pos + recLen
+    };
+    if (bytesLen(@cur) > 0) vecPush(out, @cur);
+    out
+}
+
+pub def dtlsDrain(sess: DtlsSession): Vec Bytes =
+    match ptrFromInt(sess.wbioAddr) {
+        None -> vecNew(),
+        Some(wbio) -> {
+            let pending = c_BIO_ctrl(wbio, intToI32(10), 0, None);
+            if (pending <= 0) {
+                vecNew()
+            } else {
+                let cap = if (pending > 65536) 65536 else pending;
+                let buf = allocBytes(cap);
+                let raw = bytesNew();
+                let keep = cell true;
+                while (@keep) {
+                    let n = i32ToInt(c_BIO_read(wbio, buf, intToI32(cap)));
+                    if (n > 0) bytesPushPtr(raw, buf, n)
+                    else keep <- false
+                };
+                if (bytesLen(raw) == 0) vecNew()
+                else splitDtlsRecordsToDatagrams(raw)
+            }
+        },
+    }
+
+pub def dtlsPeerFingerprint(sess: DtlsSession): Option String =
+    match ptrFromInt(sess.sslAddr) {
+        None -> None,
+        Some(ssl) ->
+            match c_SSL_get1_peer_certificate(ssl) {
+                None -> None,
+                Some(peerCert) -> {
+                    let res = match certSha256Fingerprint(peerCert) {
+                        Ok(fp) -> Some(fp),
+                        Err(_) -> None,
+                    };
+                    c_X509_free(peerCert);
+                    res
+                },
+            },
+    }

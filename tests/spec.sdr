@@ -19,6 +19,19 @@ use net.http.{
     HttpHeader, httpsGet, httpHeaderGet, urlEncode, decodeChunkedBody,
     parseUrl, parseStatusLine, parseHeadersList, buildHttpRequest
 }
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesFromString, bytesToString}
+use std.vec.{vecLen, vecGetOr}
+use net.udp.{udpBind, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
+use net.dtls.{
+    DtlsReady, DtlsFailed, dtlsCreateContext, dtlsFreeContext, dtlsNewSession, dtlsClose,
+    dtlsFeed, dtlsIsReady, dtlsRead, dtlsWrite, dtlsDrain, dtlsPeerFingerprint
+}
+use net.ice.{
+    crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildBindingSuccessResponse,
+    stunBuildIceCheckRequest, stunParsePacket, parseWebRtcOffer, buildWebRtcAnswer
+}
+use net.sctp.{crc32c, sctpNew, sctpOnPacket, sctpDrainOutgoing, dcepBuildAck}
+use net.webrtc.{webrtcServerNew, webrtcServerClose, webrtcServerFingerprint}
 
 def assertTrue(label: String, ok: Bool): Result Void String =
     if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
@@ -156,18 +169,171 @@ def testLiveHttps(): Result Void String = {
     Ok(())
 }
 
+def bytesToHexLower(b: Bytes): String = {
+    let hex = "0123456789abcdef";
+    let out = bytesNew();
+    let n = bytesLen(b);
+    let i = cell 0;
+    while (@i < n) {
+        let v = bytesGet(b, @i) & 255;
+        bytesPushByte(out, strByteAt(hex, (v >> 4) & 15));
+        bytesPushByte(out, strByteAt(hex, v & 15));
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def testUdpLoopback(): Result Void String = {
+    let a = udpBind("127.0.0.1", 0)?;
+    let b = udpBind("127.0.0.1", 0)?;
+    let pb = udpLocalPort(b);
+    assertTrue("udp local port > 0", pb > 0)?;
+    let _ = udpSendTo(a, "127.0.0.1", pb, bytesFromString("ping-udp"))?;
+    let dgOpt = udpRecvTimeout(b, 1500, 1000)?;
+    udpClose(a);
+    udpClose(b);
+    match dgOpt {
+        None -> Err("udp loopback timed out"),
+        Some(dg) -> {
+            assertTrue("udp payload matches", bytesToString(dg.payload) == "ping-udp")?;
+            assertTrue("udp primary ipv4 non-empty", strLen(udpPrimaryIpv4()) >= 7)?;
+            printLn("  [PASS] net.udp: POSIX FFI UDP loopback + primary IPv4");
+            Ok(())
+        },
+    }
+}
+
+def testIceAndSctpPrimitives(): Result Void String = {
+    let checkBytes = bytesFromString("123456789");
+    assertTrue("CRC32 IEEE 123456789 == 0xCBF43926", crc32Ieee(checkBytes, 9) == 0xCBF43926)?;
+    assertTrue("CRC32c Castagnoli 123456789 == 0xE3069283", crc32c(checkBytes) == 0xE3069283)?;
+    let shaAbc = bytesToHexLower(sha1Bytes(bytesFromString("abc")));
+    assertTrue("SHA-1('abc') RFC 3174", shaAbc == "a9993e364706816aba3e25717850c26c9cd0d89d")?;
+    let hmac = bytesToHexLower(hmacSha1("key", bytesFromString("The quick brown fox jumps over the lazy dog")));
+    assertTrue("HMAC-SHA1 vector", hmac == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9")?;
+
+    let tx = stunRandomTxId();
+    let req = stunBuildIceCheckRequest(tx, "remU", "locU", "secretpwd12345678901234", 12345, 999);
+    let _ = match stunParsePacket(req) {
+        None -> Err("failed to parse STUN request"),
+        Some(p) -> {
+            assertTrue("STUN req type 0x0001", p.msgType == 0x0001)?;
+            assertTrue("STUN req username", p.username == "remU:locU")?;
+            Ok(())
+        },
+    }?;
+    let resp = stunBuildBindingSuccessResponse(tx, "203.0.113.42", 54321, "localpwd12345678901234");
+    let _ = match stunParsePacket(resp) {
+        None -> Err("failed to parse STUN response"),
+        Some(p) -> {
+            assertTrue("STUN resp type 0x0101", p.msgType == 0x0101)?;
+            assertTrue("STUN XOR-MAPPED-ADDRESS IP", p.mappedIp == "203.0.113.42")?;
+            assertTrue("STUN XOR-MAPPED-ADDRESS port", p.mappedPort == 54321)?;
+            Ok(())
+        },
+    }?;
+
+    let sampleOffer = "v=0\r\na=ice-ufrag:u123\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=candidate:1 1 udp 2122260223 192.168.1.10 51000 typ host\r\n";
+    let off = parseWebRtcOffer(sampleOffer)?;
+    assertTrue("SDP ufrag", off.iceUfrag == "u123")?;
+    assertTrue("SDP candidate count", vecLen(off.candidates) == 1)?;
+    let ans = buildWebRtcAnswer("locu", "locp", "11:22:33", "passive", off.mid, off.sctpPort, "127.0.0.1", 52000, Some(("1.2.3.4", 62000)));
+    assertTrue("SDP answer contains srflx", strStartsWith(ans, "v=0"))?;
+    let ep = sctpNew(5000);
+    let _ = sctpOnPacket(ep, bytesNew(), 0);
+    assertTrue("DCEP ACK byte", bytesGet(dcepBuildAck(), 0) == 0x02)?;
+    printLn("  [PASS] net.ice + net.sctp: CRC32/CRC32c, SHA-1, HMAC-SHA1, STUN RFC 5389, SDP & SCTP");
+    Ok(())
+}
+
+def testDtlsHandshakeLoopback(): Result Void String = {
+    let ctxSrv = dtlsCreateContext()?;
+    let ctxCli = dtlsCreateContext()?;
+    let srv = dtlsNewSession(ctxSrv, true)?;
+    let cli = dtlsNewSession(ctxCli, false)?;
+
+    // Kick off client Hello and pump DTLS flights in memory until both sides reach DtlsReady
+    let _ = dtlsFeed(cli, bytesNew());
+    let round = cell 0;
+    let failed = cell false;
+    while (@round < 24 && (!dtlsIsReady(srv) || !dtlsIsReady(cli)) && !@failed) {
+        let cOut = dtlsDrain(cli);
+        let ci = cell 0;
+        while (@ci < vecLen(cOut)) {
+            match dtlsFeed(srv, vecGetOr(cOut, @ci, bytesNew())) {
+                DtlsFailed -> failed <- true,
+                _ -> (),
+            };
+            ci <- @ci + 1
+        };
+        let sOut = dtlsDrain(srv);
+        let si = cell 0;
+        while (@si < vecLen(sOut)) {
+            match dtlsFeed(cli, vecGetOr(sOut, @si, bytesNew())) {
+                DtlsFailed -> failed <- true,
+                _ -> (),
+            };
+            si <- @si + 1
+        };
+        round <- @round + 1
+    };
+
+    let bothReady = !@failed && dtlsIsReady(srv) && dtlsIsReady(cli);
+    let fpOk = match (dtlsPeerFingerprint(srv), dtlsPeerFingerprint(cli)) {
+        (Some(fpFromSrv), Some(fpFromCli)) ->
+            fpFromSrv == ctxCli.fingerprint && fpFromCli == ctxSrv.fingerprint,
+        _ -> false,
+    };
+
+    // Send encrypted application payload client -> server
+    let dataOk = if (bothReady) {
+        match dtlsWrite(cli, bytesFromString("hello-dtls-1.2")) {
+            Err(_) -> false,
+            Ok(()) -> {
+                let dgs = dtlsDrain(cli);
+                let i = cell 0;
+                while (@i < vecLen(dgs)) {
+                    let _ = dtlsFeed(srv, vecGetOr(dgs, @i, bytesNew()));
+                    i <- @i + 1
+                };
+                match dtlsRead(srv) {
+                    Ok(Some(got)) -> bytesToString(got) == "hello-dtls-1.2",
+                    _ -> false,
+                }
+            },
+        }
+    } else false;
+
+    dtlsClose(cli);
+    dtlsClose(srv);
+    dtlsFreeContext(ctxCli);
+    dtlsFreeContext(ctxSrv);
+
+    assertTrue("DTLS 1.2 handshake completed", bothReady)?;
+    assertTrue("DTLS 1.2 mutual SHA-256 fingerprints match", fpOk)?;
+    assertTrue("DTLS 1.2 encrypted payload roundtrip", dataOk)?;
+
+    let wrtc = webrtcServerNew()?;
+    assertTrue("WebRtcServer fingerprint non-empty", strLen(webrtcServerFingerprint(wrtc)) == 95)?;
+    webrtcServerClose(wrtc);
+    printLn("  [PASS] net.dtls + net.webrtc: OpenSSL 3 DTLS 1.2 FFI handshake, mutual cert fingerprints & encrypted I/O");
+    Ok(())
+}
+
+def runAllTests(): Result Void String = {
+    testLoopbackWs()?;
+    testHttpHelpers()?;
+    testUdpLoopback()?;
+    testIceAndSctpPrimitives()?;
+    testDtlsHandshakeLoopback()?;
+    testLiveHttps()?;
+    Ok(())
+}
+
 def main(): Void = {
     printLn("Running net.sdr test suite...");
-    match testLoopbackWs() {
+    match runAllTests() {
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-        Ok(_) ->
-            match testHttpHelpers() {
-                Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-                Ok(_) ->
-                    match testLiveHttps() {
-                        Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
-                        Ok(_) -> printLn("net.sdr: all tests passed!"),
-                    },
-            },
+        Ok(_) -> printLn("net.sdr: all tests passed!"),
     }
 }

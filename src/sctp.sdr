@@ -1,0 +1,535 @@
+// Pure-Sidra SCTP over DTLS (RFC 4960 + RFC 8831) & DCEP (RFC 8832) (`net.sctp`, zero FFI).
+
+use std.option.{Option, Some, None}
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesSet, bytesPushByte, bytesPushSlice,
+    bytesPushBytes, bytesSlice, bytesToString
+}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.rand.{fromEntropy, nextInt}
+
+def u32(x: Int): Int = x & 0xFFFFFFFF
+
+def pushU16Be(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, (v >> 8) & 255);
+    bytesPushByte(b, v & 255)
+}
+
+def pushU32Be(b: Bytes, v: Int): Void = {
+    bytesPushByte(b, (v >> 24) & 255);
+    bytesPushByte(b, (v >> 16) & 255);
+    bytesPushByte(b, (v >> 8) & 255);
+    bytesPushByte(b, v & 255)
+}
+
+def setU32Le(b: Bytes, off: Int, v: Int): Void = {
+    bytesSet(b, off, v & 255);
+    bytesSet(b, off + 1, (v >> 8) & 255);
+    bytesSet(b, off + 2, (v >> 16) & 255);
+    bytesSet(b, off + 3, (v >> 24) & 255)
+}
+
+def readU16Be(b: Bytes, off: Int): Int =
+    ((bytesGet(b, off) & 255) << 8) | (bytesGet(b, off + 1) & 255)
+
+def readU32Be(b: Bytes, off: Int): Int =
+    ((bytesGet(b, off) & 255) << 24)
+    | ((bytesGet(b, off + 1) & 255) << 16)
+    | ((bytesGet(b, off + 2) & 255) << 8)
+    | (bytesGet(b, off + 3) & 255)
+
+/// Pure-Sidra CRC32c (Castagnoli, poly `0x82F63B78`) required by SCTP (RFC 4960 §6.8).
+pub def crc32c(b: Bytes): Int = {
+    let n = bytesLen(b);
+    let crc = cell 0xFFFFFFFF;
+    let i = cell 0;
+    while (@i < n) {
+        let cur = cell u32(@crc ^ (bytesGet(b, @i) & 255));
+        let bit = cell 0;
+        while (@bit < 8) {
+            if ((@cur & 1) != 0) cur <- u32((@cur >> 1) ^ 0x82F63B78)
+            else cur <- u32(@cur >> 1);
+            bit <- @bit + 1
+        };
+        crc <- @cur;
+        i <- @i + 1
+    };
+    u32(@crc ^ 0xFFFFFFFF)
+}
+
+// Wrap a list of raw chunk bytes into a complete SCTP packet with valid CRC32c checksum.
+def buildSctpPacket(srcPort: Int, dstPort: Int, vtag: Int, chunks: Bytes): Bytes = {
+    let pkt = bytesNew();
+    pushU16Be(pkt, srcPort);
+    pushU16Be(pkt, dstPort);
+    pushU32Be(pkt, vtag);
+    pushU32Be(pkt, 0); // CRC32c placeholder
+    bytesPushBytes(pkt, chunks);
+    let csum = crc32c(pkt);
+    setU32Le(pkt, 8, csum);
+    pkt
+}
+
+def appendChunk(dst: Bytes, ctype: Int, flags: Int, body: Bytes): Void = {
+    let clen = 4 + bytesLen(body);
+    bytesPushByte(dst, ctype & 255);
+    bytesPushByte(dst, flags & 255);
+    pushU16Be(dst, clen);
+    bytesPushBytes(dst, body);
+    let pad = (4 - (clen % 4)) % 4;
+    let i = cell 0;
+    while (@i < pad) {
+        bytesPushByte(dst, 0);
+        i <- @i + 1
+    }
+}
+
+def tsnDiff(a: Int, b: Int): Int = {
+    let d = u32(a - b);
+    if (d > 0x7FFFFFFF) d - 0x100000000 else d
+}
+
+// ---------------------------------------------------------------------------
+// DCEP (RFC 8832) — Data Channel Establishment Protocol (`PPID = 50`)
+// ---------------------------------------------------------------------------
+
+pub def ppidDcep(): Int = 50
+pub def ppidString(): Int = 51
+pub def ppidBinary(): Int = 53
+pub def ppidStringEmpty(): Int = 56
+pub def ppidBinaryEmpty(): Int = 57
+
+pub data DcepOpen {
+    channelType: Int,
+    priority: Int,
+    label: String,
+    protocol: String,
+}
+
+pub def dcepParseOpen(payload: Bytes): Option DcepOpen = {
+    let n = bytesLen(payload);
+    if (n < 12 || bytesGet(payload, 0) != 0x03) {
+        None
+    } else {
+        let ctype = bytesGet(payload, 1);
+        let prio = readU16Be(payload, 2);
+        let labelLen = readU16Be(payload, 8);
+        let protoLen = readU16Be(payload, 10);
+        if (12 + labelLen + protoLen > n) {
+            None
+        } else {
+            let label = bytesToString(bytesSlice(payload, 12, 12 + labelLen));
+            let proto = bytesToString(bytesSlice(payload, 12 + labelLen, 12 + labelLen + protoLen));
+            Some(DcepOpen { channelType: ctype, priority: prio, label: label, protocol: proto })
+        }
+    }
+}
+
+pub def dcepBuildAck(): Bytes = {
+    let b = bytesNew();
+    bytesPushByte(b, 0x02);
+    b
+}
+
+// ---------------------------------------------------------------------------
+// SCTP Endpoint state machine
+// ---------------------------------------------------------------------------
+
+pub data SctpEvent {
+    SctpEstablished,
+    SctpChannelOpen(Int, String),
+    SctpMessage(Int, Int, Bytes),
+    SctpClosed,
+}
+
+data OutChunk {
+    tsn: Int,
+    streamId: Int,
+    ssn: Int,
+    ppid: Int,
+    flags: Int,
+    payload: Bytes,
+    sentMs: Cell Int,
+}
+
+data RxChunk {
+    tsn: Int,
+    streamId: Int,
+    ssn: Int,
+    ppid: Int,
+    flags: Int,
+    payload: Bytes,
+}
+
+data StreamSsn {
+    streamId: Int,
+    nextSsn: Cell Int,
+}
+
+data FragBuf {
+    streamId: Int,
+    ppid: Cell Int,
+    buf: Cell Bytes,
+}
+
+pub data SctpEndpoint {
+    localPort: Cell Int,
+    remotePort: Cell Int,
+    myVtag: Int,
+    peerVtag: Cell Int,
+    established: Cell Bool,
+    closed: Cell Bool,
+
+    nextTsn: Cell Int,
+    peerCumTsn: Cell Int,
+    peerTsnInit: Cell Bool,
+
+    txQueue: Cell (Vec OutChunk),
+    rxOoO: Cell (Vec RxChunk),
+    streamSsns: Vec StreamSsn,
+    fragBufs: Vec FragBuf,
+    outPackets: Cell (Vec Bytes),
+}
+
+pub def sctpNew(localPort: Int): SctpEndpoint = {
+    let rng = fromEntropy();
+    let (vtagRaw, rng2) = nextInt(rng, 0x7FFFFFFE);
+    let (tsnRaw, _) = nextInt(rng2, 0x3FFFFFFF);
+    SctpEndpoint {
+        localPort: cell localPort,
+        remotePort: cell localPort,
+        myVtag: u32(vtagRaw + 1),
+        peerVtag: cell 0,
+        established: cell false,
+        closed: cell false,
+        nextTsn: cell u32(tsnRaw + 1000),
+        peerCumTsn: cell 0,
+        peerTsnInit: cell false,
+        txQueue: cell vecNew(),
+        rxOoO: cell vecNew(),
+        streamSsns: vecNew(),
+        fragBufs: vecNew(),
+        outPackets: cell vecNew(),
+    }
+}
+
+def nextStreamSsn(ep: SctpEndpoint, streamId: Int): Int = {
+    let n = vecLen(ep.streamSsns);
+    let i = cell 0;
+    let found = cell -1;
+    while (@i < n && @found < 0) {
+        let entry = vecGetOr(ep.streamSsns, @i, StreamSsn { streamId: -1, nextSsn: cell 0 });
+        if (entry.streamId == streamId) {
+            let cur = @(entry.nextSsn);
+            entry.nextSsn <- (cur + 1) & 0xFFFF;
+            found <- cur
+        };
+        i <- @i + 1
+    };
+    if (@found >= 0) {
+        @found
+    } else {
+        vecPush(ep.streamSsns, StreamSsn { streamId: streamId, nextSsn: cell 1 });
+        0
+    }
+}
+
+def getOrCreateFragBuf(ep: SctpEndpoint, streamId: Int): FragBuf = {
+    let n = vecLen(ep.fragBufs);
+    let i = cell 0;
+    let found = cell None;
+    while (@i < n && match @found { Some(_) -> false, None -> true }) {
+        let fb = vecGetOr(ep.fragBufs, @i, FragBuf { streamId: -1, ppid: cell 0, buf: cell bytesNew() });
+        if (fb.streamId == streamId) found <- Some(fb);
+        i <- @i + 1
+    };
+    match @found {
+        Some(fb) -> fb,
+        None -> {
+            let fb = FragBuf { streamId: streamId, ppid: cell 0, buf: cell bytesNew() };
+            vecPush(ep.fragBufs, fb);
+            fb
+        },
+    }
+}
+
+def queuePacket(ep: SctpEndpoint, vtag: Int, chunks: Bytes): Void = {
+    let pkt = buildSctpPacket(@(ep.localPort), @(ep.remotePort), vtag, chunks);
+    vecPush(@(ep.outPackets), pkt)
+}
+
+def buildDataChunkBytes(c: OutChunk): Bytes = {
+    let body = bytesNew();
+    pushU32Be(body, c.tsn);
+    pushU16Be(body, c.streamId);
+    pushU16Be(body, c.ssn);
+    pushU32Be(body, c.ppid);
+    bytesPushBytes(body, c.payload);
+    let chunks = bytesNew();
+    appendChunk(chunks, 0, c.flags, body);
+    chunks
+}
+
+def sendSack(ep: SctpEndpoint): Void = {
+    let body = bytesNew();
+    pushU32Be(body, @(ep.peerCumTsn));
+    pushU32Be(body, 262144); // a_rwnd = 256 KiB
+    pushU16Be(body, 0);      // num gap ack blocks
+    pushU16Be(body, 0);      // num dup TSNs
+    let chunks = bytesNew();
+    appendChunk(chunks, 3, 0, body);
+    queuePacket(ep, @(ep.peerVtag), chunks)
+}
+
+/// Queue a reliable ordered message on `streamId` with `ppid`, fragmenting at 1080 bytes.
+pub def sctpSendMessage(ep: SctpEndpoint, streamId: Int, ppid: Int, payload: Bytes, nowMs: Int): Void = {
+    if (@(ep.closed)) {
+        ()
+    } else {
+        let total = bytesLen(payload);
+        let ssn = nextStreamSsn(ep, streamId);
+        let maxFrag = 1080;
+        let effPpid = if (total == 0 && ppid == ppidBinary()) ppidBinaryEmpty()
+            else if (total == 0 && ppid == ppidString()) ppidStringEmpty()
+            else ppid;
+        let effPayload = if (total == 0) {
+            let z = bytesNew();
+            bytesPushByte(z, 0);
+            z
+        } else payload;
+        let plen = bytesLen(effPayload);
+        let off = cell 0;
+        let first = cell true;
+        while (@off < plen) {
+            let end = if (@off + maxFrag < plen) @off + maxFrag else plen;
+            let last = end >= plen;
+            let flags = (if (@first) 2 else 0) | (if (last) 1 else 0); // B=0x02, E=0x01
+            let tsn = @(ep.nextTsn);
+            ep.nextTsn <- u32(tsn + 1);
+            let seg = bytesSlice(effPayload, @off, end);
+            let chunk = OutChunk {
+                tsn: tsn,
+                streamId: streamId,
+                ssn: ssn,
+                ppid: effPpid,
+                flags: flags,
+                payload: seg,
+                sentMs: cell nowMs,
+            };
+            vecPush(@(ep.txQueue), chunk);
+            queuePacket(ep, @(ep.peerVtag), buildDataChunkBytes(chunk));
+            first <- false;
+            off <- end
+        }
+    }
+}
+
+def deliverInOrderChunk(ep: SctpEndpoint, c: RxChunk, events: Vec SctpEvent, nowMs: Int): Void = {
+    let isBegin = (c.flags & 2) != 0;
+    let isEnd = (c.flags & 1) != 0;
+    let complete = if (isBegin && isEnd) {
+        Some((c.ppid, c.payload))
+    } else {
+        let fb = getOrCreateFragBuf(ep, c.streamId);
+        if (isBegin) {
+            fb.ppid <- c.ppid;
+            let nb = bytesNew();
+            bytesPushBytes(nb, c.payload);
+            fb.buf <- nb;
+            None
+        } else {
+            bytesPushBytes(@(fb.buf), c.payload);
+            if (isEnd) {
+                let done = @(fb.buf);
+                let p = @(fb.ppid);
+                fb.buf <- bytesNew();
+                Some((p, done))
+            } else None
+        }
+    };
+    match complete {
+        None -> (),
+        Some((ppid, rawMsg)) ->
+            if (ppid == ppidDcep()) {
+                match dcepParseOpen(rawMsg) {
+                    Some(op) -> {
+                        sctpSendMessage(ep, c.streamId, ppidDcep(), dcepBuildAck(), nowMs);
+                        vecPush(events, SctpChannelOpen(c.streamId, op.label))
+                    },
+                    None -> (),
+                }
+            } else if (ppid == ppidBinaryEmpty() || ppid == ppidStringEmpty()) {
+                let normPpid = if (ppid == ppidBinaryEmpty()) ppidBinary() else ppidString();
+                vecPush(events, SctpMessage(c.streamId, normPpid, bytesNew()))
+            } else {
+                vecPush(events, SctpMessage(c.streamId, ppid, rawMsg))
+            },
+    }
+}
+
+def drainOoOQueue(ep: SctpEndpoint, events: Vec SctpEvent, nowMs: Int): Void = {
+    let progressed = cell true;
+    while (@progressed) {
+        progressed <- false;
+        let expected = u32(@(ep.peerCumTsn) + 1);
+        let cur = @(ep.rxOoO);
+        let n = vecLen(cur);
+        let nextVec: Vec RxChunk = vecNew();
+        let i = cell 0;
+        while (@i < n) {
+            let item = vecGetOr(cur, @i, RxChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew() });
+            if (item.tsn == expected) {
+                ep.peerCumTsn <- expected;
+                deliverInOrderChunk(ep, item, events, nowMs);
+                progressed <- true
+            } else if (tsnDiff(item.tsn, @(ep.peerCumTsn)) > 0) {
+                vecPush(nextVec, item)
+            };
+            i <- @i + 1
+        };
+        ep.rxOoO <- nextVec
+    }
+}
+
+def handleSack(ep: SctpEndpoint, cumAck: Int): Void = {
+    let cur = @(ep.txQueue);
+    let n = vecLen(cur);
+    let keep: Vec OutChunk = vecNew();
+    let i = cell 0;
+    while (@i < n) {
+        let item = vecGetOr(cur, @i, OutChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew(), sentMs: cell 0 });
+        if (tsnDiff(item.tsn, cumAck) > 0) {
+            vecPush(keep, item)
+        };
+        i <- @i + 1
+    };
+    ep.txQueue <- keep
+}
+
+/// Process one decrypted SCTP packet from DTLS and return any resulting application events.
+pub def sctpOnPacket(ep: SctpEndpoint, pkt: Bytes, nowMs: Int): Vec SctpEvent = {
+    let events: Vec SctpEvent = vecNew();
+    let total = bytesLen(pkt);
+    if (total >= 12) {
+        let srcPort = readU16Be(pkt, 0);
+        let dstPort = readU16Be(pkt, 2);
+        ep.remotePort <- srcPort;
+        ep.localPort <- dstPort;
+
+        let pos = cell 12;
+        let sawData = cell false;
+        while (@pos + 4 <= total) {
+            let ctype = bytesGet(pkt, @pos);
+            let cflags = bytesGet(pkt, @pos + 1);
+            let clen = readU16Be(pkt, @pos + 2);
+            if (clen < 4 || @pos + clen > total) {
+                pos <- total
+            } else {
+                let bStart = @pos + 4;
+                let bLen = clen - 4;
+                if (ctype == 1 && bLen >= 16) {
+                    let initTag = readU32Be(pkt, bStart);
+                    let peerInitTsn = readU32Be(pkt, bStart + 12);
+                    ep.peerVtag <- initTag;
+                    ep.peerCumTsn <- u32(peerInitTsn - 1);
+                    ep.peerTsnInit <- true;
+
+                    let ackBody = bytesNew();
+                    pushU32Be(ackBody, ep.myVtag);
+                    pushU32Be(ackBody, 262144);
+                    pushU16Be(ackBody, 1024);
+                    pushU16Be(ackBody, 1024);
+                    pushU32Be(ackBody, @(ep.nextTsn));
+                    pushU16Be(ackBody, 0x0007);
+                    pushU16Be(ackBody, 20);
+                    pushU32Be(ackBody, initTag);
+                    pushU32Be(ackBody, ep.myVtag);
+                    pushU32Be(ackBody, peerInitTsn);
+                    pushU32Be(ackBody, @(ep.nextTsn));
+                    pushU16Be(ackBody, 0xC000);
+                    pushU16Be(ackBody, 4);
+
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 2, 0, ackBody);
+                    queuePacket(ep, initTag, chunks)
+                } else if (ctype == 10) {
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 11, 0, bytesNew());
+                    queuePacket(ep, @(ep.peerVtag), chunks);
+                    if (!@(ep.established)) {
+                        ep.established <- true;
+                        vecPush(events, SctpEstablished)
+                    }
+                } else if (ctype == 4) {
+                    let hbBody = bytesSlice(pkt, bStart, bStart + bLen);
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 5, 0, hbBody);
+                    queuePacket(ep, @(ep.peerVtag), chunks)
+                } else if (ctype == 3 && bLen >= 12) {
+                    let cumAck = readU32Be(pkt, bStart);
+                    handleSack(ep, cumAck)
+                } else if (ctype == 0 && bLen >= 12) {
+                    let tsn = readU32Be(pkt, bStart);
+                    let sid = readU16Be(pkt, bStart + 4);
+                    let ssn = readU16Be(pkt, bStart + 6);
+                    let ppid = readU32Be(pkt, bStart + 8);
+                    let userPayload = bytesSlice(pkt, bStart + 12, bStart + bLen);
+                    sawData <- true;
+                    if (!@(ep.peerTsnInit)) {
+                        ep.peerCumTsn <- u32(tsn - 1);
+                        ep.peerTsnInit <- true
+                    };
+                    let diff = tsnDiff(tsn, @(ep.peerCumTsn));
+                    if (diff == 1) {
+                        ep.peerCumTsn <- tsn;
+                        deliverInOrderChunk(ep, RxChunk {
+                            tsn: tsn, streamId: sid, ssn: ssn, ppid: ppid, flags: cflags, payload: userPayload,
+                        }, events, nowMs);
+                        drainOoOQueue(ep, events, nowMs)
+                    } else if (diff > 1) {
+                        vecPush(@(ep.rxOoO), RxChunk {
+                            tsn: tsn, streamId: sid, ssn: ssn, ppid: ppid, flags: cflags, payload: userPayload,
+                        })
+                    }
+                } else if (ctype == 7) {
+                    let chunks = bytesNew();
+                    appendChunk(chunks, 8, 0, bytesNew());
+                    queuePacket(ep, @(ep.peerVtag), chunks);
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                } else if (ctype == 6 || ctype == 14) {
+                    ep.closed <- true;
+                    vecPush(events, SctpClosed)
+                };
+                let padded = (clen + 3) & 0xFFFFFFFC;
+                pos <- @pos + padded
+            }
+        };
+        if (@sawData) sendSack(ep)
+    };
+    events
+}
+
+/// Retransmit unacked DATA chunks older than 300ms.
+pub def sctpTick(ep: SctpEndpoint, nowMs: Int): Void = {
+    let cur = @(ep.txQueue);
+    let n = vecLen(cur);
+    let sentCount = cell 0;
+    let i = cell 0;
+    while (@i < n && @sentCount < 8) {
+        let item = vecGetOr(cur, @i, OutChunk { tsn: 0, streamId: 0, ssn: 0, ppid: 0, flags: 0, payload: bytesNew(), sentMs: cell 0 });
+        if (nowMs - @(item.sentMs) >= 300) {
+            item.sentMs <- nowMs;
+            queuePacket(ep, @(ep.peerVtag), buildDataChunkBytes(item));
+            sentCount <- @sentCount + 1
+        };
+        i <- @i + 1
+    }
+}
+
+/// Drain all queued outgoing SCTP packets ready to be passed to `dtlsWrite`.
+pub def sctpDrainOutgoing(ep: SctpEndpoint): Vec Bytes = {
+    let out = @(ep.outPackets);
+    ep.outPackets <- vecNew();
+    out
+}

@@ -1,0 +1,380 @@
+// Pure-Sidra POSIX UDP sockets (`net.udp`) via direct libc FFI (zero C shims).
+// Supports macOS (Darwin) and Linux (x86_64/arm64) using `poll(2)` for portable timeouts
+// and pure-Sidra RFC 1035 DNS A resolution.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesWithPtr}
+use std.str.{intToStr, parseInt, strSplitChar}
+use sys.fs.{fileExists}
+use sys.ffi.{
+    allocBytes, setByte, byteAt, readU16Le, writeU16Le, writeI32Le, readI64Le, writeI64Le, ptrFromInt
+}
+
+extern "socket" def c_socket(domain: Int32, sockType: Int32, proto: Int32): Int32
+extern "bind" def c_bind(fd: Int32, addr: Ptr, addrLen: Int32): Int32
+extern "connect" def c_connect(fd: Int32, addr: Ptr, addrLen: Int32): Int32
+extern "getsockname" def c_getsockname(fd: Int32, addr: Ptr, addrLenPtr: Ptr): Int32
+extern "sendto" def c_sendto(fd: Int32, buf: ScopedPtr, len: Int, flags: Int32, addr: Ptr, addrLen: Int32): Int
+extern "recvfrom" def c_recvfrom(fd: Int32, buf: Ptr, len: Int, flags: Int32, addr: Ptr, addrLenPtr: Ptr): Int
+extern "poll" def c_poll(fds: Ptr, nfds: Int, timeoutMs: Int32): Int32
+extern "fcntl" def c_fcntl3(fd: Int32, cmd: Int32, arg: Int32): Int32
+extern "close" def c_close(fd: Int32): Int32
+extern "getifaddrs" def c_getifaddrs(outPtr: Ptr): Int32
+extern "freeifaddrs" def c_freeifaddrs(ifa: Ptr): Void
+
+pub data UdpSocket {
+    UdpSocket(Int),
+}
+
+pub data UdpDatagram {
+    payload: Bytes,
+    ip: String,
+    port: Int,
+}
+
+def isDarwin(): Bool =
+    fileExists("/System/Library/CoreServices/SystemVersion.plist")
+
+pub def parseIpv4Quad(ip: String): Option (Int, Int, Int, Int) = {
+    let parts = strSplitChar(ip, '.');
+    match parts {
+        Cons(s0, Cons(s1, Cons(s2, Cons(s3, Nil)))) ->
+            match (parseInt(s0), parseInt(s1), parseInt(s2), parseInt(s3)) {
+                (Ok(a), Ok(b), Ok(c), Ok(d)) ->
+                    if (a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255)
+                        Some((a, b, c, d))
+                    else None,
+                _ -> None,
+            },
+        _ -> None,
+    }
+}
+
+pub def formatIpv4Quad(a: Int, b: Int, c: Int, d: Int): String =
+    intToStr(a & 255) + "." + intToStr(b & 255) + "." + intToStr(c & 255) + "." + intToStr(d & 255)
+
+def fillSockaddrIn(sa: Ptr, a: Int, b: Int, c: Int, d: Int, port: Int): Void = {
+    let i = cell 0;
+    while (@i < 16) {
+        setByte(sa, @i, 0);
+        i <- @i + 1
+    };
+    if (isDarwin()) {
+        setByte(sa, 0, 16); // sin_len
+        setByte(sa, 1, 2)   // sin_family = AF_INET
+    } else {
+        setByte(sa, 0, 2);  // sin_family LE = AF_INET
+        setByte(sa, 1, 0)
+    };
+    setByte(sa, 2, (port >> 8) & 255);
+    setByte(sa, 3, port & 255);
+    setByte(sa, 4, a & 255);
+    setByte(sa, 5, b & 255);
+    setByte(sa, 6, c & 255);
+    setByte(sa, 7, d & 255)
+}
+
+def readSockaddrIn(sa: Ptr): (String, Int) = {
+    let pHi = byteAt(sa, 2) & 255;
+    let pLo = byteAt(sa, 3) & 255;
+    let port = (pHi << 8) | pLo;
+    let a = byteAt(sa, 4) & 255;
+    let b = byteAt(sa, 5) & 255;
+    let c = byteAt(sa, 6) & 255;
+    let d = byteAt(sa, 7) & 255;
+    (formatIpv4Quad(a, b, c, d), port)
+}
+
+/// Bind an IPv4 UDP socket on `host:port` (pass `"0.0.0.0"` and `0` for an ephemeral port).
+pub def udpBind(host: String, port: Int): Result UdpSocket String =
+    match parseIpv4Quad(host) {
+        None -> Err("invalid IPv4 bind host: " + host),
+        Some((a, b, c, d)) -> {
+            let fd32 = c_socket(intToI32(2), intToI32(2), intToI32(0));
+            let fd = i32ToInt(fd32);
+            if (fd < 0) {
+                Err("socket(AF_INET, SOCK_DGRAM) failed")
+            } else {
+                let fl = i32ToInt(c_fcntl3(fd32, intToI32(1), intToI32(0)));
+                if (fl >= 0) {
+                    let _ = c_fcntl3(fd32, intToI32(2), intToI32(fl | 1));
+                    ()
+                };
+                let sa = allocBytes(16);
+                fillSockaddrIn(sa, a, b, c, d, port);
+                let rc = i32ToInt(c_bind(fd32, sa, intToI32(16)));
+                if (rc != 0) {
+                    let _ = c_close(fd32);
+                    Err("bind(" + host + ":" + intToStr(port) + ") failed")
+                } else {
+                    Ok(UdpSocket(fd))
+                }
+            }
+        },
+    }
+
+pub def udpLocalPort(sock: UdpSocket): Int = match sock {
+    UdpSocket(fd) -> {
+        let sa = allocBytes(16);
+        let lenPtr = allocBytes(4);
+        writeI32Le(lenPtr, 0, 16);
+        let rc = i32ToInt(c_getsockname(intToI32(fd), sa, lenPtr));
+        if (rc != 0) -1
+        else {
+            let (_, port) = readSockaddrIn(sa);
+            port
+        }
+    },
+}
+
+pub def udpClose(sock: UdpSocket): Void = match sock {
+    UdpSocket(fd) ->
+        if (fd >= 0) {
+            let _ = c_close(intToI32(fd));
+            ()
+        },
+}
+
+pub def udpSendTo(sock: UdpSocket, ip: String, port: Int, payload: Bytes): Result Int String = match sock {
+    UdpSocket(fd) ->
+        if (port <= 0 || port > 65535) {
+            Err("invalid UDP port")
+        } else {
+            match parseIpv4Quad(ip) {
+                None -> Err("invalid IPv4 destination: " + ip),
+                Some((a, b, c, d)) -> {
+                    let sa = allocBytes(16);
+                    fillSockaddrIn(sa, a, b, c, d, port);
+                    let n = bytesWithPtr(payload, (p, len) ->
+                        if (len <= 0) 0
+                        else c_sendto(intToI32(fd), p, len, intToI32(0), sa, intToI32(16))
+                    );
+                    if (n < 0) Err("sendto failed to " + ip + ":" + intToStr(port))
+                    else Ok(n)
+                },
+            }
+        },
+}
+
+/// Wait up to `timeoutMs` for an incoming UDP datagram. Returns `Ok(None)` on timeout.
+pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (Option UdpDatagram) String = match sock {
+    UdpSocket(fd) -> {
+        let pfd = allocBytes(8);
+        writeI32Le(pfd, 0, fd);
+        writeU16Le(pfd, 4, 1); // POLLIN = 1
+        writeU16Le(pfd, 6, 0);
+        let ready = i32ToInt(c_poll(pfd, 1, intToI32(timeoutMs)));
+        if (ready <= 0) {
+            Ok(None)
+        } else {
+            let revents = readU16Le(pfd, 6);
+            if ((revents & 1) == 0) {
+                if ((revents & 56) != 0) Err("udp socket closed")
+                else Ok(None)
+            } else {
+                let cap = if (maxBytes < 64) 64 else maxBytes;
+                let buf = allocBytes(cap);
+                let sa = allocBytes(16);
+                let slen = allocBytes(4);
+                writeI32Le(slen, 0, 16);
+                let n = c_recvfrom(intToI32(fd), buf, cap, intToI32(0), sa, slen);
+                if (n <= 0) Ok(None)
+                else {
+                    let out = bytesNew();
+                    bytesPushPtr(out, buf, n);
+                    let (ip, port) = readSockaddrIn(sa);
+                    Ok(Some(UdpDatagram { payload: out, ip: ip, port: port }))
+                }
+            }
+        }
+    },
+}
+
+def isUsableHostIpv4(a: Int, b: Int): Bool =
+    a != 0
+    && a != 127
+    && !(a == 169 && b == 254)
+    && !(a == 198 && (b == 18 || b == 19))
+
+/// Discover the primary non-loopback LAN IPv4 address via `getifaddrs` (works even under TUN VPNs).
+pub def udpPrimaryIpv4(): String = {
+    let headSlot = allocBytes(8);
+    writeI64Le(headSlot, 0, 0);
+    if (i32ToInt(c_getifaddrs(headSlot)) != 0) {
+        "127.0.0.1"
+    } else {
+        match ptrFromInt(readI64Le(headSlot, 0)) {
+            None -> "127.0.0.1",
+            Some(head) -> {
+                let darwin = isDarwin();
+                let found = cell "";
+                let cur = cell Some(head);
+                while (strLen(@found) == 0 && match @cur { Some(_) -> true, None -> false }) {
+                    match @cur {
+                        None -> (),
+                        Some(ifa) -> {
+                            // struct ifaddrs (64-bit macOS & Linux): ifa_next @ 0, ifa_addr @ 24
+                            let nextAddr = readI64Le(ifa, 0);
+                            let saAddr = readI64Le(ifa, 24);
+                            match ptrFromInt(saAddr) {
+                                None -> (),
+                                Some(sa) -> {
+                                    let isIpv4 = if (darwin) (byteAt(sa, 1) & 255) == 2
+                                        else ((byteAt(sa, 0) & 255) == 2 && (byteAt(sa, 1) & 255) == 0);
+                                    if (isIpv4) {
+                                        let a = byteAt(sa, 4) & 255;
+                                        let b = byteAt(sa, 5) & 255;
+                                        let c = byteAt(sa, 6) & 255;
+                                        let d = byteAt(sa, 7) & 255;
+                                        if (isUsableHostIpv4(a, b)) {
+                                            found <- formatIpv4Quad(a, b, c, d)
+                                        }
+                                    }
+                                },
+                            };
+                            cur <- ptrFromInt(nextAddr)
+                        },
+                    }
+                };
+                c_freeifaddrs(head);
+                if (strLen(@found) > 0) @found else "127.0.0.1"
+            },
+        }
+    }
+}
+
+def buildDnsAQuery(txId: Int, host: String): Bytes = {
+    let b = bytesNew();
+    bytesPushByte(b, (txId >> 8) & 255);
+    bytesPushByte(b, txId & 255);
+    bytesPushByte(b, 1); // RD=1
+    bytesPushByte(b, 0);
+    bytesPushByte(b, 0); bytesPushByte(b, 1); // QDCOUNT=1
+    bytesPushByte(b, 0); bytesPushByte(b, 0);
+    bytesPushByte(b, 0); bytesPushByte(b, 0);
+    bytesPushByte(b, 0); bytesPushByte(b, 0);
+    let cur = cell strSplitChar(host, '.');
+    let go = cell true;
+    while (@go) {
+        match @cur {
+            Nil -> go <- false,
+            Cons(lbl, rest) -> {
+                cur <- rest;
+                let n = strLen(lbl);
+                if (n > 0 && n <= 63) {
+                    bytesPushByte(b, n);
+                    let i = cell 0;
+                    while (@i < n) {
+                        bytesPushByte(b, strByteAt(lbl, @i));
+                        i <- @i + 1
+                    }
+                }
+            },
+        }
+    };
+    bytesPushByte(b, 0);
+    bytesPushByte(b, 0); bytesPushByte(b, 1); // QTYPE=A
+    bytesPushByte(b, 0); bytesPushByte(b, 1); // QCLASS=IN
+    b
+}
+
+def skipDnsName(pkt: Bytes, startOff: Int): Int = {
+    let n = bytesLen(pkt);
+    let off = cell startOff;
+    let done = cell false;
+    while (@off < n && !@done) {
+        let b = bytesGet(pkt, @off);
+        if (b == 0) {
+            off <- @off + 1;
+            done <- true
+        } else if ((b & 192) == 192) {
+            off <- @off + 2;
+            done <- true
+        } else {
+            off <- @off + 1 + b
+        }
+    };
+    @off
+}
+
+def parseDnsAResponse(pkt: Bytes, expectedTxId: Int): Option String = {
+    let n = bytesLen(pkt);
+    if (n < 12) {
+        None
+    } else {
+        let tx = (bytesGet(pkt, 0) << 8) | bytesGet(pkt, 1);
+        let qdCount = (bytesGet(pkt, 4) << 8) | bytesGet(pkt, 5);
+        let anCount = (bytesGet(pkt, 6) << 8) | bytesGet(pkt, 7);
+        if (tx != expectedTxId || anCount <= 0) {
+            None
+        } else {
+            let off = cell 12;
+            let q = cell 0;
+            while (@q < qdCount && @off < n) {
+                off <- skipDnsName(pkt, @off) + 4;
+                q <- @q + 1
+            };
+            let a = cell 0;
+            let found = cell None;
+            while (@a < anCount && @off < n && match @found { Some(_) -> false, None -> true }) {
+                let nameEnd = skipDnsName(pkt, @off);
+                if (nameEnd + 10 > n) {
+                    off <- n
+                } else {
+                    let rtype = (bytesGet(pkt, nameEnd) << 8) | bytesGet(pkt, nameEnd + 1);
+                    let rdlen = (bytesGet(pkt, nameEnd + 8) << 8) | bytesGet(pkt, nameEnd + 9);
+                    let rdataOff = nameEnd + 10;
+                    if (rdataOff + rdlen > n) {
+                        off <- n
+                    } else {
+                        if (rtype == 1 && rdlen == 4) {
+                            let ip0 = bytesGet(pkt, rdataOff);
+                            let ip1 = bytesGet(pkt, rdataOff + 1);
+                            let ip2 = bytesGet(pkt, rdataOff + 2);
+                            let ip3 = bytesGet(pkt, rdataOff + 3);
+                            if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
+                                found <- Some(formatIpv4Quad(ip0, ip1, ip2, ip3))
+                            }
+                        };
+                        off <- rdataOff + rdlen
+                    }
+                };
+                a <- @a + 1
+            };
+            @found
+        }
+    }
+}
+
+/// Resolve a hostname (or IPv4 literal) to an IPv4 string using pure-Sidra DNS-over-UDP.
+pub def udpResolveIpv4(host: String, timeoutMs: Int): Result String String =
+    match parseIpv4Quad(host) {
+        Some(_) -> Ok(host),
+        None -> {
+            let sock = udpBind("0.0.0.0", 0)?;
+            let txId = 0x51A7;
+            let query = buildDnsAQuery(txId, host);
+            let _ = udpSendTo(sock, "223.5.5.5", 53, query);
+            let _ = udpSendTo(sock, "1.1.1.1", 53, query);
+            let limit = if (timeoutMs <= 0) 1500 else timeoutMs;
+            let waited = cell 0;
+            let found = cell None;
+            while (@waited < limit && match @found { Some(_) -> false, None -> true }) {
+                match udpRecvTimeout(sock, 1500, 100) {
+                    Ok(Some(dg)) ->
+                        match parseDnsAResponse(dg.payload, txId) {
+                            Some(ip) -> found <- Some(ip),
+                            None -> (),
+                        },
+                    _ -> (),
+                };
+                waited <- @waited + 100
+            };
+            udpClose(sock);
+            match @found {
+                Some(ip) -> Ok(ip),
+                None -> Err("DNS A lookup failed for " + host),
+            }
+        },
+    }
