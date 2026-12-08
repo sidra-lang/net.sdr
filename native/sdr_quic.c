@@ -1,0 +1,978 @@
+// OpenSSL 3.6+ QUIC leaf adapter for Sidra `net.quic` (`native/sdr_quic.c`).
+// Uses `OSSL_QUIC_server_method` / `OSSL_QUIC_client_method` over `BIO_new_bio_dgram_pair`
+// so pure-Sidra `net.udp` owns the underlying UDP socket and demultiplexes STUN (0..3)
+// and QUIC (>= 64) on the exact same port (RFC 9443).
+//
+// Thread-safety: every QUIC endpoint owns a dedicated `pthread_mutex_t` serializing
+// all OpenSSL calls on its listener/connections/streams. All QUIC SSL objects run in
+// non-blocking mode so reads/writes never block while holding the endpoint lock.
+
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#define _POSIX_C_SOURCE 200809L
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/quic.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#define SDR_QUIC_MAX_EPS     128
+#define SDR_QUIC_MAX_CONNS   512
+#define SDR_QUIC_MAX_STREAMS 4096
+#define SDR_QUIC_DGRAM_BUF   (256 * 1024)
+
+static _Thread_local char g_quic_err[512];
+
+static void q_set_err(const char *msg) {
+    if (!msg) { g_quic_err[0] = '\0'; return; }
+    snprintf(g_quic_err, sizeof(g_quic_err), "%s", msg);
+}
+
+static void q_set_ssl_err(const char *prefix) {
+    unsigned long code = ERR_get_error();
+    if (code != 0) {
+        char buf[256];
+        ERR_error_string_n(code, buf, sizeof(buf));
+        snprintf(g_quic_err, sizeof(g_quic_err), "%s: %s", prefix, buf);
+    } else {
+        snprintf(g_quic_err, sizeof(g_quic_err), "%s", prefix);
+    }
+    ERR_clear_error();
+}
+
+const char *sdr_quic_last_error(void) {
+    return g_quic_err;
+}
+
+typedef struct sdr_quic_ep sdr_quic_ep_t;
+typedef struct sdr_quic_conn sdr_quic_conn_t;
+typedef struct sdr_quic_stream sdr_quic_stream_t;
+
+struct sdr_quic_ep {
+    pthread_mutex_t mu;
+    int is_server;
+    int closed;
+    int ref_count;
+    SSL_CTX *ctx;
+    SSL *root;          // listener (server) or client conn (client)
+    BIO *ext_bio;       // external end of dgram pair
+    unsigned char alpn_wire[128];
+    unsigned int alpn_len;
+    char expected_fp[128]; // normalized uppercase hex without colons, or empty
+    char local_fp[128];    // uppercase colon-separated SHA-256 fingerprint
+    int client_connected;
+    int client_verified;
+};
+
+struct sdr_quic_conn {
+    sdr_quic_ep_t *ep;
+    SSL *ssl;           // owned if is_server; borrowed alias of ep->root if client
+    int owns_ssl;
+    int closed;
+    int ref_count;
+};
+
+struct sdr_quic_stream {
+    sdr_quic_conn_t *conn;
+    SSL *ssl;
+    int closed;
+    int eof;
+};
+
+static pthread_mutex_t g_tbl_mu = PTHREAD_MUTEX_INITIALIZER;
+static sdr_quic_ep_t     *g_eps[SDR_QUIC_MAX_EPS];
+static sdr_quic_conn_t   *g_conns[SDR_QUIC_MAX_CONNS];
+static sdr_quic_stream_t *g_streams[SDR_QUIC_MAX_STREAMS];
+
+static void format_fp_colon(const unsigned char fp[32], char out[96]) {
+    static const char hex[] = "0123456789ABCDEF";
+    char *p = out;
+    for (int i = 0; i < 32; i++) {
+        if (i > 0) *p++ = ':';
+        *p++ = hex[(fp[i] >> 4) & 0xF];
+        *p++ = hex[fp[i] & 0xF];
+    }
+    *p = '\0';
+}
+
+static void normalize_fp_hex(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    if (!src) { if (cap > 0) dst[0] = '\0'; return; }
+    for (size_t i = 0; src[i] != '\0' && j + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isxdigit(c)) dst[j++] = (char)toupper(c);
+    }
+    if (cap > 0) dst[j] = '\0';
+}
+
+static int encode_alpn_wire(const char *alpn, unsigned char *out, unsigned int cap) {
+    size_t n = alpn ? strlen(alpn) : 0;
+    if (n == 0 || n > 120 || n + 1 > cap) return 0;
+    out[0] = (unsigned char)n;
+    memcpy(out + 1, alpn, n);
+    return (int)(n + 1);
+}
+
+static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                          const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl;
+    sdr_quic_ep_t *ep = (sdr_quic_ep_t *)arg;
+    if (!ep || ep->alpn_len == 0) return SSL_TLSEXT_ERR_NOACK;
+    unsigned char *sel = NULL;
+    unsigned char sellen = 0;
+    if (SSL_select_next_proto(&sel, &sellen, ep->alpn_wire, ep->alpn_len, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
+        *out = sel;
+        *outlen = sellen;
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+static int verify_any_cb(int preverify, X509_STORE_CTX *ctx) {
+    (void)preverify; (void)ctx;
+    return 1;
+}
+
+static int make_ephemeral_cert(EVP_PKEY **out_key, X509 **out_cert, char fp_colon[96]) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+    if (!pctx) { q_set_ssl_err("EVP_PKEY_CTX_new_id"); return 0; }
+    if (EVP_PKEY_keygen_init(pctx) <= 0 ||
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1) <= 0) {
+        EVP_PKEY_CTX_free(pctx);
+        q_set_ssl_err("EC P-256 keygen setup");
+        return 0;
+    }
+    EVP_PKEY *key = NULL;
+    if (EVP_PKEY_keygen(pctx, &key) <= 0 || !key) {
+        EVP_PKEY_CTX_free(pctx);
+        q_set_ssl_err("EC P-256 keygen");
+        return 0;
+    }
+    EVP_PKEY_CTX_free(pctx);
+
+    X509 *cert = X509_new();
+    if (!cert) { EVP_PKEY_free(key); q_set_ssl_err("X509_new"); return 0; }
+    X509_set_version(cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 86400L * 365L);
+    X509_set_pubkey(cert, key);
+    X509_NAME *name = X509_get_subject_name(cert);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"sidra-quic", -1, -1, 0);
+    X509_set_issuer_name(cert, name);
+    if (!X509_sign(cert, key, EVP_sha256())) {
+        X509_free(cert); EVP_PKEY_free(key);
+        q_set_ssl_err("X509_sign");
+        return 0;
+    }
+    unsigned char fp[32];
+    unsigned int fplen = 0;
+    if (!X509_digest(cert, EVP_sha256(), fp, &fplen) || fplen != 32) {
+        X509_free(cert); EVP_PKEY_free(key);
+        q_set_ssl_err("X509_digest");
+        return 0;
+    }
+    format_fp_colon(fp, fp_colon);
+    *out_key = key;
+    *out_cert = cert;
+    return 1;
+}
+
+static BIO_ADDR *make_bio_addr(const char *ip, int32_t port) {
+    if (!ip || port < 0 || port > 65535) return NULL;
+    BIO_ADDR *ba = BIO_ADDR_new();
+    if (!ba) return NULL;
+    uint16_t net_port = htons((uint16_t)port);
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip, &a4) == 1) {
+        if (BIO_ADDR_rawmake(ba, AF_INET, &a4, sizeof(a4), net_port)) return ba;
+        BIO_ADDR_free(ba);
+        return NULL;
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, ip, &a6) == 1) {
+        if (BIO_ADDR_rawmake(ba, AF_INET6, &a6, sizeof(a6), net_port)) return ba;
+        BIO_ADDR_free(ba);
+        return NULL;
+    }
+    BIO_ADDR_free(ba);
+    return NULL;
+}
+
+static int extract_bio_addr(const BIO_ADDR *ba, char *ip_out, int32_t ip_cap, int32_t *port_out) {
+    if (!ba || !ip_out || ip_cap < 46 || !port_out) return 0;
+    int fam = BIO_ADDR_family(ba);
+    *port_out = (int32_t)ntohs(BIO_ADDR_rawport(ba));
+    if (fam == AF_INET) {
+        struct in_addr a4;
+        size_t len = sizeof(a4);
+        if (!BIO_ADDR_rawaddress(ba, &a4, &len)) return 0;
+        return inet_ntop(AF_INET, &a4, ip_out, (socklen_t)ip_cap) != NULL;
+    } else if (fam == AF_INET6) {
+        struct in6_addr a6;
+        size_t len = sizeof(a6);
+        if (!BIO_ADDR_rawaddress(ba, &a6, &len)) return 0;
+        return inet_ntop(AF_INET6, &a6, ip_out, (socklen_t)ip_cap) != NULL;
+    }
+    return 0;
+}
+
+static int setup_dgram_pair(BIO **out_int, BIO **out_ext) {
+    BIO *b_int = NULL, *b_ext = NULL;
+    if (!BIO_new_bio_dgram_pair(&b_int, SDR_QUIC_DGRAM_BUF, &b_ext, SDR_QUIC_DGRAM_BUF)) {
+        q_set_ssl_err("BIO_new_bio_dgram_pair");
+        return 0;
+    }
+    uint32_t caps = BIO_DGRAM_CAP_HANDLES_DST_ADDR | BIO_DGRAM_CAP_HANDLES_SRC_ADDR
+                  | BIO_DGRAM_CAP_PROVIDES_SRC_ADDR | BIO_DGRAM_CAP_PROVIDES_DST_ADDR;
+    BIO_dgram_set_caps(b_int, caps);
+    BIO_dgram_set_caps(b_ext, caps);
+    BIO_dgram_set_local_addr_enable(b_int, 1);
+    BIO_dgram_set_local_addr_enable(b_ext, 1);
+    *out_int = b_int;
+    *out_ext = b_ext;
+    return 1;
+}
+
+static void ep_unref_locked_tbl(sdr_quic_ep_t *ep) {
+    if (!ep) return;
+    ep->ref_count--;
+    if (ep->ref_count > 0) return;
+    // All connections/streams referencing this endpoint have been freed.
+    if (ep->root) { SSL_free(ep->root); ep->root = NULL; }
+    if (ep->ext_bio) { BIO_free(ep->ext_bio); ep->ext_bio = NULL; }
+    if (ep->ctx) { SSL_CTX_free(ep->ctx); ep->ctx = NULL; }
+    pthread_mutex_destroy(&ep->mu);
+    free(ep);
+}
+
+static void conn_unref_locked_tbl(sdr_quic_conn_t *c) {
+    if (!c) return;
+    c->ref_count--;
+    if (c->ref_count > 0) return;
+    sdr_quic_ep_t *ep = c->ep;
+    if (c->owns_ssl && c->ssl) {
+        pthread_mutex_lock(&ep->mu);
+        SSL_free(c->ssl);
+        c->ssl = NULL;
+        pthread_mutex_unlock(&ep->mu);
+    }
+    free(c);
+    ep_unref_locked_tbl(ep);
+}
+
+static int64_t alloc_ep_slot(sdr_quic_ep_t *ep) {
+    pthread_mutex_lock(&g_tbl_mu);
+    for (int i = 1; i < SDR_QUIC_MAX_EPS; i++) {
+        if (!g_eps[i]) {
+            g_eps[i] = ep;
+            pthread_mutex_unlock(&g_tbl_mu);
+            return (int64_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_tbl_mu);
+    return -1;
+}
+
+static sdr_quic_ep_t *get_ep_ref(int64_t h) {
+    if (h <= 0 || h >= SDR_QUIC_MAX_EPS) return NULL;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_ep_t *ep = g_eps[h];
+    if (ep && !ep->closed) ep->ref_count++;
+    else ep = NULL;
+    pthread_mutex_unlock(&g_tbl_mu);
+    return ep;
+}
+
+static void release_ep_ref(sdr_quic_ep_t *ep) {
+    if (!ep) return;
+    pthread_mutex_lock(&g_tbl_mu);
+    ep_unref_locked_tbl(ep);
+    pthread_mutex_unlock(&g_tbl_mu);
+}
+
+static int64_t alloc_conn_slot(sdr_quic_conn_t *c) {
+    pthread_mutex_lock(&g_tbl_mu);
+    for (int i = 1; i < SDR_QUIC_MAX_CONNS; i++) {
+        if (!g_conns[i]) {
+            g_conns[i] = c;
+            pthread_mutex_unlock(&g_tbl_mu);
+            return (int64_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_tbl_mu);
+    return -1;
+}
+
+static sdr_quic_conn_t *get_conn_ref(int64_t h) {
+    if (h <= 0 || h >= SDR_QUIC_MAX_CONNS) return NULL;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_conn_t *c = g_conns[h];
+    if (c && !c->closed && !c->ep->closed) c->ref_count++;
+    else c = NULL;
+    pthread_mutex_unlock(&g_tbl_mu);
+    return c;
+}
+
+static void release_conn_ref(sdr_quic_conn_t *c) {
+    if (!c) return;
+    pthread_mutex_lock(&g_tbl_mu);
+    conn_unref_locked_tbl(c);
+    pthread_mutex_unlock(&g_tbl_mu);
+}
+
+static int64_t alloc_stream_slot(sdr_quic_stream_t *s) {
+    pthread_mutex_lock(&g_tbl_mu);
+    for (int i = 1; i < SDR_QUIC_MAX_STREAMS; i++) {
+        if (!g_streams[i]) {
+            g_streams[i] = s;
+            pthread_mutex_unlock(&g_tbl_mu);
+            return (int64_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_tbl_mu);
+    return -1;
+}
+
+static sdr_quic_stream_t *get_stream_locked(int64_t h, sdr_quic_conn_t **out_conn) {
+    if (h <= 0 || h >= SDR_QUIC_MAX_STREAMS) return NULL;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_stream_t *s = g_streams[h];
+    if (!s || s->closed || !s->conn || s->conn->closed || s->conn->ep->closed) {
+        pthread_mutex_unlock(&g_tbl_mu);
+        return NULL;
+    }
+    s->conn->ref_count++;
+    *out_conn = s->conn;
+    pthread_mutex_unlock(&g_tbl_mu);
+    return s;
+}
+
+// ============================================================================
+// Public C ABI called by `net.quic`
+// ============================================================================
+
+int64_t sdr_quic_server_new(const char *alpn, char *fp_out, int32_t fp_cap) {
+    sdr_quic_ep_t *ep = (sdr_quic_ep_t *)calloc(1, sizeof(sdr_quic_ep_t));
+    if (!ep) { q_set_err("OOM allocating QUIC server endpoint"); return -1; }
+    pthread_mutex_init(&ep->mu, NULL);
+    ep->is_server = 1;
+    ep->ref_count = 1;
+
+    int aw = encode_alpn_wire(alpn ? alpn : "sidra-quic/1", ep->alpn_wire, sizeof(ep->alpn_wire));
+    if (aw <= 0) {
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        q_set_err("invalid ALPN string");
+        return -1;
+    }
+    ep->alpn_len = (unsigned int)aw;
+
+    EVP_PKEY *key = NULL;
+    X509 *cert = NULL;
+    if (!make_ephemeral_cert(&key, &cert, ep->local_fp)) {
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+
+    ep->ctx = SSL_CTX_new(OSSL_QUIC_server_method());
+    if (!ep->ctx) {
+        q_set_ssl_err("SSL_CTX_new(OSSL_QUIC_server_method)");
+        X509_free(cert); EVP_PKEY_free(key);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    if (SSL_CTX_use_certificate(ep->ctx, cert) <= 0 || SSL_CTX_use_PrivateKey(ep->ctx, key) <= 0) {
+        q_set_ssl_err("SSL_CTX_use_certificate/PrivateKey");
+        X509_free(cert); EVP_PKEY_free(key);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    SSL_CTX_set_alpn_select_cb(ep->ctx, alpn_select_cb, ep);
+
+    BIO *b_int = NULL, *b_ext = NULL;
+    if (!setup_dgram_pair(&b_int, &b_ext)) {
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    ep->ext_bio = b_ext;
+
+    ep->root = SSL_new_listener(ep->ctx, 0);
+    if (!ep->root) {
+        q_set_ssl_err("SSL_new_listener");
+        BIO_free(b_int); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    SSL_set_bio(ep->root, b_int, b_int);
+    if (!SSL_set_blocking_mode(ep->root, 0) || !SSL_listen(ep->root)) {
+        q_set_ssl_err("SSL_listen");
+        SSL_free(ep->root); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+
+    int64_t h = alloc_ep_slot(ep);
+    if (h < 0) {
+        SSL_free(ep->root); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        q_set_err("QUIC endpoint table full");
+        return -1;
+    }
+    if (fp_out && fp_cap > 0) {
+        snprintf(fp_out, (size_t)fp_cap, "%s", ep->local_fp);
+    }
+    return h;
+}
+
+int64_t sdr_quic_client_new(const char *alpn, const char *remote_ip, int32_t remote_port, const char *expected_fp) {
+    sdr_quic_ep_t *ep = (sdr_quic_ep_t *)calloc(1, sizeof(sdr_quic_ep_t));
+    if (!ep) { q_set_err("OOM allocating QUIC client endpoint"); return -1; }
+    pthread_mutex_init(&ep->mu, NULL);
+    ep->is_server = 0;
+    ep->ref_count = 1;
+
+    int aw = encode_alpn_wire(alpn ? alpn : "sidra-quic/1", ep->alpn_wire, sizeof(ep->alpn_wire));
+    if (aw <= 0) {
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        q_set_err("invalid ALPN string");
+        return -1;
+    }
+    ep->alpn_len = (unsigned int)aw;
+    normalize_fp_hex(expected_fp, ep->expected_fp, sizeof(ep->expected_fp));
+
+    BIO_ADDR *peer = make_bio_addr(remote_ip, remote_port);
+    if (!peer) {
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        q_set_err("invalid QUIC remote IP or port");
+        return -1;
+    }
+
+    ep->ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    if (!ep->ctx) {
+        q_set_ssl_err("SSL_CTX_new(OSSL_QUIC_client_method)");
+        BIO_ADDR_free(peer);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    if (ep->expected_fp[0] != '\0') {
+        SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, verify_any_cb);
+    } else {
+        SSL_CTX_set_default_verify_paths(ep->ctx);
+        SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, NULL);
+    }
+
+    BIO *b_int = NULL, *b_ext = NULL;
+    if (!setup_dgram_pair(&b_int, &b_ext)) {
+        BIO_ADDR_free(peer);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    ep->ext_bio = b_ext;
+
+    ep->root = SSL_new(ep->ctx);
+    if (!ep->root) {
+        q_set_ssl_err("SSL_new(client)");
+        BIO_ADDR_free(peer);
+        BIO_free(b_int); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    SSL_set_bio(ep->root, b_int, b_int);
+    if (SSL_set_alpn_protos(ep->root, ep->alpn_wire, ep->alpn_len) != 0 ||
+        !SSL_set1_initial_peer_addr(ep->root, peer) ||
+        !SSL_set_blocking_mode(ep->root, 0) ||
+        !SSL_set_incoming_stream_policy(ep->root, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0)) {
+        q_set_ssl_err("QUIC client configuration");
+        BIO_ADDR_free(peer);
+        SSL_free(ep->root); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        return -1;
+    }
+    BIO_ADDR_free(peer);
+
+    int64_t h = alloc_ep_slot(ep);
+    if (h < 0) {
+        SSL_free(ep->root); BIO_free(b_ext);
+        SSL_CTX_free(ep->ctx);
+        pthread_mutex_destroy(&ep->mu); free(ep);
+        q_set_err("QUIC endpoint table full");
+        return -1;
+    }
+    return h;
+}
+
+int32_t sdr_quic_ep_feed_dgram(int64_t ep_h, const void *data, int32_t len, const char *src_ip, int32_t src_port) {
+    if (!data || len <= 0) return 0;
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep) return -1;
+    BIO_ADDR *src = make_bio_addr(src_ip, src_port);
+    if (!src) { release_ep_ref(ep); return -1; }
+
+    pthread_mutex_lock(&ep->mu);
+    BIO_MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.data = (void *)data;
+    msg.data_len = (size_t)len;
+    msg.local = src; // dgram_pair: sender's local becomes receiver's peer
+    size_t sent = 0;
+    int ok = BIO_sendmmsg(ep->ext_bio, &msg, sizeof(msg), 1, 0, &sent);
+    if (!ok) ERR_clear_error();
+    SSL_handle_events(ep->root);
+    pthread_mutex_unlock(&ep->mu);
+
+    BIO_ADDR_free(src);
+    release_ep_ref(ep);
+    return (ok && sent == 1) ? 1 : 0;
+}
+
+int32_t sdr_quic_ep_drain_dgram(int64_t ep_h, void *out_buf, int32_t out_cap,
+                                char *dst_ip_out, int32_t dst_ip_cap, int32_t *dst_port_out) {
+    if (!out_buf || out_cap <= 0 || !dst_ip_out || !dst_port_out) return -1;
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep) return -1;
+
+    BIO_ADDR *src = BIO_ADDR_new();
+    BIO_ADDR *dst = BIO_ADDR_new();
+    if (!src || !dst) {
+        if (src) BIO_ADDR_free(src);
+        if (dst) BIO_ADDR_free(dst);
+        release_ep_ref(ep);
+        return -1;
+    }
+
+    int32_t ret = 0;
+    pthread_mutex_lock(&ep->mu);
+    SSL_handle_events(ep->root);
+    BIO_MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.data = out_buf;
+    msg.data_len = (size_t)out_cap;
+    msg.peer = src;
+    msg.local = dst; // dgram_pair: sender's peer (target) arrives in receiver's local
+    size_t recvd = 0;
+    if (BIO_recvmmsg(ep->ext_bio, &msg, sizeof(msg), 1, 0, &recvd) && recvd == 1) {
+        if (extract_bio_addr(dst, dst_ip_out, dst_ip_cap, dst_port_out)) {
+            ret = (int32_t)msg.data_len;
+        }
+    } else {
+        ERR_clear_error();
+    }
+    pthread_mutex_unlock(&ep->mu);
+
+    BIO_ADDR_free(src);
+    BIO_ADDR_free(dst);
+    release_ep_ref(ep);
+    return ret;
+}
+
+int32_t sdr_quic_ep_tick(int64_t ep_h) {
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep) return -1;
+    pthread_mutex_lock(&ep->mu);
+    SSL_handle_events(ep->root);
+    struct timeval tv;
+    int is_inf = 0;
+    int32_t ms = 10;
+    if (SSL_get_event_timeout(ep->root, &tv, &is_inf)) {
+        if (is_inf) ms = 50;
+        else {
+            int64_t calc = (int64_t)tv.tv_sec * 1000 + (int64_t)(tv.tv_usec / 1000);
+            if (calc < 1) calc = 1;
+            if (calc > 50) calc = 50;
+            ms = (int32_t)calc;
+        }
+    }
+    pthread_mutex_unlock(&ep->mu);
+    release_ep_ref(ep);
+    return ms;
+}
+
+int32_t sdr_quic_client_step_connect(int64_t ep_h) {
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep || ep->is_server) { release_ep_ref(ep); q_set_err("not a client endpoint"); return -1; }
+
+    int32_t result = 0;
+    pthread_mutex_lock(&ep->mu);
+    if (ep->client_connected) {
+        result = ep->client_verified ? 1 : -1;
+    } else {
+        int rc = SSL_connect(ep->root);
+        if (rc == 1) {
+            ep->client_connected = 1;
+            if (ep->expected_fp[0] != '\0') {
+                X509 *cert = SSL_get1_peer_certificate(ep->root);
+                if (!cert) {
+                    q_set_err("QUIC peer did not present certificate");
+                    ep->client_verified = 0;
+                    result = -1;
+                } else {
+                    unsigned char fp[32];
+                    unsigned int fplen = 0;
+                    if (!X509_digest(cert, EVP_sha256(), fp, &fplen) || fplen != 32) {
+                        X509_free(cert);
+                        q_set_ssl_err("peer X509_digest");
+                        ep->client_verified = 0;
+                        result = -1;
+                    } else {
+                        X509_free(cert);
+                        char got_colon[96], got_hex[96];
+                        format_fp_colon(fp, got_colon);
+                        normalize_fp_hex(got_colon, got_hex, sizeof(got_hex));
+                        if (strcmp(got_hex, ep->expected_fp) == 0) {
+                            ep->client_verified = 1;
+                            result = 1;
+                        } else {
+                            q_set_err("QUIC peer certificate SHA-256 fingerprint mismatch");
+                            ep->client_verified = 0;
+                            SSL_shutdown(ep->root);
+                            result = -1;
+                        }
+                    }
+                }
+            } else {
+                ep->client_verified = 1;
+                result = 1;
+            }
+        } else {
+            int err = SSL_get_error(ep->root, rc);
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                ERR_clear_error();
+                result = 0;
+            } else {
+                q_set_ssl_err("SSL_connect(QUIC)");
+                result = -1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ep->mu);
+    release_ep_ref(ep);
+    return result;
+}
+
+int64_t sdr_quic_client_conn_handle(int64_t ep_h) {
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep || ep->is_server) { release_ep_ref(ep); q_set_err("not a client endpoint"); return -1; }
+
+    sdr_quic_conn_t *c = (sdr_quic_conn_t *)calloc(1, sizeof(sdr_quic_conn_t));
+    if (!c) { release_ep_ref(ep); q_set_err("OOM allocating client conn"); return -1; }
+    c->ep = ep; // transfers ep ref to conn
+    c->ssl = ep->root;
+    c->owns_ssl = 0;
+    c->ref_count = 1;
+
+    int64_t ch = alloc_conn_slot(c);
+    if (ch < 0) {
+        free(c);
+        release_ep_ref(ep);
+        q_set_err("QUIC connection table full");
+        return -1;
+    }
+    return ch;
+}
+
+int64_t sdr_quic_server_accept_conn(int64_t ep_h) {
+    sdr_quic_ep_t *ep = get_ep_ref(ep_h);
+    if (!ep || !ep->is_server) { release_ep_ref(ep); q_set_err("not a server endpoint"); return -1; }
+
+    pthread_mutex_lock(&ep->mu);
+    SSL_handle_events(ep->root);
+    SSL *conn_ssl = SSL_accept_connection(ep->root, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+    if (conn_ssl) {
+        SSL_set_blocking_mode(conn_ssl, 0);
+        SSL_set_incoming_stream_policy(conn_ssl, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
+    } else {
+        ERR_clear_error();
+    }
+    pthread_mutex_unlock(&ep->mu);
+
+    if (!conn_ssl) {
+        release_ep_ref(ep);
+        return 0;
+    }
+
+    sdr_quic_conn_t *c = (sdr_quic_conn_t *)calloc(1, sizeof(sdr_quic_conn_t));
+    if (!c) {
+        pthread_mutex_lock(&ep->mu);
+        SSL_free(conn_ssl);
+        pthread_mutex_unlock(&ep->mu);
+        release_ep_ref(ep);
+        q_set_err("OOM allocating accepted conn");
+        return -1;
+    }
+    c->ep = ep; // transfers ep ref
+    c->ssl = conn_ssl;
+    c->owns_ssl = 1;
+    c->ref_count = 1;
+
+    int64_t ch = alloc_conn_slot(c);
+    if (ch < 0) {
+        pthread_mutex_lock(&ep->mu);
+        SSL_free(conn_ssl);
+        pthread_mutex_unlock(&ep->mu);
+        free(c);
+        release_ep_ref(ep);
+        q_set_err("QUIC connection table full");
+        return -1;
+    }
+    return ch;
+}
+
+int64_t sdr_quic_conn_open_stream(int64_t conn_h) {
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) { q_set_err("QUIC connection closed"); return -1; }
+
+    pthread_mutex_lock(&c->ep->mu);
+    SSL_handle_events(c->ssl);
+    SSL *st = SSL_new_stream(c->ssl, 0);
+    if (st) SSL_set_blocking_mode(st, 0);
+    else q_set_ssl_err("SSL_new_stream");
+    pthread_mutex_unlock(&c->ep->mu);
+
+    if (!st) { release_conn_ref(c); return -1; }
+
+    sdr_quic_stream_t *s = (sdr_quic_stream_t *)calloc(1, sizeof(sdr_quic_stream_t));
+    if (!s) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+        release_conn_ref(c);
+        q_set_err("OOM allocating QUIC stream");
+        return -1;
+    }
+    s->conn = c; // transfers conn ref
+    s->ssl = st;
+
+    int64_t sh = alloc_stream_slot(s);
+    if (sh < 0) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+        free(s);
+        release_conn_ref(c);
+        q_set_err("QUIC stream table full");
+        return -1;
+    }
+    return sh;
+}
+
+int64_t sdr_quic_conn_accept_stream(int64_t conn_h) {
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) { q_set_err("QUIC connection closed"); return -1; }
+
+    pthread_mutex_lock(&c->ep->mu);
+    SSL_handle_events(c->ssl);
+    SSL *st = SSL_accept_stream(c->ssl, SSL_ACCEPT_STREAM_NO_BLOCK | SSL_ACCEPT_STREAM_BIDI);
+    if (st) SSL_set_blocking_mode(st, 0);
+    else ERR_clear_error();
+    pthread_mutex_unlock(&c->ep->mu);
+
+    if (!st) { release_conn_ref(c); return 0; }
+
+    sdr_quic_stream_t *s = (sdr_quic_stream_t *)calloc(1, sizeof(sdr_quic_stream_t));
+    if (!s) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+        release_conn_ref(c);
+        q_set_err("OOM allocating accepted stream");
+        return -1;
+    }
+    s->conn = c; // transfers conn ref
+    s->ssl = st;
+
+    int64_t sh = alloc_stream_slot(s);
+    if (sh < 0) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+        free(s);
+        release_conn_ref(c);
+        q_set_err("QUIC stream table full");
+        return -1;
+    }
+    return sh;
+}
+
+int32_t sdr_quic_conn_peer_fp(int64_t conn_h, char *out_buf, int32_t out_cap) {
+    if (!out_buf || out_cap < 96) return 0;
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) return 0;
+    int32_t ok = 0;
+    pthread_mutex_lock(&c->ep->mu);
+    X509 *cert = SSL_get1_peer_certificate(c->ssl);
+    if (cert) {
+        unsigned char fp[32];
+        unsigned int fplen = 0;
+        if (X509_digest(cert, EVP_sha256(), fp, &fplen) && fplen == 32) {
+            format_fp_colon(fp, out_buf);
+            ok = 1;
+        }
+        X509_free(cert);
+    }
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ok;
+}
+
+int32_t sdr_quic_conn_is_closed(int64_t conn_h) {
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) return 1;
+    pthread_mutex_lock(&c->ep->mu);
+    SSL_handle_events(c->ssl);
+    int sh = SSL_get_shutdown(c->ssl);
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return (sh & SSL_RECEIVED_SHUTDOWN) ? 1 : 0;
+}
+
+int32_t sdr_quic_stream_read_ex(int64_t stream_h, void *buf, int32_t cap, int32_t is_peek) {
+    if (!buf || cap <= 0) return 0;
+    sdr_quic_conn_t *c = NULL;
+    sdr_quic_stream_t *s = get_stream_locked(stream_h, &c);
+    if (!s) { q_set_err("QUIC stream closed"); return -1; }
+
+    int32_t ret = -1;
+    pthread_mutex_lock(&c->ep->mu);
+    SSL_handle_events(c->ssl);
+    if (s->eof) {
+        ret = 0;
+    } else {
+        int rc = is_peek ? SSL_peek(s->ssl, buf, cap) : SSL_read(s->ssl, buf, cap);
+        if (rc > 0) {
+            ret = (int32_t)rc;
+        } else {
+            int err = SSL_get_error(s->ssl, rc);
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                ERR_clear_error();
+                ret = -2;
+            } else if (err == SSL_ERROR_ZERO_RETURN) {
+                ERR_clear_error();
+                if (!is_peek) s->eof = 1;
+                ret = 0;
+            } else {
+                q_set_ssl_err(is_peek ? "SSL_peek(QUIC)" : "SSL_read(QUIC)");
+                ret = -1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ret;
+}
+
+int32_t sdr_quic_stream_write(int64_t stream_h, const void *buf, int32_t len) {
+    if (!buf || len <= 0) return 0;
+    sdr_quic_conn_t *c = NULL;
+    sdr_quic_stream_t *s = get_stream_locked(stream_h, &c);
+    if (!s) { q_set_err("QUIC stream closed"); return -1; }
+
+    int32_t ret = -1;
+    pthread_mutex_lock(&c->ep->mu);
+    SSL_handle_events(c->ssl);
+    int rc = SSL_write(s->ssl, buf, len);
+    if (rc > 0) {
+        SSL_handle_events(c->ssl);
+        ret = (int32_t)rc;
+    } else {
+        int err = SSL_get_error(s->ssl, rc);
+        if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+            ERR_clear_error();
+            ret = -2;
+        } else {
+            q_set_ssl_err("SSL_write(QUIC)");
+            ret = -1;
+        }
+    }
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ret;
+}
+
+int32_t sdr_quic_stream_conclude(int64_t stream_h) {
+    sdr_quic_conn_t *c = NULL;
+    sdr_quic_stream_t *s = get_stream_locked(stream_h, &c);
+    if (!s) { q_set_err("QUIC stream closed"); return -1; }
+
+    pthread_mutex_lock(&c->ep->mu);
+    int ok = SSL_stream_conclude(s->ssl, 0);
+    if (ok) SSL_handle_events(c->ssl);
+    else q_set_ssl_err("SSL_stream_conclude");
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ok ? 1 : -1;
+}
+
+void sdr_quic_stream_close(int64_t stream_h) {
+    if (stream_h <= 0 || stream_h >= SDR_QUIC_MAX_STREAMS) return;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_stream_t *s = g_streams[stream_h];
+    if (!s) { pthread_mutex_unlock(&g_tbl_mu); return; }
+    g_streams[stream_h] = NULL;
+    s->closed = 1;
+    sdr_quic_conn_t *c = s->conn;
+    SSL *st = s->ssl;
+    s->ssl = NULL;
+    pthread_mutex_unlock(&g_tbl_mu);
+
+    if (c && st) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_stream_conclude(st, 0);
+        SSL_handle_events(c->ssl);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+    }
+    free(s);
+    if (c) release_conn_ref(c);
+}
+
+void sdr_quic_conn_close(int64_t conn_h) {
+    if (conn_h <= 0 || conn_h >= SDR_QUIC_MAX_CONNS) return;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_conn_t *c = g_conns[conn_h];
+    if (!c) { pthread_mutex_unlock(&g_tbl_mu); return; }
+    g_conns[conn_h] = NULL;
+    c->closed = 1;
+    pthread_mutex_unlock(&g_tbl_mu);
+
+    pthread_mutex_lock(&c->ep->mu);
+    if (c->ssl) {
+        SSL_shutdown(c->ssl);
+        SSL_handle_events(c->ssl);
+    }
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+}
+
+void sdr_quic_ep_close(int64_t ep_h) {
+    if (ep_h <= 0 || ep_h >= SDR_QUIC_MAX_EPS) return;
+    pthread_mutex_lock(&g_tbl_mu);
+    sdr_quic_ep_t *ep = g_eps[ep_h];
+    if (!ep) { pthread_mutex_unlock(&g_tbl_mu); return; }
+    g_eps[ep_h] = NULL;
+    ep->closed = 1;
+    ep_unref_locked_tbl(ep);
+    pthread_mutex_unlock(&g_tbl_mu);
+}
