@@ -54,6 +54,8 @@ jobs:
         run: |
           echo "PKG_CONFIG_PATH=$HOME/.local/openssl-3.6.2/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$HOME/.local/openssl-3.6.2/lib" >> "$GITHUB_ENV"
+          echo "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" >> "$GITHUB_ENV"
+          echo "SSL_CERT_DIR=/etc/ssl/certs" >> "$GITHUB_ENV"
 
       - name: Resolve Sidra compiler commit
         id: sidra-rev
