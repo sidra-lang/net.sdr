@@ -1,0 +1,721 @@
+/// Cross-platform OpenSSL 3.6+ QUIC transport (`net.quic`) over pure-Sidra `net.udp`.
+///
+/// Architecture:
+/// - Pure-Sidra `UdpSocket` (IPv4 or dual-stack IPv6) owns the OS socket and runs an RFC 9443
+///   first-byte demultiplexer (`0..3` -> STUN/NAT-punching via `net.ice`, `>= 64` -> QUIC).
+/// - OpenSSL 3.6 QUIC runs over an in-memory `BIO_s_dgram_pair` (`native/sdr_quic.c`), eliminating
+///   port handoff races between STUN hole-punching and QUIC handshake on macOS, Linux, and iOS.
+/// - `QuicStream` implements `net.stream.ByteStream` directly so `web.sdr` (`serveStream`) and
+///   `net.http` run natively over concurrent bidirectional QUIC streams with zero head-of-line blocking.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{
+    Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesToString, bytesWithPtr
+}
+use std.conc.{
+    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn
+}
+use std.str.{intToStr, parseInt, strTrim}
+use std.vec.{Vec, vecNew, vecLen, vecGetOr}
+use sys.time.{monotonicMs, sleepMs}
+use sys.ffi.{
+    allocBytes, readI32Le, writeI32Le, toString, sliceToString, copyBytes
+}
+use net.stream.ByteStream
+use net.udp.{
+    UdpSocket, UdpDatagram, udpBind, udpBindDualStack, udpClose, udpLocalPort,
+    udpRecvTimeout, udpSendTo, udpResolveIpv4, isIpv6Addr
+}
+use net.ice.{
+    StunPacket, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse, stunParsePacket
+}
+
+extern "sdr_quic_server_new" def c_quic_server_new(alpn: String, fpOut: Ptr, fpCap: Int32): Int64
+extern "sdr_quic_client_new" def c_quic_client_new(alpn: String, remoteIp: String, remotePort: Int32, expectedFp: String): Int64
+extern "sdr_quic_ep_feed_dgram" def c_quic_ep_feed_dgram(epH: Int64, payload: ScopedPtr, len: Int32, srcIp: String, srcPort: Int32): Int32
+extern "sdr_quic_ep_drain_dgram" def c_quic_ep_drain_dgram(epH: Int64, outBuf: Ptr, outCap: Int32, dstIpOut: Ptr, dstIpCap: Int32, dstPortOut: Ptr): Int32
+extern "sdr_quic_ep_tick" def c_quic_ep_tick(epH: Int64): Int32
+extern "sdr_quic_client_step_connect" def c_quic_client_step_connect(epH: Int64): Int32
+extern "sdr_quic_client_conn_handle" def c_quic_client_conn_handle(epH: Int64): Int64
+extern "sdr_quic_server_accept_conn" def c_quic_server_accept_conn(epH: Int64): Int64
+extern "sdr_quic_conn_open_stream" def c_quic_conn_open_stream(connH: Int64): Int64
+extern "sdr_quic_conn_accept_stream" def c_quic_conn_accept_stream(connH: Int64): Int64
+extern "sdr_quic_conn_peer_fp" def c_quic_conn_peer_fp(connH: Int64, outBuf: Ptr, outCap: Int32): Int32
+extern "sdr_quic_conn_is_closed" def c_quic_conn_is_closed(connH: Int64): Int32
+extern "sdr_quic_stream_read_ex" def c_quic_stream_read_ex(streamH: Int64, buf: Ptr, cap: Int32, isPeek: Int32): Int32
+extern "sdr_quic_stream_write" def c_quic_stream_write(streamH: Int64, buf: Ptr, len: Int32): Int32
+extern "sdr_quic_stream_write" def c_quic_stream_write_str(streamH: Int64, buf: String, len: Int32): Int32
+extern "sdr_quic_stream_conclude" def c_quic_stream_conclude(streamH: Int64): Int32
+extern "sdr_quic_stream_close" def c_quic_stream_close(streamH: Int64): Void
+extern "sdr_quic_conn_close" def c_quic_conn_close(connH: Int64): Void
+extern "sdr_quic_ep_close" def c_quic_ep_close(epH: Int64): Void
+extern "sdr_quic_last_error" def c_quic_last_error(): String
+
+def lastQuicErr(fallback: String): String = {
+    let e = c_quic_last_error();
+    if (strLen(e) > 0) e else fallback
+}
+
+data StunWaiter {
+    txIdHex: String,
+    result: MVar (Option (String, Int)),
+}
+
+data EndpointCore {
+    epHandle: Int64,
+    sock: UdpSocket,
+    closed: AtomicInt,
+    stunWaiter: MVar (Option StunWaiter),
+}
+
+pub opaque data QuicServer {
+    core: EndpointCore,
+    localPort: Int,
+    fingerprint: String,
+    alpn: String,
+}
+
+pub opaque data QuicConn {
+    connHandle: Int64,
+    core: EndpointCore,
+    ownsEndpoint: Bool,
+    closed: AtomicInt,
+}
+
+pub opaque data QuicStream {
+    streamHandle: Int64,
+    core: EndpointCore,
+    closed: AtomicInt,
+}
+
+def hexNib(n: Int): Int = {
+    let d = n & 15;
+    if (d < 10) 48 + d else 87 + d
+}
+
+def bytesToHex(b: Bytes): String = {
+    let n = bytesLen(b);
+    let out = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let v = bytesGet(b, @i) & 255;
+        bytesPushByte(out, hexNib(v >> 4));
+        bytesPushByte(out, hexNib(v));
+        i <- @i + 1
+    };
+    bytesToString(out)
+}
+
+def drainOutgoingDatagrams(core: EndpointCore): Int = {
+    let buf = allocBytes(2048);
+    let ipBuf = allocBytes(64);
+    let portBuf = allocBytes(4);
+    let sentCount = cell 0;
+    let more = cell true;
+    while (@more && atomicLoad(core.closed) == 0) {
+        writeI32Le(portBuf, 0, 0);
+        let n = i32ToInt(c_quic_ep_drain_dgram(core.epHandle, buf, intToI32(2048), ipBuf, intToI32(64), portBuf));
+        if (n <= 0) {
+            more <- false
+        } else {
+            let dstIp = toString(ipBuf);
+            let dstPort = readI32Le(portBuf, 0);
+            if (strLen(dstIp) > 0 && dstPort > 0) {
+                let dgram = bytesNew();
+                bytesPushPtr(dgram, buf, n);
+                let _ = udpSendTo(core.sock, dstIp, dstPort, dgram);
+                sentCount <- @sentCount + 1
+            }
+        }
+    };
+    @sentCount
+}
+
+def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
+    match stunParsePacket(dgram.payload) {
+        None -> (),
+        Some(pkt) ->
+            if (pkt.msgType == 1) {
+                // STUN Binding Request (0x0001): reply with XOR-MAPPED-ADDRESS for NAT hole-punching
+                let resp = stunBuildBindingSuccessResponse(pkt.txId, dgram.ip, dgram.port, "");
+                let _ = udpSendTo(core.sock, dgram.ip, dgram.port, resp);
+                ()
+            } else if (pkt.msgType == 257 && strLen(pkt.mappedIp) > 0 && pkt.mappedPort > 0) {
+                // STUN Binding Success Response (0x0101): wake srflx waiter if txId matches
+                let gotHex = bytesToHex(pkt.txId);
+                let wOpt = mvarTake(core.stunWaiter);
+                match wOpt {
+                    Some(w) if (w.txIdHex == gotHex) -> {
+                        mvarPut(core.stunWaiter, None);
+                        let _ = mvarTake(w.result);
+                        mvarPut(w.result, Some((pkt.mappedIp, pkt.mappedPort)))
+                    },
+                    other -> mvarPut(core.stunWaiter, other),
+                }
+            },
+    }
+
+def pumpEndpointLoop(core: EndpointCore): Void = {
+    while (atomicLoad(core.closed) == 0) {
+        let _ = drainOutgoingDatagrams(core);
+        let waitMs = i32ToInt(c_quic_ep_tick(core.epHandle));
+        let pollMs = if (waitMs <= 0) 2 else if (waitMs > 10) 10 else waitMs;
+        let _ = drainOutgoingDatagrams(core);
+
+        match udpRecvTimeout(core.sock, 2048, pollMs) {
+            Err(_) -> {
+                if (atomicLoad(core.closed) == 0) sleepMs(2)
+            },
+            Ok(None) -> (),
+            Ok(Some(firstDgram)) -> {
+                let curOpt = cell Some(firstDgram);
+                let batch = cell 0;
+                while (@batch < 64 && match @curOpt { Some(_) -> true, None -> false }) {
+                    match @curOpt {
+                        None -> (),
+                        Some(dg) -> {
+                            batch <- @batch + 1;
+                            if (bytesLen(dg.payload) > 0) {
+                                let b0 = bytesGet(dg.payload, 0) & 255;
+                                if (b0 <= 3) {
+                                    handleIncomingStun(core, dg)
+                                } else {
+                                    let _ = bytesWithPtr(dg.payload, (p, len) ->
+                                        c_quic_ep_feed_dgram(core.epHandle, p, intToI32(len), dg.ip, intToI32(dg.port))
+                                    );
+                                    let _ = drainOutgoingDatagrams(core);
+                                    ()
+                                }
+                            };
+                            curOpt <- match udpRecvTimeout(core.sock, 2048, 0) {
+                                Ok(nextDg) -> nextDg,
+                                Err(_) -> None,
+                            }
+                        },
+                    }
+                };
+                let _ = drainOutgoingDatagrams(core);
+                ()
+            },
+        }
+    };
+    udpClose(core.sock);
+    c_quic_ep_close(core.epHandle)
+}
+
+def makeRandomTxId(seed: Int): Bytes = {
+    let b = bytesNew();
+    let x = cell (seed ^ 1469598103934665603);
+    let i = cell 0;
+    while (@i < 12) {
+        let v = (@x * 6364136223846793005) + 1442695040888963407;
+        x <- v;
+        let byteVal = ((v >> 32) ^ v) & 255;
+        bytesPushByte(b, byteVal);
+        i <- @i + 1
+    };
+    b
+}
+
+def parseHostPort(spec: String): Option (String, Int) = {
+    let s = strTrim(spec);
+    let n = strLen(s);
+    let colon = cell -1;
+    let i = cell (n - 1);
+    while (@i >= 0 && @colon < 0) {
+        if ((strByteAt(s, @i) & 255) == 58) colon <- @i;
+        i <- @i - 1
+    };
+    if (@colon <= 0 || @colon + 1 >= n) None
+    else {
+        let h = strSlice(s, 0, @colon);
+        match parseInt(strSlice(s, @colon + 1, n)) {
+            Ok(p) if (p > 0 && p <= 65535) -> Some((h, p)),
+            _ -> None,
+        }
+    }
+}
+
+def gatherSrflxOnCore(core: EndpointCore, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
+    let txId = makeRandomTxId(monotonicMs());
+    let req = stunBuildDiscoveryRequest(txId);
+    let resBox: MVar (Option (String, Int)) = mvarNew(None);
+    let _ = mvarTake(core.stunWaiter);
+    mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: bytesToHex(txId), result: resBox }));
+
+    let nSrv = vecLen(stunServers);
+    let i = cell 0;
+    while (@i < nSrv) {
+        let spec = vecGetOr(stunServers, @i, "");
+        match parseHostPort(spec) {
+            Some((host, port)) ->
+                match udpResolveIpv4(host, 1000) {
+                    Ok(ip) -> { let _ = udpSendTo(core.sock, ip, port, req); () },
+                    Err(_) -> (),
+                },
+            None -> (),
+        };
+        i <- @i + 1
+    };
+
+    let deadline = monotonicMs() + (if (timeoutMs < 100) 100 else timeoutMs);
+    let found: Cell (Option (String, Int)) = cell None;
+    while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
+        let cur = mvarTake(resBox);
+        mvarPut(resBox, cur);
+        match cur {
+            Some(pair) -> found <- Some(pair),
+            None -> sleepMs(15),
+        }
+    };
+    let _ = mvarTake(core.stunWaiter);
+    mvarPut(core.stunWaiter, None);
+    @found
+}
+
+// ============================================================================
+// QUIC Server API
+// ============================================================================
+
+/// Start a QUIC server on an existing `UdpSocket` with RFC 9443 STUN/QUIC single-socket demux.
+pub def quicServerOnSocket(sock: UdpSocket, alpn: String): Result QuicServer String = {
+    let effAlpn = if (strLen(strTrim(alpn)) > 0) strTrim(alpn) else "sidra-quic/1";
+    let fpBuf = allocBytes(128);
+    let epH = c_quic_server_new(effAlpn, fpBuf, intToI32(128));
+    if (epH <= 0) {
+        Err(lastQuicErr("failed to initialize OpenSSL QUIC server"))
+    } else {
+        let fp = toString(fpBuf);
+        let lport = udpLocalPort(sock);
+        let core = EndpointCore {
+            epHandle: epH,
+            sock: sock,
+            closed: atomicNew(0),
+            stunWaiter: mvarNew(None),
+        };
+        let _ = spawn(() -> pumpEndpointLoop(core));
+        Ok(QuicServer {
+            core: core,
+            localPort: lport,
+            fingerprint: fp,
+            alpn: effAlpn,
+        })
+    }
+}
+
+/// Bind a QUIC server on `host:port` (IPv4 or IPv6; pass `""` or `"::"` for dual-stack) and start pumping.
+pub def quicServerBind(host: String, port: Int, alpn: String): Result QuicServer String = {
+    let sock = if (strLen(strTrim(host)) == 0 || strTrim(host) == "::") {
+        udpBindDualStack(port)?
+    } else {
+        udpBind(host, port)?
+    };
+    match quicServerOnSocket(sock, alpn) {
+        Ok(srv) -> Ok(srv),
+        Err(e) -> { udpClose(sock); Err(e) },
+    }
+}
+
+/// Return the bound UDP port of the QUIC server.
+pub def quicServerLocalPort(srv: QuicServer): Int = srv.localPort
+
+/// Return the server's ephemeral certificate SHA-256 fingerprint (`AA:BB:...`) for out-of-band pinning.
+pub def quicServerFingerprint(srv: QuicServer): String = srv.fingerprint
+
+/// Discover this QUIC server's reflexive public `(ip, port)` via STUN on the exact same live UDP socket.
+pub def quicServerGatherSrflx(srv: QuicServer, stunServers: Vec String, timeoutMs: Int): Option (String, Int) =
+    gatherSrflxOnCore(srv.core, stunServers, timeoutMs)
+
+/// Send STUN Binding Request hole-punch packets from the server's live UDP socket toward a remote client `ip:port`.
+pub def quicServerPunch(srv: QuicServer, remoteIp: String, remotePort: Int, burstCount: Int): Result Void String = {
+    let count = if (burstCount <= 0) 1 else if (burstCount > 8) 8 else burstCount;
+    let txId = makeRandomTxId(monotonicMs() + remotePort);
+    let pkt = stunBuildDiscoveryRequest(txId);
+    let i = cell 0;
+    let firstErr = cell "";
+    while (@i < count) {
+        match udpSendTo(srv.core.sock, remoteIp, remotePort, pkt) {
+            Ok(_) -> (),
+            Err(e) -> if (strLen(@firstErr) == 0) firstErr <- e,
+        };
+        i <- @i + 1
+    };
+    if (strLen(@firstErr) > 0) Err(@firstErr) else Ok(())
+}
+
+/// Accept the next incoming QUIC connection (waits up to `timeoutMs`; returns `Ok(None)` on timeout).
+pub def quicServerAcceptConn(srv: QuicServer, timeoutMs: Int): Result (Option QuicConn) String = {
+    let deadline = monotonicMs() + (if (timeoutMs < 0) 0 else timeoutMs);
+    let done = cell false;
+    let res: Cell (Result (Option QuicConn) String) = cell Ok(None);
+    while (!@done) {
+        if (atomicLoad(srv.core.closed) != 0) {
+            res <- Err("QUIC server closed");
+            done <- true
+        } else {
+            let ch = c_quic_server_accept_conn(srv.core.epHandle);
+            if (ch > 0) {
+                let _ = drainOutgoingDatagrams(srv.core);
+                res <- Ok(Some(QuicConn {
+                    connHandle: ch,
+                    core: srv.core,
+                    ownsEndpoint: false,
+                    closed: atomicNew(0),
+                }));
+                done <- true
+            } else if (ch < 0) {
+                res <- Err(lastQuicErr("QUIC accept connection failed"));
+                done <- true
+            } else if (monotonicMs() >= deadline) {
+                res <- Ok(None);
+                done <- true
+            } else {
+                sleepMs(3)
+            }
+        }
+    };
+    @res
+}
+
+/// Shut down the QUIC server and close its underlying UDP socket.
+pub def quicServerClose(srv: QuicServer): Void =
+    atomicStore(srv.core.closed, 1)
+
+// ============================================================================
+// QUIC Client API (with optional pre-punched UdpSocket + cert fingerprint pinning)
+// ============================================================================
+
+/// Connect to a QUIC server over an existing `UdpSocket` (e.g. already STUN-discovered & NAT-punched).
+/// When `expectedFingerprint` is non-empty, verifies the server's SHA-256 certificate fingerprint.
+pub def quicConnectOnSocket(
+    sock: UdpSocket,
+    remoteIp: String,
+    remotePort: Int,
+    alpn: String,
+    expectedFingerprint: String,
+    timeoutMs: Int
+): Result QuicConn String = {
+    let effAlpn = if (strLen(strTrim(alpn)) > 0) strTrim(alpn) else "sidra-quic/1";
+    let epH = c_quic_client_new(effAlpn, remoteIp, intToI32(remotePort), expectedFingerprint);
+    if (epH <= 0) {
+        Err(lastQuicErr("failed to create QUIC client"))
+    } else {
+        let core = EndpointCore {
+            epHandle: epH,
+            sock: sock,
+            closed: atomicNew(0),
+            stunWaiter: mvarNew(None),
+        };
+        let _ = spawn(() -> pumpEndpointLoop(core));
+
+        let deadline = monotonicMs() + (if (timeoutMs < 200) 200 else timeoutMs);
+        let state = cell 0; // 0=pending, 1=connected, -1=failed
+        let errMsg = cell "";
+        while (@state == 0) {
+            let step = i32ToInt(c_quic_client_step_connect(epH));
+            let _ = drainOutgoingDatagrams(core);
+            if (step > 0) {
+                state <- 1
+            } else if (step < 0) {
+                errMsg <- lastQuicErr("QUIC handshake failed");
+                state <- -1
+            } else if (monotonicMs() >= deadline) {
+                errMsg <- "QUIC handshake timed out";
+                state <- -1
+            } else {
+                sleepMs(4)
+            }
+        };
+
+        if (@state < 0) {
+            atomicStore(core.closed, 1);
+            Err(@errMsg)
+        } else {
+            let ch = c_quic_client_conn_handle(epH);
+            if (ch <= 0) {
+                atomicStore(core.closed, 1);
+                Err(lastQuicErr("failed to allocate QUIC client connection handle"))
+            } else {
+                Ok(QuicConn {
+                    connHandle: ch,
+                    core: core,
+                    ownsEndpoint: true,
+                    closed: atomicNew(0),
+                })
+            }
+        }
+    }
+}
+
+/// Bind an ephemeral UDP socket and connect to `remoteIp:remotePort` over QUIC.
+pub def quicConnect(
+    remoteIp: String,
+    remotePort: Int,
+    alpn: String,
+    expectedFingerprint: String,
+    timeoutMs: Int
+): Result QuicConn String = {
+    let sock = if (isIpv6Addr(remoteIp)) {
+        udpBind("::", 0)?
+    } else {
+        udpBind("0.0.0.0", 0)?
+    };
+    match quicConnectOnSocket(sock, remoteIp, remotePort, alpn, expectedFingerprint, timeoutMs) {
+        Ok(c) -> Ok(c),
+        Err(e) -> { udpClose(sock); Err(e) },
+    }
+}
+
+// ============================================================================
+// QUIC Connection & Bidirectional Stream (`ByteStream` instance)
+// ============================================================================
+
+/// Open a new bidirectional QUIC stream on `conn`.
+pub def quicConnOpenStream(conn: QuicConn): Result QuicStream String =
+    if (atomicLoad(conn.closed) != 0 || atomicLoad(conn.core.closed) != 0) {
+        Err("QUIC connection closed")
+    } else {
+        let sh = c_quic_conn_open_stream(conn.connHandle);
+        if (sh <= 0) Err(lastQuicErr("failed to open QUIC stream"))
+        else Ok(QuicStream {
+            streamHandle: sh,
+            core: conn.core,
+            closed: atomicNew(0),
+        })
+    }
+
+/// Accept the next peer-initiated bidirectional QUIC stream (waits up to `timeoutMs`).
+pub def quicConnAcceptStream(conn: QuicConn, timeoutMs: Int): Result (Option QuicStream) String = {
+    let deadline = monotonicMs() + (if (timeoutMs < 0) 0 else timeoutMs);
+    let done = cell false;
+    let res: Cell (Result (Option QuicStream) String) = cell Ok(None);
+    while (!@done) {
+        if (atomicLoad(conn.closed) != 0 || atomicLoad(conn.core.closed) != 0) {
+            res <- Err("QUIC connection closed");
+            done <- true
+        } else {
+            let sh = c_quic_conn_accept_stream(conn.connHandle);
+            if (sh > 0) {
+                res <- Ok(Some(QuicStream {
+                    streamHandle: sh,
+                    core: conn.core,
+                    closed: atomicNew(0),
+                }));
+                done <- true
+            } else if (sh < 0) {
+                res <- Err(lastQuicErr("failed to accept QUIC stream"));
+                done <- true
+            } else if (i32ToInt(c_quic_conn_is_closed(conn.connHandle)) != 0) {
+                res <- Err("QUIC peer closed connection");
+                done <- true
+            } else if (monotonicMs() >= deadline) {
+                res <- Ok(None);
+                done <- true
+            } else {
+                sleepMs(3)
+            }
+        }
+    };
+    @res
+}
+
+/// Return the peer certificate's SHA-256 fingerprint (`AA:BB:...`) if available.
+pub def quicConnPeerFingerprint(conn: QuicConn): Option String = {
+    let buf = allocBytes(128);
+    if (i32ToInt(c_quic_conn_peer_fp(conn.connHandle, buf, intToI32(128))) != 0) {
+        Some(toString(buf))
+    } else None
+}
+
+/// Return `true` if the QUIC connection has been closed locally or by the peer.
+pub def quicConnIsClosed(conn: QuicConn): Bool =
+    atomicLoad(conn.closed) != 0
+    || atomicLoad(conn.core.closed) != 0
+    || i32ToInt(c_quic_conn_is_closed(conn.connHandle)) != 0
+
+/// Close the QUIC connection (and its client UDP socket if this connection owns the endpoint).
+pub def quicConnClose(conn: QuicConn): Void = {
+    if (atomicLoad(conn.closed) == 0) {
+        atomicStore(conn.closed, 1);
+        c_quic_conn_close(conn.connHandle);
+        let _ = drainOutgoingDatagrams(conn.core);
+        if (conn.ownsEndpoint) atomicStore(conn.core.closed, 1)
+    }
+}
+
+def quicStreamReadLoop(s: QuicStream, buf: Ptr, cap: Int, isPeek: Bool): Result Int String =
+    if (cap <= 0) {
+        Ok(0)
+    } else {
+        let done = cell false;
+        let out: Cell (Result Int String) = cell Ok(0);
+        let peekFlag = if (isPeek) intToI32(1) else intToI32(0);
+        while (!@done) {
+            if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
+                out <- Err("QUIC stream closed");
+                done <- true
+            } else {
+                let n = i32ToInt(c_quic_stream_read_ex(s.streamHandle, buf, intToI32(cap), peekFlag));
+                if (n >= 0) {
+                    out <- Ok(n);
+                    done <- true
+                } else if (n == -2) {
+                    sleepMs(2)
+                } else {
+                    out <- Err(lastQuicErr("QUIC stream read failed"));
+                    done <- true
+                }
+            }
+        };
+        @out
+    }
+
+/// Read up to `cap` bytes from a QUIC stream (`Ok(0)` on clean FIN EOF).
+pub def quicStreamReadPtr(s: QuicStream, buf: Ptr, cap: Int): Result Int String =
+    quicStreamReadLoop(s, buf, cap, false)
+
+/// Peek up to `cap` bytes from a QUIC stream without consuming them.
+pub def quicStreamPeekPtr(s: QuicStream, buf: Ptr, cap: Int): Result Int String =
+    quicStreamReadLoop(s, buf, cap, true)
+
+/// Read exactly `count` bytes from a QUIC stream.
+pub def quicStreamReadExactPtr(s: QuicStream, buf: Ptr, count: Int): Result Void String =
+    if (count <= 0) {
+        Ok(())
+    } else {
+        let first = quicStreamReadPtr(s, buf, count)?;
+        if (first == 0) {
+            Err("unexpected EOF on QUIC stream")
+        } else if (first >= count) {
+            Ok(())
+        } else {
+            let got = cell first;
+            let tmp = allocBytes(count - first);
+            let failed = cell false;
+            let err = cell "";
+            while (@got < count && !@failed) {
+                let base = @got;
+                let rem = count - base;
+                match quicStreamReadPtr(s, tmp, rem) {
+                    Err(e) -> { err <- e; failed <- true },
+                    Ok(n) ->
+                        if (n == 0) {
+                            err <- "unexpected EOF on QUIC stream";
+                            failed <- true
+                        } else {
+                            copyBytes(buf, base, tmp, 0, n);
+                            got <- base + n
+                        },
+                }
+            };
+            if (@failed) Err(@err) else Ok(())
+        }
+    }
+
+/// Read up to `maxBytes` as a `String`.
+pub def quicStreamRead(s: QuicStream, maxBytes: Int): Result String String = {
+    let cap = if (maxBytes <= 0) 1 else maxBytes;
+    let buf = allocBytes(cap);
+    let n = quicStreamReadPtr(s, buf, cap)?;
+    Ok(sliceToString(buf, n))
+}
+
+/// Write `len` bytes from `buf` onto a QUIC stream (loops cleanly across flow-control backpressure).
+pub def quicStreamWritePtr(s: QuicStream, buf: Ptr, len: Int): Result Void String =
+    if (len <= 0) {
+        Ok(())
+    } else {
+        let off = cell 0;
+        let tmp = allocBytes(len);
+        copyBytes(tmp, 0, buf, 0, len);
+        let failed = cell false;
+        let err = cell "";
+        while (@off < len && !@failed) {
+            if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
+                err <- "QUIC stream closed";
+                failed <- true
+            } else {
+                let rem = len - @off;
+                let chunk = if (@off == 0) tmp else {
+                    let sub = allocBytes(rem);
+                    copyBytes(sub, 0, tmp, @off, rem);
+                    sub
+                };
+                let n = i32ToInt(c_quic_stream_write(s.streamHandle, chunk, intToI32(rem)));
+                if (n > 0) {
+                    let _ = drainOutgoingDatagrams(s.core);
+                    off <- @off + n
+                } else if (n == -2) {
+                    let _ = drainOutgoingDatagrams(s.core);
+                    sleepMs(2)
+                } else {
+                    err <- lastQuicErr("QUIC stream write failed");
+                    failed <- true
+                }
+            }
+        };
+        if (@failed) Err(@err) else Ok(())
+    }
+
+/// Write a `String` payload onto a QUIC stream.
+pub def quicStreamWrite(s: QuicStream, payload: String): Result Void String = {
+    let len = strLen(payload);
+    if (len <= 0) {
+        Ok(())
+    } else {
+        let off = cell 0;
+        let failed = cell false;
+        let err = cell "";
+        while (@off < len && !@failed) {
+            if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
+                err <- "QUIC stream closed";
+                failed <- true
+            } else {
+                let part = if (@off == 0) payload else strSlice(payload, @off, len);
+                let rem = strLen(part);
+                let n = i32ToInt(c_quic_stream_write_str(s.streamHandle, part, intToI32(rem)));
+                if (n > 0) {
+                    let _ = drainOutgoingDatagrams(s.core);
+                    off <- @off + n
+                } else if (n == -2) {
+                    let _ = drainOutgoingDatagrams(s.core);
+                    sleepMs(2)
+                } else {
+                    err <- lastQuicErr("QUIC stream write failed");
+                    failed <- true
+                }
+            }
+        };
+        if (@failed) Err(@err) else Ok(())
+    }
+}
+
+/// Half-close the write side of a QUIC stream (sends FIN while keeping the read side open).
+pub def quicStreamConclude(s: QuicStream): Result Void String =
+    if (atomicLoad(s.closed) != 0) {
+        Err("QUIC stream closed")
+    } else {
+        let rc = i32ToInt(c_quic_stream_conclude(s.streamHandle));
+        let _ = drainOutgoingDatagrams(s.core);
+        if (rc > 0) Ok(()) else Err(lastQuicErr("QUIC stream conclude failed"))
+    }
+
+/// Close and release the QUIC stream.
+pub def quicStreamClose(s: QuicStream): Void = {
+    if (atomicLoad(s.closed) == 0) {
+        atomicStore(s.closed, 1);
+        c_quic_stream_close(s.streamHandle);
+        let _ = drainOutgoingDatagrams(s.core);
+        ()
+    }
+}
+
+instance ByteStream QuicStream {
+    def streamReadPtr(s, buf, cap) = quicStreamReadPtr(s, buf, cap)
+    def streamPeekPtr(s, buf, cap) = quicStreamPeekPtr(s, buf, cap)
+    def streamReadExactPtr(s, buf, count) = quicStreamReadExactPtr(s, buf, count)
+    def streamWritePtr(s, buf, len) = quicStreamWritePtr(s, buf, len)
+    def streamWrite(s, payload) = quicStreamWrite(s, payload)
+    def streamClose(s) = quicStreamClose(s)
+}

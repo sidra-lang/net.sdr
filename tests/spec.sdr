@@ -9,6 +9,7 @@ use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener}
 use sys.time.{monotonicMs}
 use sys.io.eprintLn
 use sys.proc.exit
+use sys.ffi.{allocBytes, sliceToString}
 
 use net.ws.{
     WsText, wsAccept, wsConnect, wsSendText, wsSendTextMasked, wsRecv, wsClose,
@@ -25,8 +26,16 @@ use std.bytes.{
     bytesFromString, bytesToString
 }
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use net.stream.{ByteStream, streamReadPtr, streamPeekPtr, streamWrite}
 use net.udp.{
-    udpBind, udpLocalPort, udpIsCloseOnExec, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4
+    udpBind, udpBindReuse, udpBindDualStack, udpLocalPort, udpIsCloseOnExec, udpSendTo,
+    udpRecvTimeout, udpClose, udpPrimaryIpv4, udpPrimaryIpv6, parseIpv6, formatIpv6, isIpv6Addr
+}
+use net.quic.{
+    QuicServer, QuicConn, QuicStream, quicServerBind, quicServerLocalPort, quicServerFingerprint,
+    quicServerPunch, quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
+    quicConnAcceptStream, quicConnPeerFingerprint, quicConnIsClosed, quicConnClose,
+    quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
 }
 use net.dtls.{
     DtlsReady, DtlsFailed, dtlsRandomBytes, dtlsMaxAppPayload, dtlsCreateContext,
@@ -35,7 +44,7 @@ use net.dtls.{
     dtlsDrainChecked, dtlsPeerFingerprint
 }
 use net.ice.{
-    crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildBindingSuccessResponse,
+    crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse,
     stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
     stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
 }
@@ -1856,16 +1865,201 @@ def testWebRtcShutdownProgressAndStall(): Result Void String = {
     Ok(())
 }
 
+def assertEqStr(label: String, got: String, want: String): Result Void String =
+    if (got == want) Ok(()) else Err(label + ": got '" + got + "', expected '" + want + "'")
+
+def testUdpIpv6AndDualStack(): Result Void String = {
+    match parseIpv6("::1") {
+        None -> Err("parseIpv6(::1) failed"),
+        Some(raw1) -> {
+            assertEqStr("formatIpv6(::1)", formatIpv6(raw1), "::1")?;
+            Ok(())
+        },
+    }?;
+    match parseIpv6("2001:db8::1") {
+        None -> Err("parseIpv6(2001:db8::1) failed"),
+        Some(raw2) -> assertEqStr("formatIpv6(2001:db8::1)", formatIpv6(raw2), "2001:db8::1"),
+    }?;
+    match parseIpv6("::ffff:127.0.0.1") {
+        None -> Err("parseIpv6(::ffff:127.0.0.1) failed"),
+        Some(raw3) -> assertEqStr("formatIpv6(::ffff:127.0.0.1) unwraps IPv4", formatIpv6(raw3), "127.0.0.1"),
+    }?;
+    assertTrue("isIpv6Addr([::1])", isIpv6Addr("[::1]"))?;
+    assertTrue("isIpv6Addr(fe80::1%en0)", isIpv6Addr("fe80::1%en0"))?;
+    assertTrue("!isIpv6Addr(127.0.0.1)", !isIpv6Addr("127.0.0.1"))?;
+
+    let ds = udpBindDualStack(0)?;
+    let dsPort = udpLocalPort(ds);
+    assertTrue("dual-stack port > 0", dsPort > 0)?;
+
+    let v4 = udpBind("127.0.0.1", 0)?;
+    let _ = udpSendTo(v4, "127.0.0.1", dsPort, bytesFromString("from-v4"))?;
+    match udpRecvTimeout(ds, 128, 1000)? {
+        None -> { udpClose(v4); udpClose(ds); Err("dual-stack missed IPv4 packet") },
+        Some(dg) -> {
+            assertEqStr("dual-stack v4 payload", bytesToString(dg.payload), "from-v4")?;
+            assertEqStr("dual-stack v4 unwrapped ip", dg.ip, "127.0.0.1")?;
+            let _ = udpSendTo(ds, dg.ip, dg.port, bytesFromString("reply-v4"))?;
+            match udpRecvTimeout(v4, 128, 1000)? {
+                Some(r) -> assertEqStr("v4 got dual-stack reply", bytesToString(r.payload), "reply-v4")?,
+                None -> { udpClose(v4); udpClose(ds); Err("v4 missed dual-stack reply")? },
+            };
+            Ok(())
+        },
+    }?;
+    udpClose(v4);
+
+    match udpBind("::1", 0) {
+        Err(_) -> (), // host without IPv6 loopback
+        Ok(v6) -> {
+            let _ = udpSendTo(v6, "::1", dsPort, bytesFromString("from-v6"))?;
+            match udpRecvTimeout(ds, 128, 1000)? {
+                Some(dg) -> {
+                    assertEqStr("dual-stack v6 payload", bytesToString(dg.payload), "from-v6")?;
+                    assertEqStr("dual-stack v6 ip", dg.ip, "::1")?;
+                    Ok(())
+                },
+                None -> Err("dual-stack missed IPv6 packet"),
+            }?;
+            udpClose(v6)
+        },
+    };
+    udpClose(ds);
+
+    let r1 = udpBindReuse("127.0.0.1", 0, true, true)?;
+    let rPort = udpLocalPort(r1);
+    let r2 = udpBindReuse("127.0.0.1", rPort, true, true)?;
+    udpClose(r2);
+    udpClose(r1);
+    let _ = udpPrimaryIpv6();
+
+    printLn("  [PASS] net.udp: IPv6 parse/format, dual-stack IPv4+IPv6 single-socket & SO_REUSEPORT");
+    Ok(())
+}
+
+def (ByteStream s) => byteStreamRoundTripPeek(st: s, req: String): Result String String = {
+    streamWrite(st, req)?;
+    let pbuf = allocBytes(4);
+    let pn = streamPeekPtr(st, pbuf, 4)?;
+    assertTrue("ByteStream peek > 0", pn > 0)?;
+    let rbuf = allocBytes(256);
+    let rn = streamReadPtr(st, rbuf, 256)?;
+    assertTrue("ByteStream read >= peek", rn >= pn)?;
+    Ok(sliceToString(rbuf, rn))
+}
+
+def testQuicStunDemuxAndMultiStream(): Result Void String = {
+    let srv = quicServerBind("::", 0, "loom-quic/1")?;
+    let port = quicServerLocalPort(srv);
+    let fp = quicServerFingerprint(srv);
+    assertTrue("QUIC server port > 0", port > 0)?;
+    assertTrue("QUIC server SHA-256 fingerprint formatted", strLen(fp) == 95)?;
+
+    // 1. Wrong fingerprint must be rejected (using a dedicated server so accept queue stays clean)!
+    let badSrv = quicServerBind("127.0.0.1", 0, "loom-quic/1")?;
+    let badPort = quicServerLocalPort(badSrv);
+    let badFp = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00";
+    let badRes = quicConnect("127.0.0.1", badPort, "loom-quic/1", badFp, 2000);
+    quicServerClose(badSrv);
+    match badRes {
+        Ok(badConn) -> { quicConnClose(badConn); quicServerClose(srv); Err("mismatched QUIC fingerprint should fail") },
+        Err(_) -> Ok(()),
+    }?;
+
+    // 2. Live server acceptor loop (handles 2 streams concurrently)
+    let srvTask = spawn(() -> {
+        match quicServerAcceptConn(srv, 4000) {
+            Err(e) -> Err(e),
+            Ok(None) -> Err("server accept conn timed out"),
+            Ok(Some(conn)) -> {
+                match quicConnAcceptStream(conn, 4000) {
+                    Ok(Some(s1)) -> {
+                        let req1 = quicStreamRead(s1, 256)?;
+                        if (req1 != "SSE-OPEN") {
+                            quicStreamClose(s1); quicConnClose(conn); Err("unexpected s1 req: " + req1)
+                        } else {
+                            quicStreamWrite(s1, "event:1\n\n")?;
+                            match quicConnAcceptStream(conn, 4000) {
+                                Ok(Some(s2)) -> {
+                                    let req2 = quicStreamRead(s2, 256)?;
+                                    quicStreamWrite(s2, "RESP:" + req2)?;
+                                    quicStreamConclude(s2)?;
+                                    quicStreamClose(s2);
+                                    // Stream 1 still alive after Stream 2 concluded!
+                                    quicStreamWrite(s1, "event:2\n\n")?;
+                                    quicStreamConclude(s1)?;
+                                    quicStreamClose(s1);
+                                    quicConnClose(conn);
+                                    Ok(())
+                                },
+                                _ -> { quicStreamClose(s1); quicConnClose(conn); Err("server missed stream 2") },
+                            }
+                        }
+                    },
+                    _ -> { quicConnClose(conn); Err("server missed stream 1") },
+                }
+            },
+        }
+    });
+
+    // 3. Connect client with exact SHA-256 fingerprint pinning
+    let conn = quicConnect("127.0.0.1", port, "loom-quic/1", fp, 4000)?;
+    match quicConnPeerFingerprint(conn) {
+        Some(gotFp) -> assertEqStr("client peer fp matches server", gotFp, fp)?,
+        None -> { quicConnClose(conn); quicServerClose(srv); Err("missing peer fp")? },
+    };
+
+    // 4. Send a STUN Binding Request to the LIVE QUIC server socket (RFC 9443 demux!)
+    let stunProbe = udpBind("127.0.0.1", 0)?;
+    let probePort = udpLocalPort(stunProbe);
+    let txId = stunRandomTxId()?;
+    let _ = udpSendTo(stunProbe, "127.0.0.1", port, stunBuildDiscoveryRequest(txId))?;
+    match udpRecvTimeout(stunProbe, 512, 1500)? {
+        None -> { udpClose(stunProbe); quicConnClose(conn); quicServerClose(srv); Err("QUIC server did not demux/answer STUN request") },
+        Some(dg) -> match stunParsePacket(dg.payload) {
+            Some(pkt) if (pkt.msgType == 257 && pkt.mappedPort == probePort) -> Ok(()),
+            _ -> Err("invalid STUN response from live QUIC socket"),
+        },
+    }?;
+    udpClose(stunProbe);
+
+    // 5. Open Stream 1 (SSE) and Stream 2 (REST over ByteStream) concurrently
+    let c1 = quicConnOpenStream(conn)?;
+    quicStreamWrite(c1, "SSE-OPEN")?;
+    let ev1 = quicStreamRead(c1, 128)?;
+    assertEqStr("QUIC stream1 event1", ev1, "event:1\n\n")?;
+
+    let c2 = quicConnOpenStream(conn)?;
+    let r2 = byteStreamRoundTripPeek(c2, "PING-QUIC")?;
+    assertEqStr("QUIC stream2 ByteStream peek+read", r2, "RESP:PING-QUIC")?;
+    quicStreamClose(c2);
+
+    let ev2 = quicStreamRead(c1, 128)?;
+    assertEqStr("QUIC stream1 event2 after stream2 closed", ev2, "event:2\n\n")?;
+    let eof = quicStreamRead(c1, 128)?;
+    assertEqStr("QUIC stream1 clean FIN EOF", eof, "")?;
+    quicStreamClose(c1);
+    quicConnClose(conn);
+    await(srvTask)?;
+
+    let _ = quicServerPunch(srv, "127.0.0.1", 9, 1);
+    quicServerClose(srv);
+    printLn("  [PASS] net.quic: 1-RTT QUIC + SHA-256 pinning + RFC 9443 STUN demux + concurrent ByteStream");
+    Ok(())
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
     testUdpLoopback()?;
+    testUdpIpv6AndDualStack()?;
     testIceAndSdpStrictness()?;
     testSctpProtocolAndSecurity()?;
     testDtlsHandshakeAndWebRtcLifecycle()?;
     testLiveWebRtcLoopback()?;
     testWebRtcRemoteShutdownDrain()?;
     testWebRtcShutdownProgressAndStall()?;
+    testQuicStunDemuxAndMultiStream()?;
     testLiveHttps()?;
     Ok(())
 }

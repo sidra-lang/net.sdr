@@ -12,6 +12,7 @@ use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
 use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.rand.{fromEntropy, nextInt}
+use sys.env.{hostOs}
 use sys.fs.{fileExists, readFile}
 use sys.time.{monotonicMs}
 use sys.ffi.{
@@ -20,6 +21,7 @@ use sys.ffi.{
 }
 
 extern "socket" def c_socket(domain: Int32, sockType: Int32, proto: Int32): Int32
+extern "setsockopt" def c_setsockopt(fd: Int32, level: Int32, optname: Int32, optval: Ptr, optlen: Int32): Int32
 extern "bind" def c_bind(fd: Int32, addr: Ptr, addrLen: Int32): Int32
 extern "getsockname" def c_getsockname(fd: Int32, addr: Ptr, addrLenPtr: Ptr): Int32
 extern "sendto" def c_sendto(fd: Int32, buf: ScopedPtr, len: Int, flags: Int32, addr: Ptr, addrLen: Int32): Int
@@ -39,6 +41,7 @@ extern ptr def c_call_errno_ptr(fp: Ptr): Ptr
 
 pub opaque data UdpSocket {
     fdBox: MVar Int,
+    isV6: Bool,
 }
 
 pub data UdpDatagram {
@@ -49,7 +52,21 @@ pub data UdpDatagram {
 }
 
 def isDarwin(): Bool =
-    fileExists("/System/Library/CoreServices/SystemVersion.plist")
+    hostOs() == "macos" || hostOs() == "ios"
+
+def afInet6(): Int = if (isDarwin()) 30 else 10
+def solSocket(): Int = if (isDarwin()) 65535 else 1
+def soReuseAddr(): Int = if (isDarwin()) 4 else 2
+def soReusePort(): Int = if (isDarwin()) 512 else 15
+def ipprotoIpv6(): Int = 41
+def ipv6V6Only(): Int = if (isDarwin()) 27 else 26
+
+def setSockOptInt(fd: Int, level: Int, opt: Int, val: Int): Result Void String = {
+    let p = allocBytes(4);
+    writeI32Le(p, 0, val);
+    let rc = i32ToInt(c_setsockopt(intToI32(fd), intToI32(level), intToI32(opt), p, intToI32(4)));
+    if (rc == 0) Ok(()) else Err("setsockopt(" + intToStr(level) + "," + intToStr(opt) + ") failed")
+}
 
 def resolveErrnoPtr(): Option Ptr = {
     let sym = if (isDarwin()) "__error" else "__errno_location";
@@ -87,6 +104,297 @@ pub def parseIpv4Quad(ip: String): Option (Int, Int, Int, Int) = {
 
 pub def formatIpv4Quad(a: Int, b: Int, c: Int, d: Int): String =
     intToStr(a & 255) + "." + intToStr(b & 255) + "." + intToStr(c & 255) + "." + intToStr(d & 255)
+
+def hexVal(c: Int): Int =
+    if (c >= 48 && c <= 57) c - 48
+    else if (c >= 97 && c <= 102) c - 87
+    else if (c >= 65 && c <= 70) c - 55
+    else -1
+
+def parseHexU16(s: String): Option Int = {
+    let n = strLen(s);
+    if (n == 0 || n > 4) None
+    else {
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < n && @ok) {
+            let v = hexVal(strByteAt(s, @i) & 255);
+            if (v < 0) ok <- false
+            else acc <- (@acc << 4) | v;
+            i <- @i + 1
+        };
+        if (@ok) Some(@acc) else None
+    }
+}
+
+def hexDigitChar(n: Int): Int = {
+    let d = n & 15;
+    if (d < 10) 48 + d else 87 + d
+}
+
+def pushHexU16(b: Bytes, v: Int): Void = {
+    let x = v & 65535;
+    if (x == 0) {
+        bytesPushByte(b, 48)
+    } else {
+        let started = cell false;
+        let shift = cell 12;
+        while (@shift >= 0) {
+            let nib = (x >> @shift) & 15;
+            if (@started || nib != 0 || @shift == 0) {
+                bytesPushByte(b, hexDigitChar(nib));
+                started <- true
+            };
+            shift <- @shift - 4
+        }
+    }
+}
+
+def stripIpv6Decorators(raw: String): String = {
+    let s0 = strTrim(raw);
+    let n0 = strLen(s0);
+    let s1 = if (n0 >= 2 && (strByteAt(s0, 0) & 255) == 91 && (strByteAt(s0, n0 - 1) & 255) == 93)
+        strSlice(s0, 1, n0 - 1)
+    else s0;
+    let n1 = strLen(s1);
+    let i = cell 0;
+    let pct = cell -1;
+    while (@i < n1 && @pct < 0) {
+        if ((strByteAt(s1, @i) & 255) == 37) pct <- @i;
+        i <- @i + 1
+    };
+    if (@pct >= 0) strSlice(s1, 0, @pct) else s1
+}
+
+def parseIpv6Side(side: String): Option (Vec Int) = {
+    let out: Vec Int = vecNew();
+    if (strLen(side) == 0) {
+        Some(out)
+    } else {
+        let parts = strSplitChar(side, ':');
+        let cur = cell parts;
+        let ok = cell true;
+        while (@ok && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(tok, rest) -> {
+                    cur <- rest;
+                    if (match rest { Nil -> true, _ -> false } && match parseIpv4Quad(tok) { Some(_) -> true, None -> false }) {
+                        match parseIpv4Quad(tok) {
+                            Some((a, b, c, d)) -> {
+                                vecPush(out, ((a & 255) << 8) | (b & 255));
+                                vecPush(out, ((c & 255) << 8) | (d & 255))
+                            },
+                            None -> ok <- false,
+                        }
+                    } else {
+                        match parseHexU16(tok) {
+                            Some(g) -> vecPush(out, g),
+                            None -> ok <- false,
+                        }
+                    }
+                },
+            }
+        };
+        if (@ok) Some(out) else None
+    }
+}
+
+/// Parse an IPv6 literal (supports `::`, IPv4-mapped `::ffff:a.b.c.d`, `[...]`, and `%zone`) into 16 network-order bytes.
+pub def parseIpv6(ip: String): Option Bytes = {
+    let s = stripIpv6Decorators(ip);
+    let n = strLen(s);
+    if (n < 2) {
+        None
+    } else {
+        let dblPos = cell -1;
+        let dblCount = cell 0;
+        let i = cell 0;
+        while (@i + 1 < n) {
+            if ((strByteAt(s, @i) & 255) == 58 && (strByteAt(s, @i + 1) & 255) == 58) {
+                if (@dblPos < 0) dblPos <- @i;
+                dblCount <- @dblCount + 1;
+                i <- @i + 2
+            } else {
+                i <- @i + 1
+            }
+        };
+        if (@dblCount > 1) {
+            None
+        } else if (@dblPos < 0) {
+            match parseIpv6Side(s) {
+                Some(groups) if (vecLen(groups) == 8) -> {
+                    let b = bytesNew();
+                    let k = cell 0;
+                    while (@k < 8) {
+                        let g = vecGetOr(groups, @k, 0);
+                        bytesPushByte(b, (g >> 8) & 255);
+                        bytesPushByte(b, g & 255);
+                        k <- @k + 1
+                    };
+                    Some(b)
+                },
+                _ -> None,
+            }
+        } else {
+            let lhs = strSlice(s, 0, @dblPos);
+            let rhs = strSlice(s, @dblPos + 2, n);
+            match (parseIpv6Side(lhs), parseIpv6Side(rhs)) {
+                (Some(lg), Some(rg)) -> {
+                    let total = vecLen(lg) + vecLen(rg);
+                    if (total > 7) {
+                        None
+                    } else {
+                        let b = bytesNew();
+                        let li = cell 0;
+                        while (@li < vecLen(lg)) {
+                            let g = vecGetOr(lg, @li, 0);
+                            bytesPushByte(b, (g >> 8) & 255);
+                            bytesPushByte(b, g & 255);
+                            li <- @li + 1
+                        };
+                        let zeros = 8 - total;
+                        let zi = cell 0;
+                        while (@zi < zeros) {
+                            bytesPushByte(b, 0);
+                            bytesPushByte(b, 0);
+                            zi <- @zi + 1
+                        };
+                        let ri = cell 0;
+                        while (@ri < vecLen(rg)) {
+                            let g = vecGetOr(rg, @ri, 0);
+                            bytesPushByte(b, (g >> 8) & 255);
+                            bytesPushByte(b, g & 255);
+                            ri <- @ri + 1
+                        };
+                        Some(b)
+                    }
+                },
+                _ -> None,
+            }
+        }
+    }
+}
+
+/// Return `true` if `ip` parses as a valid IPv6 literal.
+pub def isIpv6Addr(ip: String): Bool = match parseIpv6(ip) {
+    Some(_) -> true,
+    None -> false,
+}
+
+def isIpv4MappedBytes(raw: Bytes): Bool =
+    bytesLen(raw) == 16
+    && bytesGet(raw, 0) == 0 && bytesGet(raw, 1) == 0
+    && bytesGet(raw, 2) == 0 && bytesGet(raw, 3) == 0
+    && bytesGet(raw, 4) == 0 && bytesGet(raw, 5) == 0
+    && bytesGet(raw, 6) == 0 && bytesGet(raw, 7) == 0
+    && bytesGet(raw, 8) == 0 && bytesGet(raw, 9) == 0
+    && bytesGet(raw, 10) == 255 && bytesGet(raw, 11) == 255
+
+/// Format 16 network-order bytes into a canonical IPv6 string (unwrapping `::ffff:a.b.c.d` to IPv4).
+pub def formatIpv6(raw: Bytes): String =
+    if (bytesLen(raw) != 16) {
+        "::"
+    } else if (isIpv4MappedBytes(raw)) {
+        formatIpv4Quad(bytesGet(raw, 12), bytesGet(raw, 13), bytesGet(raw, 14), bytesGet(raw, 15))
+    } else {
+        let g: Vec Int = vecNew();
+        let i = cell 0;
+        while (@i < 8) {
+            let hi = bytesGet(raw, @i * 2) & 255;
+            let lo = bytesGet(raw, @i * 2 + 1) & 255;
+            vecPush(g, (hi << 8) | lo);
+            i <- @i + 1
+        };
+        let bestStart = cell -1;
+        let bestLen = cell 0;
+        let curStart = cell -1;
+        let curLen = cell 0;
+        let j = cell 0;
+        while (@j < 8) {
+            if (vecGetOr(g, @j, 1) == 0) {
+                if (@curStart < 0) curStart <- @j;
+                curLen <- @curLen + 1;
+                if (@curLen > @bestLen) { bestStart <- @curStart; bestLen <- @curLen }
+            } else {
+                curStart <- -1;
+                curLen <- 0
+            };
+            j <- @j + 1
+        };
+        let useComp = @bestLen >= 2;
+        let out = bytesNew();
+        let k = cell 0;
+        while (@k < 8) {
+            if (useComp && @k == @bestStart) {
+                bytesPushByte(out, 58);
+                bytesPushByte(out, 58);
+                k <- @k + @bestLen
+            } else {
+                if (@k > 0 && !(useComp && @k == @bestStart + @bestLen)) {
+                    bytesPushByte(out, 58)
+                };
+                pushHexU16(out, vecGetOr(g, @k, 0));
+                k <- @k + 1
+            }
+        };
+        bytesToString(out)
+    }
+
+def fillSockaddrIn6(sa: Ptr, addr16: Bytes, port: Int): Void = {
+    let i = cell 0;
+    while (@i < 28) {
+        setByte(sa, @i, 0);
+        i <- @i + 1
+    };
+    if (isDarwin()) {
+        setByte(sa, 0, 28);
+        setByte(sa, 1, 30)
+    } else {
+        setByte(sa, 0, 10);
+        setByte(sa, 1, 0)
+    };
+    setByte(sa, 2, (port >> 8) & 255);
+    setByte(sa, 3, port & 255);
+    let k = cell 0;
+    while (@k < 16) {
+        setByte(sa, 8 + @k, bytesGet(addr16, @k) & 255);
+        k <- @k + 1
+    }
+}
+
+def fillSockaddrIn6MappedV4(sa: Ptr, a: Int, b: Int, c: Int, d: Int, port: Int): Void = {
+    let raw = bytesNew();
+    let i = cell 0;
+    while (@i < 10) { bytesPushByte(raw, 0); i <- @i + 1 };
+    bytesPushByte(raw, 255);
+    bytesPushByte(raw, 255);
+    bytesPushByte(raw, a & 255);
+    bytesPushByte(raw, b & 255);
+    bytesPushByte(raw, c & 255);
+    bytesPushByte(raw, d & 255);
+    fillSockaddrIn6(sa, raw, port)
+}
+
+def readSockaddrIn6(sa: Ptr): (String, Int) = {
+    let pHi = byteAt(sa, 2) & 255;
+    let pLo = byteAt(sa, 3) & 255;
+    let port = (pHi << 8) | pLo;
+    let raw = bytesNew();
+    let i = cell 0;
+    while (@i < 16) {
+        bytesPushByte(raw, byteAt(sa, 8 + @i) & 255);
+        i <- @i + 1
+    };
+    (formatIpv6(raw), port)
+}
+
+def readSockaddrAny(sa: Ptr): (String, Int) = {
+    let fam = if (isDarwin()) (byteAt(sa, 1) & 255) else ((byteAt(sa, 0) & 255) | ((byteAt(sa, 1) & 255) << 8));
+    if (fam == afInet6()) readSockaddrIn6(sa)
+    else readSockaddrIn(sa)
+}
 
 def fillSockaddrIn(sa: Ptr, a: Int, b: Int, c: Int, d: Int, port: Int): Void = {
     let i = cell 0;
@@ -162,15 +470,13 @@ pub def udpIsCloseOnExec(sock: UdpSocket): Result Bool String = {
     res
 }
 
-/// Bind an IPv4 UDP socket on `host:port` (`port` in `0..65535`, `0` picks an ephemeral port).
-pub def udpBind(host: String, port: Int): Result UdpSocket String =
+/// Bind an IPv4 or IPv6 UDP socket on `host:port` with optional `SO_REUSEADDR` / `SO_REUSEPORT`.
+pub def udpBindReuse(host: String, port: Int, reuseAddr: Bool, reusePort: Bool): Result UdpSocket String =
     if (port < 0 || port > 65535) {
         Err("invalid UDP bind port (must be 0..65535): " + intToStr(port))
     } else {
         match parseIpv4Quad(host) {
-            None -> Err("invalid IPv4 bind host: " + host),
             Some((a, b, c, d)) -> {
-                // Linux supports atomic SOCK_DGRAM (2) | SOCK_CLOEXEC (0x80000 = 524288) = 524290.
                 let sockType = if (isDarwin()) 2 else 524290;
                 let fd32 = c_socket(intToI32(2), intToI32(sockType), intToI32(0));
                 let fd = i32ToInt(fd32);
@@ -179,11 +485,10 @@ pub def udpBind(host: String, port: Int): Result UdpSocket String =
                 } else {
                     let cloRes = if (isDarwin()) setCloexecDarwin(fd) else Ok(());
                     match cloRes {
-                        Err(e) -> {
-                            let _ = c_close(fd32);
-                            Err(e)
-                        },
+                        Err(e) -> { let _ = c_close(fd32); Err(e) },
                         Ok(()) -> {
+                            if (reuseAddr) { let _ = setSockOptInt(fd, solSocket(), soReuseAddr(), 1); () };
+                            if (reusePort) { let _ = setSockOptInt(fd, solSocket(), soReusePort(), 1); () };
                             let sa = allocBytes(16);
                             fillSockaddrIn(sa, a, b, c, d, port);
                             let rc = i32ToInt(c_bind(fd32, sa, intToI32(16)));
@@ -191,13 +496,58 @@ pub def udpBind(host: String, port: Int): Result UdpSocket String =
                                 let _ = c_close(fd32);
                                 Err("bind(" + host + ":" + intToStr(port) + ") failed")
                             } else {
-                                Ok(UdpSocket { fdBox: mvarNew(fd) })
+                                Ok(UdpSocket { fdBox: mvarNew(fd), isV6: false })
                             }
                         },
                     }
                 }
             },
+            None -> match parseIpv6(host) {
+                Some(addr16) -> {
+                    let sockType = if (isDarwin()) 2 else 524290;
+                    let fd32 = c_socket(intToI32(afInet6()), intToI32(sockType), intToI32(0));
+                    let fd = i32ToInt(fd32);
+                    if (fd < 0) {
+                        Err("socket(AF_INET6, SOCK_DGRAM) failed")
+                    } else {
+                        let cloRes = if (isDarwin()) setCloexecDarwin(fd) else Ok(());
+                        match cloRes {
+                            Err(e) -> { let _ = c_close(fd32); Err(e) },
+                            Ok(()) -> {
+                                if (reuseAddr) { let _ = setSockOptInt(fd, solSocket(), soReuseAddr(), 1); () };
+                                if (reusePort) { let _ = setSockOptInt(fd, solSocket(), soReusePort(), 1); () };
+                                if (stripIpv6Decorators(host) == "::") {
+                                    let _ = setSockOptInt(fd, ipprotoIpv6(), ipv6V6Only(), 0);
+                                    ()
+                                };
+                                let sa = allocBytes(28);
+                                fillSockaddrIn6(sa, addr16, port);
+                                let rc = i32ToInt(c_bind(fd32, sa, intToI32(28)));
+                                if (rc != 0) {
+                                    let _ = c_close(fd32);
+                                    Err("bind([" + host + "]:" + intToStr(port) + ") failed")
+                                } else {
+                                    Ok(UdpSocket { fdBox: mvarNew(fd), isV6: true })
+                                }
+                            },
+                        }
+                    }
+                },
+                None -> Err("invalid IPv4/IPv6 bind host: " + host),
+            },
         }
+    }
+
+/// Bind an IPv4 or IPv6 UDP socket on `host:port` (`port` in `0..65535`, `0` picks an ephemeral port).
+pub def udpBind(host: String, port: Int): Result UdpSocket String =
+    udpBindReuse(host, port, false, false)
+
+/// Bind a dual-stack IPv6+IPv4 UDP socket (`[::]:port` with `IPV6_V6ONLY = 0` and `SO_REUSEADDR = 1`).
+/// Falls back to IPv4 `0.0.0.0:port` if the host disables IPv6.
+pub def udpBindDualStack(port: Int): Result UdpSocket String =
+    match udpBindReuse("::", port, true, false) {
+        Ok(s) -> Ok(s),
+        Err(_) -> udpBindReuse("0.0.0.0", port, true, false),
     }
 
 pub def udpLocalPort(sock: UdpSocket): Int = {
@@ -205,13 +555,13 @@ pub def udpLocalPort(sock: UdpSocket): Int = {
     let port = if (fd < 0) {
         -1
     } else {
-        let sa = allocBytes(16);
+        let sa = allocBytes(32);
         let lenPtr = allocBytes(4);
-        writeI32Le(lenPtr, 0, 16);
+        writeI32Le(lenPtr, 0, 32);
         let rc = i32ToInt(c_getsockname(intToI32(fd), sa, lenPtr));
         if (rc != 0) -1
         else {
-            let (_, p) = readSockaddrIn(sa);
+            let (_, p) = readSockaddrAny(sa);
             p
         }
     };
@@ -229,27 +579,52 @@ pub def udpClose(sock: UdpSocket): Void = {
     mvarPut(sock.fdBox, -1)
 }
 
-/// Send a UDP datagram (including valid zero-byte datagrams) to `ip:port`.
+/// Send a UDP datagram (including valid zero-byte datagrams) to IPv4 or IPv6 `ip:port`.
 pub def udpSendTo(sock: UdpSocket, ip: String, port: Int, payload: Bytes): Result Int String =
     if (port <= 0 || port > 65535) {
         Err("invalid UDP destination port: " + intToStr(port))
     } else {
-        match parseIpv4Quad(ip) {
-            None -> Err("invalid IPv4 destination: " + ip),
-            Some((a, b, c, d)) -> {
+        let saRes: Result (Ptr, Int) String =
+            if (sock.isV6) {
+                match parseIpv4Quad(ip) {
+                    Some((a, b, c, d)) -> {
+                        let sa = allocBytes(28);
+                        fillSockaddrIn6MappedV4(sa, a, b, c, d, port);
+                        Ok((sa, 28))
+                    },
+                    None -> match parseIpv6(ip) {
+                        Some(addr16) -> {
+                            let sa = allocBytes(28);
+                            fillSockaddrIn6(sa, addr16, port);
+                            Ok((sa, 28))
+                        },
+                        None -> Err("invalid IPv4/IPv6 destination: " + ip),
+                    },
+                }
+            } else {
+                match parseIpv4Quad(ip) {
+                    Some((a, b, c, d)) -> {
+                        let sa = allocBytes(16);
+                        fillSockaddrIn(sa, a, b, c, d, port);
+                        Ok((sa, 16))
+                    },
+                    None -> Err("invalid IPv4 destination: " + ip),
+                }
+            };
+        match saRes {
+            Err(e) -> Err(e),
+            Ok((sa, saLen)) -> {
                 let fd = mvarTake(sock.fdBox);
                 let res = if (fd < 0) {
                     Err("udp socket closed")
                 } else {
-                    let sa = allocBytes(16);
-                    fillSockaddrIn(sa, a, b, c, d, port);
                     let plen = bytesLen(payload);
                     let n = if (plen == 0) {
                         let dummy = allocBytes(1);
-                        c_sendto_ptr(intToI32(fd), dummy, 0, intToI32(0), sa, intToI32(16))
+                        c_sendto_ptr(intToI32(fd), dummy, 0, intToI32(0), sa, intToI32(saLen))
                     } else {
                         bytesWithPtr(payload, (p, len) ->
-                            c_sendto(intToI32(fd), p, len, intToI32(0), sa, intToI32(16))
+                            c_sendto(intToI32(fd), p, len, intToI32(0), sa, intToI32(saLen))
                         )
                     };
                     if (n < 0) Err("sendto failed to " + ip + ":" + intToStr(port))
@@ -310,9 +685,9 @@ pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (
                     } else {
                         let allocCap = maxBytes + 1;
                         let buf = allocBytes(allocCap);
-                        let sa = allocBytes(16);
+                        let sa = allocBytes(32);
                         let slen = allocBytes(4);
-                        writeI32Le(slen, 0, 16);
+                        writeI32Le(slen, 0, 32);
                         let n = c_recvfrom(intToI32(fd), buf, allocCap, intToI32(0), sa, slen);
                         if (n < 0) {
                             if (readErrnoPtr(errnoPtr) == 4 && monotonicMs() < deadline) {
@@ -326,7 +701,7 @@ pub def udpRecvTimeout(sock: UdpSocket, maxBytes: Int, timeoutMs: Int): Result (
                             let keep = if (trunc) maxBytes else n;
                             let out = bytesNew();
                             if (keep > 0) bytesPushPtr(out, buf, keep);
-                            let (ip, port) = readSockaddrIn(sa);
+                            let (ip, port) = readSockaddrAny(sa);
                             outRes <- Ok(Some(UdpDatagram { payload: out, ip: ip, port: port, truncated: trunc }));
                             done <- true
                         }
@@ -386,6 +761,64 @@ pub def udpPrimaryIpv4(): String = {
                 };
                 c_freeifaddrs(head);
                 if (strLen(@found) > 0) @found else "127.0.0.1"
+            },
+        }
+    }
+}
+
+def isUsableGlobalIpv6(raw: Bytes): Bool = {
+    if (bytesLen(raw) != 16) false
+    else {
+        let b0 = bytesGet(raw, 0) & 255;
+        // Global unicast 2000::/3 (first byte 0x20..0x3f)
+        b0 >= 32 && b0 <= 63
+    }
+}
+
+/// Discover the primary global unicast IPv6 address via `getifaddrs` (returns `""` if unavailable).
+pub def udpPrimaryIpv6(): String = {
+    let headSlot = allocBytes(8);
+    writeI64Le(headSlot, 0, 0);
+    if (i32ToInt(c_getifaddrs(headSlot)) != 0) {
+        ""
+    } else {
+        match ptrFromInt(readI64Le(headSlot, 0)) {
+            None -> "",
+            Some(head) -> {
+                let darwin = isDarwin();
+                let v6fam = afInet6();
+                let found = cell "";
+                let cur = cell Some(head);
+                while (strLen(@found) == 0 && match @cur { Some(_) -> true, None -> false }) {
+                    match @cur {
+                        None -> (),
+                        Some(ifa) -> {
+                            let nextAddr = readI64Le(ifa, 0);
+                            let saAddr = readI64Le(ifa, 24);
+                            match ptrFromInt(saAddr) {
+                                None -> (),
+                                Some(sa) -> {
+                                    let isV6 = if (darwin) (byteAt(sa, 1) & 255) == v6fam
+                                        else ((byteAt(sa, 0) & 255) == v6fam && (byteAt(sa, 1) & 255) == 0);
+                                    if (isV6) {
+                                        let raw = bytesNew();
+                                        let k = cell 0;
+                                        while (@k < 16) {
+                                            bytesPushByte(raw, byteAt(sa, 8 + @k) & 255);
+                                            k <- @k + 1
+                                        };
+                                        if (isUsableGlobalIpv6(raw)) {
+                                            found <- formatIpv6(raw)
+                                        }
+                                    }
+                                },
+                            };
+                            cur <- ptrFromInt(nextAddr)
+                        },
+                    }
+                };
+                c_freeifaddrs(head);
+                @found
             },
         }
     }

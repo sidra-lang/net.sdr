@@ -18,11 +18,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, OpenSSL 3 & Z3 (Linux)
+      - name: Install Clang, Build Tools & Z3 (Linux)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils pkg-config libssl-dev ca-certificates z3
+          sudo apt-get install -y clang xz-utils pkg-config ca-certificates z3 perl make
+
+      - name: Cache OpenSSL 3.6.2 (with QUIC server/client support)
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/openssl-3.6.2
+          key: openssl-3.6.2-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build OpenSSL 3.6.2 (on cache miss)
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          SRC="$(mktemp -d)"
+          curl -fL --retry 3 -o "$SRC/openssl.tar.gz" \
+            "https://github.com/openssl/openssl/releases/download/openssl-3.6.2/openssl-3.6.2.tar.gz"
+          tar -xzf "$SRC/openssl.tar.gz" -C "$SRC" --strip-components=1
+          (
+            cd "$SRC"
+            ./Configure linux-x86_64 \
+              --prefix="$HOME/.local/openssl-3.6.2" \
+              --libdir=lib \
+              no-docs no-tests no-apps \
+              -Wl,-rpath,"$HOME/.local/openssl-3.6.2/lib"
+            make -j"$(nproc)" build_libs
+            make install_dev
+          )
+          rm -rf "$SRC"
+
+      - name: Configure OpenSSL 3.6.2 pkg-config & runtime path
+        run: |
+          echo "PKG_CONFIG_PATH=$HOME/.local/openssl-3.6.2/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/.local/openssl-3.6.2/lib" >> "$GITHUB_ENV"
 
       - name: Resolve Sidra compiler commit
         id: sidra-rev
@@ -65,4 +96,6 @@ jobs:
           sidra doc net.ws >/dev/null
           sidra doc net.wss >/dev/null
           sidra doc net.http >/dev/null
+          sidra doc net.udp >/dev/null
+          sidra doc net.quic >/dev/null
           sidra test
