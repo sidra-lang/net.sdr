@@ -9,7 +9,7 @@ use std.bytes.{
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
 use sys.time.{monotonicMs}
-use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv6, formatIpv6, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4}
+use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv6, formatIpv6, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4, udpResolveIpv6}
 use net.dtls.{dtlsRandomBytes}
 
 // ---------------------------------------------------------------------------
@@ -990,7 +990,11 @@ def appendAnswerCandidates(
                             formatIpv6(raw) + " " + intToStr(hostPort) + " typ host" + crlf);
                         i <- @i + 1
                     },
-                    None -> (),
+                    None -> if (ip != hostIp && match parseIpv4Quad(ip) { Some(_) -> true, _ -> false }) {
+                        bytesPushStr(b, "a=candidate:" + intToStr(@i) + " 1 udp 2122259967 " +
+                            ip + " " + intToStr(hostPort) + " typ host" + crlf);
+                        i <- @i + 1
+                    },
                 }
             }
         },
@@ -1003,7 +1007,7 @@ def appendAnswerCandidates(
                 bytesPushStr(
                     b,
                     "a=candidate:3 1 udp 1686052607 " + pubIp + " " + intToStr(pubPort)
-                        + " typ srflx raddr " + hostIp + " rport " + intToStr(hostPort) + crlf
+                        + " typ srflx raddr " + (match parseIpv6(pubIp) { Some(_) -> "::", None -> hostIp }) + " rport " + intToStr(hostPort) + crlf
                 )
             },
         None -> (),
@@ -1112,13 +1116,30 @@ pub def buildWebRtcAnswerWithHosts(
     Ok(bytesToString(b))
 }
 
-def parseStunHostPort(raw: String): Option (String, Int) = {
+pub def resolveStunHost(host: String, budget: Int): Result String String =
+    match parseIpv6(host) {
+        Some(raw) -> Ok(formatIpv6(raw)),
+        None -> match udpResolveIpv4(host, budget / 2 + 1) {
+            Ok(ip) -> Ok(ip), Err(_) -> udpResolveIpv6(host, budget / 2 + 1),
+        },
+    }
+
+pub def parseStunHostPort(raw: String): Option (String, Int) = {
     let trimmed = strTrim(raw);
     let rest = match stripPrefix(trimmed, "stun:") {
         Some(r) -> r,
         None -> trimmed,
     };
-    match strIndexOfByte(rest, 58, 0) {
+    if (strStartsWith(rest, "[")) {
+        let end = strIndexOfByte(rest, 93, 1)?;
+        let raw = parseIpv6(strSlice(rest, 1, end))?;
+        let host = formatIpv6(raw);
+        if (end + 1 == strLen(rest)) Some((host, 3478))
+        else if (strByteAt(rest, end + 1) != 58) None
+        else match parseInt(strSlice(rest, end + 2, strLen(rest))) {
+            Ok(p) if (p > 0 && p <= 65535) -> Some((host, p)), _ -> None,
+        }
+    } else match strIndexOfByte(rest, 58, 0) {
         None -> if (strLen(rest) > 0) Some((rest, 3478)) else None,
         Some(colon) if (colon <= 0) -> None,
         Some(colon) -> {
@@ -1126,7 +1147,7 @@ def parseStunHostPort(raw: String): Option (String, Int) = {
             let pstr = strSlice(rest, colon + 1, strLen(rest));
             match parseInt(pstr) {
                 Ok(p) if (p > 0 && p <= 65535) -> Some((host, p)),
-                _ -> Some((host, 3478)),
+                _ -> None,
             }
         },
     }
@@ -1144,7 +1165,7 @@ def endpointInList(eps: Vec (String, Int), ip: String, port: Int): Bool = {
     @found
 }
 
-/// Gather a server-reflexive (`srflx`) public IPv4:port via validated STUN responses under a single shared deadline.
+/// Gather a server-reflexive (`srflx`) public IP:port via validated STUN responses under a single shared deadline.
 pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
     let n = vecLen(stunServers);
     if (n == 0) {
@@ -1165,7 +1186,7 @@ pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int)
                         match parseStunHostPort(entry) {
                             Some((host, port)) -> {
                                 let dnsBudget = if (rem > 450) 450 else rem;
-                                match udpResolveIpv4(host, dnsBudget) {
+                                match resolveStunHost(host, dnsBudget) {
                                     Ok(ip) -> {
                                         let _ = udpSendTo(sock, ip, port, req);
                                         vecPush(queried, (ip, port))

@@ -62,6 +62,7 @@ typedef struct sdr_quic_conn sdr_quic_conn_t;
 typedef struct sdr_quic_stream sdr_quic_stream_t;
 
 struct sdr_quic_ep {
+    int64_t handle;
     pthread_mutex_t mu;
     int is_server;
     int closed;
@@ -78,6 +79,7 @@ struct sdr_quic_ep {
 };
 
 struct sdr_quic_conn {
+    int64_t handle;
     sdr_quic_ep_t *ep;
     SSL *ssl;           // owned if is_server; borrowed alias of ep->root if client
     int owns_ssl;
@@ -86,9 +88,11 @@ struct sdr_quic_conn {
 };
 
 struct sdr_quic_stream {
+    int64_t handle;
     sdr_quic_conn_t *conn;
     SSL *ssl;
     int closed;
+    int users;
     int eof;
 };
 
@@ -279,8 +283,11 @@ static int64_t alloc_ep_slot(sdr_quic_ep_t *ep) {
     for (int i = 1; i < SDR_QUIC_MAX_EPS; i++) {
         if (!g_eps[i]) {
             g_eps[i] = ep;
+            static uint64_t generation;
+            int64_t handle = (int64_t)((++generation & 0x7ffffffffffffULL) << 12) | i;
+            ep->handle = handle;
             pthread_mutex_unlock(&g_tbl_mu);
-            return (int64_t)i;
+            return handle;
         }
     }
     pthread_mutex_unlock(&g_tbl_mu);
@@ -288,9 +295,10 @@ static int64_t alloc_ep_slot(sdr_quic_ep_t *ep) {
 }
 
 static sdr_quic_ep_t *get_ep_ref(int64_t h) {
-    if (h <= 0 || h >= SDR_QUIC_MAX_EPS) return NULL;
+    if (h <= 0 || (h & 4095) >= SDR_QUIC_MAX_EPS) return NULL;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_ep_t *ep = g_eps[h];
+    sdr_quic_ep_t *ep = g_eps[h & 4095];
+    if (ep && ep->handle != h) ep = NULL;
     if (ep && !ep->closed) ep->ref_count++;
     else ep = NULL;
     pthread_mutex_unlock(&g_tbl_mu);
@@ -309,8 +317,11 @@ static int64_t alloc_conn_slot(sdr_quic_conn_t *c) {
     for (int i = 1; i < SDR_QUIC_MAX_CONNS; i++) {
         if (!g_conns[i]) {
             g_conns[i] = c;
+            static uint64_t generation;
+            int64_t handle = (int64_t)((++generation & 0x7ffffffffffffULL) << 12) | i;
+            c->handle = handle;
             pthread_mutex_unlock(&g_tbl_mu);
-            return (int64_t)i;
+            return handle;
         }
     }
     pthread_mutex_unlock(&g_tbl_mu);
@@ -318,9 +329,10 @@ static int64_t alloc_conn_slot(sdr_quic_conn_t *c) {
 }
 
 static sdr_quic_conn_t *get_conn_ref(int64_t h) {
-    if (h <= 0 || h >= SDR_QUIC_MAX_CONNS) return NULL;
+    if (h <= 0 || (h & 4095) >= SDR_QUIC_MAX_CONNS) return NULL;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_conn_t *c = g_conns[h];
+    sdr_quic_conn_t *c = g_conns[h & 4095];
+    if (c && c->handle != h) c = NULL;
     if (c && !c->closed && !c->ep->closed) c->ref_count++;
     else c = NULL;
     pthread_mutex_unlock(&g_tbl_mu);
@@ -338,9 +350,13 @@ static int64_t alloc_stream_slot(sdr_quic_stream_t *s) {
     pthread_mutex_lock(&g_tbl_mu);
     for (int i = 1; i < SDR_QUIC_MAX_STREAMS; i++) {
         if (!g_streams[i]) {
+            s->users = 1;
             g_streams[i] = s;
+            static uint64_t generation;
+            int64_t handle = (int64_t)((++generation & 0x7ffffffffffffULL) << 12) | i;
+            s->handle = handle;
             pthread_mutex_unlock(&g_tbl_mu);
-            return (int64_t)i;
+            return handle;
         }
     }
     pthread_mutex_unlock(&g_tbl_mu);
@@ -348,14 +364,15 @@ static int64_t alloc_stream_slot(sdr_quic_stream_t *s) {
 }
 
 static sdr_quic_stream_t *get_stream_locked(int64_t h, sdr_quic_conn_t **out_conn) {
-    if (h <= 0 || h >= SDR_QUIC_MAX_STREAMS) return NULL;
+    if (h <= 0 || (h & 4095) >= SDR_QUIC_MAX_STREAMS) return NULL;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_stream_t *s = g_streams[h];
+    sdr_quic_stream_t *s = g_streams[h & 4095];
+    if (s && s->handle != h) s = NULL;
     if (!s || s->closed || !s->conn || s->conn->closed || s->conn->ep->closed) {
         pthread_mutex_unlock(&g_tbl_mu);
         return NULL;
     }
-    s->conn->ref_count++;
+    s->users++;
     *out_conn = s->conn;
     pthread_mutex_unlock(&g_tbl_mu);
     return s;
@@ -816,6 +833,19 @@ int64_t sdr_quic_conn_accept_stream(int64_t conn_h) {
     return sh;
 }
 
+// RFC 9266, empty context. Never substitute certificate bytes or an early exporter.
+int32_t sdr_quic_conn_channel_binding(int64_t conn_h, unsigned char *out) {
+    static const char label[] = "EXPORTER-Channel-Binding";
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) return 0;
+    pthread_mutex_lock(&c->ep->mu);
+    int ok = SSL_is_init_finished(c->ssl) && !SSL_get_shutdown(c->ssl) &&
+        SSL_export_keying_material(c->ssl, out, 32, label, sizeof(label)-1, NULL, 0, 1) == 1;
+    pthread_mutex_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ok;
+}
+
 int32_t sdr_quic_conn_peer_fp(int64_t conn_h, char *out_buf, int32_t out_cap) {
     if (!out_buf || out_cap < 96) return 0;
     sdr_quic_conn_t *c = get_conn_ref(conn_h);
@@ -846,6 +876,26 @@ int32_t sdr_quic_conn_is_closed(int64_t conn_h) {
     pthread_mutex_unlock(&c->ep->mu);
     release_conn_ref(c);
     return (sh & SSL_RECEIVED_SHUTDOWN) ? 1 : 0;
+}
+
+// The table and each in-flight SSL call own one reference to the stream.
+static void release_stream_ref(sdr_quic_stream_t *s) {
+    pthread_mutex_lock(&g_tbl_mu);
+    if (--s->users) { pthread_mutex_unlock(&g_tbl_mu); return; }
+    sdr_quic_conn_t *c = s->conn;
+    SSL *st = s->ssl;
+    s->ssl = NULL;
+    pthread_mutex_unlock(&g_tbl_mu);
+
+    if (c && st) {
+        pthread_mutex_lock(&c->ep->mu);
+        SSL_stream_conclude(st, 0);
+        SSL_handle_events(c->ssl);
+        SSL_free(st);
+        pthread_mutex_unlock(&c->ep->mu);
+    }
+    free(s);
+    if (c) release_conn_ref(c);
 }
 
 int32_t sdr_quic_stream_read_ex(int64_t stream_h, void *buf, int32_t cap, int32_t is_peek) {
@@ -879,7 +929,7 @@ int32_t sdr_quic_stream_read_ex(int64_t stream_h, void *buf, int32_t cap, int32_
         }
     }
     pthread_mutex_unlock(&c->ep->mu);
-    release_conn_ref(c);
+    release_stream_ref(s);
     return ret;
 }
 
@@ -907,7 +957,7 @@ int32_t sdr_quic_stream_write(int64_t stream_h, const void *buf, int32_t len) {
         }
     }
     pthread_mutex_unlock(&c->ep->mu);
-    release_conn_ref(c);
+    release_stream_ref(s);
     return ret;
 }
 
@@ -921,39 +971,29 @@ int32_t sdr_quic_stream_conclude(int64_t stream_h) {
     if (ok) SSL_handle_events(c->ssl);
     else q_set_ssl_err("SSL_stream_conclude");
     pthread_mutex_unlock(&c->ep->mu);
-    release_conn_ref(c);
+    release_stream_ref(s);
     return ok ? 1 : -1;
 }
 
 void sdr_quic_stream_close(int64_t stream_h) {
-    if (stream_h <= 0 || stream_h >= SDR_QUIC_MAX_STREAMS) return;
+    if (stream_h <= 0 || (stream_h & 4095) >= SDR_QUIC_MAX_STREAMS) return;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_stream_t *s = g_streams[stream_h];
+    sdr_quic_stream_t *s = g_streams[stream_h & 4095];
+    if (s && s->handle != stream_h) s = NULL;
     if (!s) { pthread_mutex_unlock(&g_tbl_mu); return; }
-    g_streams[stream_h] = NULL;
+    g_streams[stream_h & 4095] = NULL;
     s->closed = 1;
-    sdr_quic_conn_t *c = s->conn;
-    SSL *st = s->ssl;
-    s->ssl = NULL;
     pthread_mutex_unlock(&g_tbl_mu);
-
-    if (c && st) {
-        pthread_mutex_lock(&c->ep->mu);
-        SSL_stream_conclude(st, 0);
-        SSL_handle_events(c->ssl);
-        SSL_free(st);
-        pthread_mutex_unlock(&c->ep->mu);
-    }
-    free(s);
-    if (c) release_conn_ref(c);
+    release_stream_ref(s);
 }
 
 void sdr_quic_conn_close(int64_t conn_h) {
-    if (conn_h <= 0 || conn_h >= SDR_QUIC_MAX_CONNS) return;
+    if (conn_h <= 0 || (conn_h & 4095) >= SDR_QUIC_MAX_CONNS) return;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_conn_t *c = g_conns[conn_h];
+    sdr_quic_conn_t *c = g_conns[conn_h & 4095];
+    if (c && c->handle != conn_h) c = NULL;
     if (!c) { pthread_mutex_unlock(&g_tbl_mu); return; }
-    g_conns[conn_h] = NULL;
+    g_conns[conn_h & 4095] = NULL;
     c->closed = 1;
     pthread_mutex_unlock(&g_tbl_mu);
 
@@ -967,11 +1007,12 @@ void sdr_quic_conn_close(int64_t conn_h) {
 }
 
 void sdr_quic_ep_close(int64_t ep_h) {
-    if (ep_h <= 0 || ep_h >= SDR_QUIC_MAX_EPS) return;
+    if (ep_h <= 0 || (ep_h & 4095) >= SDR_QUIC_MAX_EPS) return;
     pthread_mutex_lock(&g_tbl_mu);
-    sdr_quic_ep_t *ep = g_eps[ep_h];
+    sdr_quic_ep_t *ep = g_eps[ep_h & 4095];
+    if (ep && ep->handle != ep_h) ep = NULL;
     if (!ep) { pthread_mutex_unlock(&g_tbl_mu); return; }
-    g_eps[ep_h] = NULL;
+    g_eps[ep_h & 4095] = NULL;
     ep->closed = 1;
     ep_unref_locked_tbl(ep);
     pthread_mutex_unlock(&g_tbl_mu);

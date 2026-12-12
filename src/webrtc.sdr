@@ -11,7 +11,7 @@ use std.conc.{
     chanUnbounded, chanSend, chanRecv, chanTryRecv, chanClose, spawn
 }
 use sys.time.{monotonicMs}
-use net.udp.{UdpSocket, udpBind, udpBindDualStack, udpV6Hosts, parseIpv4Quad, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
+use net.udp.{UdpSocket, udpBind, udpBindDualStack, udpDirectHosts, parseIpv4Quad, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
 use net.dtls.{
     DtlsContext, DtlsSession, DtlsStep, DtlsHandshaking, DtlsReady, DtlsFailed,
     dtlsRandomBytes, dtlsCreateContext, dtlsFreeContext, dtlsContextFingerprint,
@@ -454,7 +454,11 @@ def acceptOffer(
                         Err(e)
                     },
                     Ok(dtls) -> {
-                        let hostIp = udpPrimaryIpv4();
+                        let hosts = if (direct) udpDirectHosts(sock) else Nil;
+                        let hostIp = if (!direct) udpPrimaryIpv4() else match hosts {
+                            Cons(ip, _) if (match parseIpv4Quad(ip) { Some(_) -> true, None -> false }) -> ip,
+                            _ -> "127.0.0.1",
+                        };
                         let srflx = iceGatherSrflx(sock, cfg.stunServers, cfg.iceGatherTimeoutMs);
 
                         match buildWebRtcAnswerWithHosts(
@@ -466,7 +470,7 @@ def acceptOffer(
                             hostIp,
                             localPort,
                             srflx,
-                            if (direct) Some(udpV6Hosts(sock)) else None,
+                            if (direct) Some(hosts) else None,
                         ) {
                             Err(e) -> {
                                 dtlsClose(dtls);
