@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,6 +220,16 @@ int64_t sdr_tls_connect_ex(const char *host, int32_t port, int32_t verify, int32
         return -1;
     }
     return handle;
+}
+
+int32_t sdr_tls_poll_read(int64_t handle, int32_t timeout_ms)
+{
+    sdr_tls_conn_t *c = sdr_tls_get_slot(handle);
+    if (c == NULL || timeout_ms < 0) return -1;
+    if (SSL_pending(c->ssl) > 0) return 1;
+    struct pollfd fd = { .fd = c->fd, .events = POLLIN };
+    int n = poll(&fd, 1, timeout_ms);
+    return n < 0 && errno == EINTR ? 0 : n;
 }
 
 int32_t sdr_tls_read(int64_t handle, void *buf, int32_t cap)

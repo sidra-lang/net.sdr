@@ -9,7 +9,7 @@ use std.bytes.{
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
 use sys.time.{monotonicMs}
-use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4}
+use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv6, formatIpv6, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4}
 use net.dtls.{dtlsRandomBytes}
 
 // ---------------------------------------------------------------------------
@@ -332,7 +332,21 @@ pub def stunBuildBindingSuccessResponse(
             pushU32Be(xma, u32(ip32 ^ stunMagicCookie()));
             appendStunAttr(pkt, 0x0020, xma)
         },
-        None -> (),
+        None -> match parseIpv6(mappedIp) {
+            None -> (),
+            Some(ip) -> {
+                let attr = bytesNew();
+                pushU16Be(attr, 2);
+                pushU16Be(attr, (mappedPort & 0xffff) ^ 0x2112);
+                // XOR against the magic cookie followed by the 96-bit transaction ID.
+                let i = cell 0;
+                while (@i < 16) {
+                    bytesPushByte(attr, bytesGet(ip, @i) ^ bytesGet(pkt, 4 + @i));
+                    i <- @i + 1
+                };
+                appendStunAttr(pkt, 0x0020, attr)
+            },
+        },
     };
 
     appendMessageIntegrityAndFingerprint(pkt, localPwd);
@@ -414,6 +428,15 @@ pub def stunParsePacket(pkt: Bytes): Option StunPacket = {
                                     let xip = u32(readU32Be(pkt, vstart + 4) ^ stunMagicCookie());
                                     mip <- formatIpv4Quad((xip >> 24) & 255, (xip >> 16) & 255, (xip >> 8) & 255, xip & 255);
                                     mport <- xp
+                                } else if (family == 2 && alen == 20) {
+                                    let ip = bytesNew();
+                                    let i = cell 0;
+                                    while (@i < 16) {
+                                        bytesPushByte(ip, bytesGet(pkt, vstart + 4 + @i) ^ bytesGet(pkt, 4 + @i));
+                                        i <- @i + 1
+                                    };
+                                    mip <- formatIpv6(ip);
+                                    mport <- readU16Be(pkt, vstart + 2) ^ 0x2112
                                 }
                             } else if (atype == 0x0001 && alen >= 8 && strLen(@mip) == 0) {
                                 let family = bytesGet(pkt, vstart + 1);
@@ -614,6 +637,11 @@ def parseCandidateLine(raw: String): Option IceCandidate = {
             let port = match parseInt(vecGetOr(ws, 5, "0")) { Ok(v) -> v, Err(_) -> 0 };
             let typ = vecGetOr(ws, 7, "host");
             match parseIpv4Quad(ip) {
+                None if (port > 0 && port <= 65535) -> match parseIpv6(ip) {
+                    Some(raw) if ((bytesGet(raw, 0) & 0xe0) == 0x20 || (bytesGet(raw, 0) & 0xfe) == 0xfc) ->
+                        Some(IceCandidate { ip: formatIpv6(raw), port: port, typ: typ, priority: prio }),
+                    _ -> None,
+                },
                 Some(_) if (port > 0 && port <= 65535) ->
                     Some(IceCandidate { ip: ip, port: port, typ: typ, priority: prio }),
                 _ -> None,
@@ -947,10 +975,27 @@ def appendAnswerCandidates(
     hostPort: Int,
     srflx: Option (String, Int),
     crlf: String,
+    direct: Option (List String),
 ): Void = {
-    bytesPushStr(b, "a=candidate:1 1 udp 2122260223 " + hostIp + " " + intToStr(hostPort) + " typ host" + crlf);
-    if (hostIp != "127.0.0.1") {
-        bytesPushStr(b, "a=candidate:2 1 udp 2122194687 127.0.0.1 " + intToStr(hostPort) + " typ host" + crlf)
+    if (hostIp != "127.0.0.1" || match direct { None -> true, _ -> false })
+        bytesPushStr(b, "a=candidate:1 1 udp 2122260223 " + hostIp + " " + intToStr(hostPort) + " typ host" + crlf);
+    match direct {
+        Some(hosts) -> {
+            let i = cell 4;
+            for ip in hosts {
+                match parseIpv6(ip) {
+                    Some(raw) -> {
+                        let pref = if ((bytesGet(raw, 0) & 0xfe) == 0xfc) 2122259967 else 2122194687;
+                        bytesPushStr(b, "a=candidate:" + intToStr(@i) + " 1 udp " + intToStr(pref) + " " +
+                            formatIpv6(raw) + " " + intToStr(hostPort) + " typ host" + crlf);
+                        i <- @i + 1
+                    },
+                    None -> (),
+                }
+            }
+        },
+        None -> if (hostIp != "127.0.0.1")
+            bytesPushStr(b, "a=candidate:2 1 udp 2122194687 127.0.0.1 " + intToStr(hostPort) + " typ host" + crlf)
     };
     match srflx {
         Some((pubIp, pubPort)) ->
@@ -977,6 +1022,20 @@ pub def buildWebRtcAnswer(
     hostIp: String,
     hostPort: Int,
     srflx: Option (String, Int),
+): Result String String =
+    buildWebRtcAnswerWithHosts(offer, localUfrag, localPwd, localFp, setupRole, hostIp, hostPort, srflx, None)
+
+/// Some(hosts) selects direct mode and suppresses synthetic loopback candidates.
+pub def buildWebRtcAnswerWithHosts(
+    offer: WebRtcOffer,
+    localUfrag: String,
+    localPwd: String,
+    localFp: String,
+    setupRole: String,
+    hostIp: String,
+    hostPort: Int,
+    srflx: Option (String, Int),
+    direct: Option (List String),
 ): Result String String = {
     let rb = dtlsRandomBytes(6)?;
     let sessRand =
@@ -1024,7 +1083,7 @@ pub def buildWebRtcAnswer(
             bytesPushStr(b, "a=mid:" + sec.mid + crlf);
             bytesPushStr(b, "a=sctp-port:" + intToStr(offer.sctpPort) + crlf);
             bytesPushStr(b, "a=max-message-size:262144" + crlf);
-            appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf)
+            appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
         } else if (keepBundleTag && sec.mid == offer.bundleTagMid) {
             // RFC 9143 max-bundle / balanced: keep Offerer BUNDLE-tag section a=inactive on shared transport
             let fmt = if (strLen(sec.firstFmt) > 0) sec.firstFmt else "0";
@@ -1039,7 +1098,7 @@ pub def buildWebRtcAnswer(
             if (sec.hasRtcpMux) bytesPushStr(b, "a=rtcp-mux" + crlf);
             if (strLen(sec.firstRtpmap) > 0) bytesPushStr(b, sec.firstRtpmap + crlf);
             bytesPushStr(b, "a=inactive" + crlf);
-            appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf)
+            appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
         } else {
             // Reject unsupported non-BUNDLE-tag media sections with port 0 while preserving order & mid.
             let fmts = if (strLen(sec.fmts) > 0) sec.fmts else "0";

@@ -385,6 +385,12 @@ def testIceAndSdpStrictness(): Result Void String = {
     assertTrue("STUN rejects corrupted FINGERPRINT", match stunParsePacket(badFp) { None -> true, Some(_) -> false })?;
 
     let resp = stunBuildBindingSuccessResponse(tx, "203.0.113.42", 54321, "remotepwd12345678901234");
+    let v6 = stunBuildBindingSuccessResponse(tx, "2001:db8::f", 54321, "remotepwd12345678901234");
+    assertTrue("IPv6 STUN response round trip", match stunParsePacket(v6) {
+        Some(p) -> p.mappedIp == "2001:db8::f" && p.mappedPort == 54321
+          && stunVerifyIncomingResponse(v6, p, tx, "remotepwd12345678901234"),
+        None -> false,
+    })?;
     let tx2 = stunRandomTxId()?;
     let _ = match stunParsePacket(resp) {
         None -> Err("failed to parse STUN response"),
@@ -405,6 +411,8 @@ def testIceAndSdpStrictness(): Result Void String = {
     let missingSctpOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\n";
     assertTrue("SDP rejects missing a=sctp-port", match parseWebRtcOffer(missingSctpOffer) { Ok(_) -> false, Err(_) -> true })?;
     let defMaxOffer = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=ice-ufrag:u1\r\na=ice-pwd:p1234567890123456789012\r\na=fingerprint:sha-256 " + validFp + "\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n";
+    let dual = parseWebRtcOffer(defMaxOffer+"a=candidate:1 1 UDP 2122194687 2001:db8::f 52000 typ host\r\n")?;
+    assertTrue("IPv6 host parsed", vecLen(dual.candidates) == 1)?;
     let offDef = parseWebRtcOffer(defMaxOffer)?;
     assertTrue("SDP omitted max-message-size defaults to 65536 (RFC 8841)", offDef.maxMessageSize == 65536)?;
     assertTrue("Unbundled Offer has hasBundleGroup=false", !offDef.hasBundleGroup)?;

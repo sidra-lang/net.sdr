@@ -4,7 +4,7 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufPushPtr, bufToString}
-use std.str.{strTrim, strSplitChar}
+use std.str.{strStartsWith, strTrim, strSplitChar}
 use sys.net.{TcpStream, tcpConnect}
 use net.stream.{
     ByteStream,
@@ -380,7 +380,11 @@ pub def wsAccept(stream): forall s. (ByteStream s) => s -> Result (WsConn s) Str
 }
 
 pub def wsUpgradeClient(stream, host, path, extraHeaderLines): forall s. (ByteStream s) => (s, String, String, String) -> Result (WsConn s) String = {
-    let clientKey = "dGhlIHNhbXBsZSBub25jZQ==";
+    wsUpgradeWithKey(stream, host, path, extraHeaderLines, "dGhlIHNhbXBsZSBub25jZQ==")
+}
+
+/// Client supplies a fresh base64-encoded random 16-byte nonce.
+pub def (ByteStream s) => wsUpgradeWithKey(stream: s, host: String, path: String, extraHeaderLines: String, clientKey: String): Result (WsConn s) String = {
     let req = wsBuildUpgradeRequest(host, path, clientKey, extraHeaderLines);
     match streamWrite(stream, req) {
         Err(e) -> { streamClose(stream); Err(e) },
@@ -391,7 +395,7 @@ pub def wsUpgradeClient(stream, host, path, extraHeaderLines): forall s. (ByteSt
                     let lines = strSplitChar(resp, '\n');
                     let expected = wsAcceptKey(clientKey);
                     match findHeaderValue(lines, "sec-websocket-accept") {
-                        Some(got) if (got == expected) -> Ok(WsConn(stream)),
+                        Some(got) if (got == expected && strStartsWith(resp, "HTTP/1.1 101 ")) -> Ok(WsConn(stream)),
                         _ -> {
                             streamClose(stream);
                             Err("invalid Sec-WebSocket-Accept response from server")
@@ -536,7 +540,11 @@ pub verified def wsUnmaskBytes(buf: MutArray Int, len: Int, m0: Int, m1: Int, m2
     }
 }
 
-pub def wsRecv(conn): forall s. (ByteStream s) => WsConn s -> Result WsMessage String = match conn {
+pub def wsRecv(conn): forall s. (ByteStream s) => WsConn s -> Result WsMessage String =
+    wsRecvBounded(conn, 16777216)
+
+/// Enforce an application-specific frame limit before allocating the payload.
+pub def (ByteStream s) => wsRecvBounded(conn: WsConn s, limit: Int): Result WsMessage String = match conn {
     WsConn(stream) -> {
         let hdr = ptrAllocBytes(2);
         let _ = streamReadExactPtr(stream, hdr, 2)?;
@@ -557,7 +565,7 @@ pub def wsRecv(conn): forall s. (ByteStream s) => WsConn s -> Result WsMessage S
             )
         };
 
-        if (payloadLen < 0 || payloadLen > 16777216) {
+        if (payloadLen < 0 || payloadLen > limit || payloadLen > 16777216) {
             Err("unsupported WebSocket payload length")
         } else {
             let maskKey = ptrAllocBytes(4);
@@ -614,10 +622,20 @@ pub def wsRecv(conn): forall s. (ByteStream s) => WsConn s -> Result WsMessage S
     },
 }
 
-def wsSendFrame(conn, opcode, payload, masked): forall s. (ByteStream s) => (WsConn s, Int, String, Bool) -> Result Void String = match conn {
+def wsSendFrame(conn, opcode, payload, masked): forall s. (ByteStream s) => (WsConn s, Int, String, Bool) -> Result Void String =
+    sendKeyedFrame(conn, opcode, payload, masked, 55, 250, 33, 61)
+
+/// Client text and pong frames with a fresh caller-provided random mask.
+pub def (ByteStream s) => wsClientFrame(conn: WsConn s, payload: String, pong: Bool, mask: String): Result Void String =
+    if (strLen(mask) != 4 || (pong && strLen(payload) > 125)) Err("invalid client frame")
+    else sendKeyedFrame(conn, if (pong) 10 else 1, payload, true,
+        strByteAt(mask, 0), strByteAt(mask, 1), strByteAt(mask, 2), strByteAt(mask, 3))
+
+def (ByteStream s) => sendKeyedFrame(conn: WsConn s, opcode: Int, payload: String, masked: Bool,
+    m0: Int, m1: Int, m2: Int, m3: Int): Result Void String = match conn {
     WsConn(stream) -> {
         let n = strLen(payload);
-        let hdr = wsEncodeFrameHeader(opcode, n, masked, 55, 250, 33, 61);
+        let hdr = wsEncodeFrameHeader(opcode, n, masked, m0, m1, m2, m3);
         let hdrTotal = arrayLen(hdr);
         let total = hdrTotal + n;
         let frame = ptrAllocBytes(total);

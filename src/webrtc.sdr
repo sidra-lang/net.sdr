@@ -11,7 +11,7 @@ use std.conc.{
     chanUnbounded, chanSend, chanRecv, chanTryRecv, chanClose, spawn
 }
 use sys.time.{monotonicMs}
-use net.udp.{UdpSocket, udpBind, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
+use net.udp.{UdpSocket, udpBind, udpBindDualStack, udpV6Hosts, parseIpv4Quad, udpLocalPort, udpSendTo, udpRecvTimeout, udpClose, udpPrimaryIpv4}
 use net.dtls.{
     DtlsContext, DtlsSession, DtlsStep, DtlsHandshaking, DtlsReady, DtlsFailed,
     dtlsRandomBytes, dtlsCreateContext, dtlsFreeContext, dtlsContextFingerprint,
@@ -19,7 +19,7 @@ use net.dtls.{
     dtlsRead, dtlsWrite, dtlsDrainChecked, dtlsHandleTimeout
 }
 use net.ice.{
-    IceCandidate, StunPacket, WebRtcOffer, parseWebRtcOffer, buildWebRtcAnswer, randomIceToken,
+    IceCandidate, StunPacket, WebRtcOffer, parseWebRtcOffer, buildWebRtcAnswerWithHosts, randomIceToken,
     iceGatherSrflx, iceRandomTieBreaker, stunParsePacket, stunBuildBindingSuccessResponse,
     stunBuildIceCheckRequest, stunRandomTxId, stunVerifyIncomingRequest, stunVerifyIncomingResponse
 }
@@ -400,6 +400,30 @@ pub def webrtcAcceptOfferWithClose(
     onMessage: (DataChannel, String) -> Void,
     onChannelClose: (DataChannel) -> Void,
     onPeerClose: (String) -> Void,
+): Result WebRtcAnswer String =
+    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, false)
+
+/// Dual-stack direct-only ICE. Advertises real interfaces, no loopback or relay.
+pub def webrtcAcceptDirectOffer(
+    srv: WebRtcServer,
+    offerSdp: String,
+    cfg: WebRtcConfig,
+    onOpen: (DataChannel) -> Void,
+    onMessage: (DataChannel, String) -> Void,
+    onChannelClose: (DataChannel) -> Void,
+    onPeerClose: (String) -> Void,
+): Result WebRtcAnswer String =
+    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true)
+
+def acceptOffer(
+    srv: WebRtcServer,
+    offerSdp: String,
+    cfg: WebRtcConfig,
+    onOpen: (DataChannel) -> Void,
+    onMessage: (DataChannel, String) -> Void,
+    onChannelClose: (DataChannel) -> Void,
+    onPeerClose: (String) -> Void,
+    direct: Bool,
 ): Result WebRtcAnswer String = {
     let offer = parseWebRtcOffer(offerSdp)?;
     let localUfrag = randomIceToken(8)?;
@@ -409,7 +433,7 @@ pub def webrtcAcceptOfferWithClose(
     let sctpSeed = sctpNewSeed()?;
     reservePeerSlot(srv, cfg.maxPeers)?;
 
-    match udpBind("0.0.0.0", 0) {
+    match (if (direct) udpBindDualStack(0) else udpBind("0.0.0.0", 0)) {
         Err(e) -> {
             let _ = atomicAdd(srv.activePeers, -1);
             Err(e)
@@ -433,7 +457,7 @@ pub def webrtcAcceptOfferWithClose(
                         let hostIp = udpPrimaryIpv4();
                         let srflx = iceGatherSrflx(sock, cfg.stunServers, cfg.iceGatherTimeoutMs);
 
-                        match buildWebRtcAnswer(
+                        match buildWebRtcAnswerWithHosts(
                             offer,
                             localUfrag,
                             localPwd,
@@ -442,6 +466,7 @@ pub def webrtcAcceptOfferWithClose(
                             hostIp,
                             localPort,
                             srflx,
+                            if (direct) Some(udpV6Hosts(sock)) else None,
                         ) {
                             Err(e) -> {
                                 dtlsClose(dtls);
@@ -492,7 +517,12 @@ pub def webrtcAcceptOfferWithClose(
                                 let ci = cell (candCount - 1);
                                 while (@ci >= 0) {
                                     let c = vecGetOr(offer.candidates, @ci, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
-                                    candListCell <- Cons((c.ip, c.port), @candListCell);
+                                    let allowed = (c.typ == "host" || c.typ == "srflx" || c.typ == "prflx") &&
+                                        match parseIpv4Quad(c.ip) {
+                                            Some((a, _, _, _)) -> a > 0 && a != 127 && a < 224,
+                                            None -> true,
+                                        };
+                                    if (!direct || (allowed && @ci < 16)) candListCell <- Cons((c.ip, c.port), @candListCell);
                                     ci <- @ci - 1
                                 };
                                 let candList = @candListCell;
