@@ -147,3 +147,56 @@ pub def tlsPollRead(TlsStream(handle): TlsStream, ms: Int): Result Bool String =
     let n = tlsPoll(handle, intToI32(ms));
     if (n < 0) Err("TLS poll failed") else Ok(n > 0)
 }
+
+use std.conc.{MVar,mvarNew,mvarPut,mvarTake}
+extern "sdr_tls_listen" def listenRaw(host:String,port:Int32,chain:String,key:String):Int
+extern "sdr_tls_listener_close" def closeRaw(handle:Int):Void
+extern "sdr_tls_listener_port" def portRaw(handle:Int):Int32
+extern "sdr_tls_accept" def acceptRaw(handle:Int,ms:Int32):Int
+extern "sdr_tls_handshake" def handshakeRaw(peer:Int,ms:Int32):Int
+
+pub opaque data TlsListener(MVar Int)
+pub opaque data TlsPending(MVar Int)
+
+/// TLS 1.3 server on a numeric bind address. Supply a PEM chain and matching
+/// PEM private key. No early data, no interactive password prompt.
+pub def tlsListen(host:String,port:Int,chain:String,key:String):Result TlsListener String = {
+    let h = if (port<0 || port>65535) 0 else listenRaw(host,intToI32(port),chain,key);
+    if (h==0) Err("TLS listener setup failed") else Ok(TlsListener(mvarNew(h)))
+}
+
+pub def tlsListenerPort(TlsListener(box):TlsListener):Int = {
+    let h = mvarTake(box);
+    let port = portRaw(h);
+    mvarPut(box,h);
+    i32ToInt(port)
+}
+
+pub def tlsListenerClose(TlsListener(box):TlsListener):Void = {
+    closeRaw(mvarTake(box));
+    mvarPut(box,0)
+}
+
+/// Wait at most ms for a socket. Pass a pending connection to one worker
+/// which must handshake or discard it, even after closing the listener.
+pub def tlsAccept(TlsListener(box):TlsListener,ms:Int):Result (Option TlsPending) String = {
+    let h = mvarTake(box);
+    let p = if (ms<0 || ms>2147483647) -1 else acceptRaw(h,intToI32(ms));
+    mvarPut(box,h);
+    if (p == -1) Err("TLS accept failed")
+    else if (p==0) Ok(None) else Ok(Some(TlsPending(mvarNew(p))))
+}
+
+pub def tlsDiscard(TlsPending(box):TlsPending):Void = {
+    closeRaw(mvarTake(box));
+    mvarPut(box,0)
+}
+
+/// Consume a pending connection, with a positive per-I/O timeout, in ms.
+/// On success the caller owns and must close the returned stream.
+pub def tlsHandshake(TlsPending(box):TlsPending,ms:Int):Result TlsStream String = {
+    let p = mvarTake(box);
+    mvarPut(box,0);
+    let h = handshakeRaw(p,if (ms>0 && ms<=2147483647) intToI32(ms) else 0);
+    if (h<0) Err("TLS handshake failed") else Ok(TlsStream(h))
+}
