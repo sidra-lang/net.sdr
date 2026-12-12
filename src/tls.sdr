@@ -138,3 +138,12 @@ instance ByteStream TlsStream {
     def streamWrite(s, payload) = tlsWrite(s, payload)
     def streamClose(s) = tlsClose(s)
 }
+
+extern "sdr_tls_poll_read" def tlsPoll(handle: Int, ms: Int32): Int32
+
+/// Wait for decrypted bytes or socket activity (including EOF). Single-owner use,
+/// for running periodic maintenance between reads without racing an SSL_write.
+pub def tlsPollRead(TlsStream(handle): TlsStream, ms: Int): Result Bool String = {
+    let n = tlsPoll(handle, intToI32(ms));
+    if (n < 0) Err("TLS poll failed") else Ok(n > 0)
+}

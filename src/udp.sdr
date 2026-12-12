@@ -776,7 +776,17 @@ def isUsableGlobalIpv6(raw: Bytes): Bool = {
 }
 
 /// Discover the primary global unicast IPv6 address via `getifaddrs` (returns `""` if unavailable).
-pub def udpPrimaryIpv6(): String = {
+pub def udpPrimaryIpv6(): String = primaryV6(false)
+
+/// Prefer a private IPv6 host alongside a public one for same-LAN ICE.
+pub def udpV6Hosts(sock: UdpSocket): List String = {
+    let ula = if (sock.isV6) primaryV6(true) else "";
+    let global = if (sock.isV6) primaryV6(false) else "";
+    let rest = if (global == "") Nil else [global];
+    if (ula == "") rest else Cons(ula, rest)
+}
+
+def primaryV6(ula: Bool): String = {
     let headSlot = allocBytes(8);
     writeI64Le(headSlot, 0, 0);
     if (i32ToInt(c_getifaddrs(headSlot)) != 0) {
@@ -807,7 +817,7 @@ pub def udpPrimaryIpv6(): String = {
                                             bytesPushByte(raw, byteAt(sa, 8 + @k) & 255);
                                             k <- @k + 1
                                         };
-                                        if (isUsableGlobalIpv6(raw)) {
+                                        if (if (ula) (bytesGet(raw, 0) & 0xfe) == 0xfc else isUsableGlobalIpv6(raw)) {
                                             found <- formatIpv6(raw)
                                         }
                                     }
