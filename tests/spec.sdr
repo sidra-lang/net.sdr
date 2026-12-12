@@ -33,7 +33,7 @@ use net.udp.{
 }
 use net.quic.{
     QuicServer, QuicConn, QuicStream, quicServerBind, quicServerLocalPort, quicServerFingerprint,
-    quicServerPunch, quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
+    quicServerPunch, quicConnChannelBinding, quicServerGatherSrflx, quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
     quicConnAcceptStream, quicConnPeerFingerprint, quicConnIsClosed, quicConnClose,
     quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
 }
@@ -43,7 +43,7 @@ use net.dtls.{
     dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated, dtlsRead, dtlsWrite, dtlsDrain,
     dtlsDrainChecked, dtlsPeerFingerprint
 }
-use net.ice.{
+use net.ice.{iceGatherSrflx,
     crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse,
     stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
     stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
@@ -2050,6 +2050,28 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
     quicConnClose(conn);
     await(srvTask)?;
 
+    let endpoints = vecNew();
+    vecPush(endpoints, "stun:[::1]:" + intToStr(port));
+    let probe = udpBindDualStack(0)?;
+    assertTrue("IPv6 STUN discovery", match iceGatherSrflx(probe, endpoints, 800) { Some(("::1", p)) -> p == udpLocalPort(probe), _ -> false })?;
+    udpClose(probe);
+    let second = quicServerBind("::", 0, "net-test/2")?;
+    assertTrue("live v6 demux", match quicServerGatherSrflx(second, endpoints, 800) { Some(("::1", p)) -> p == quicServerLocalPort(second), _ -> false })?;
+    quicServerClose(second);
+    let last = cell "";
+    for addr in ["::1", "127.0.0.1"] {
+        let client = quicConnect(addr, port, "loom-quic/1", fp, 4000)?;
+        let peer = match quicServerAcceptConn(srv, 2000)? {
+            Some(p) -> Ok(p), None -> Err("dual stack accept"),
+        }?;
+        let binding = quicConnChannelBinding(client)?;
+        assertTrue("unique exporter", strLen(binding) == 32 && binding != @last)?;
+        last <- binding;
+        assertEqStr("same exporter", binding, quicConnChannelBinding(peer)?)?;
+        quicConnClose(client);
+        quicConnClose(peer);
+        assertTrue("no stale exporter", match quicConnChannelBinding(peer) { Err(_) -> true, _ -> false })?
+    };
     let _ = quicServerPunch(srv, "127.0.0.1", 9, 1);
     quicServerClose(srv);
     printLn("  [PASS] net.quic: 1-RTT QUIC + SHA-256 pinning + RFC 9443 STUN demux + concurrent ByteStream");

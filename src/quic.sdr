@@ -14,7 +14,7 @@ use std.bytes.{
     Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesToString, bytesWithPtr
 }
 use std.conc.{
-    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarPut, mvarTake, spawn
+    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarRead, mvarPut, mvarTake, spawn
 }
 use std.str.{intToStr, parseInt, strTrim}
 use std.vec.{Vec, vecNew, vecLen, vecGetOr}
@@ -28,7 +28,7 @@ use net.udp.{
     udpRecvTimeout, udpSendTo, udpResolveIpv4, isIpv6Addr
 }
 use net.ice.{
-    StunPacket, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse, stunParsePacket
+    stunRandomTxId, parseStunHostPort, resolveStunHost, StunPacket, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse, stunParsePacket
 }
 
 extern "sdr_quic_server_new" def c_quic_server_new(alpn: String, fpOut: Ptr, fpCap: Int32): Int64
@@ -41,6 +41,7 @@ extern "sdr_quic_client_conn_handle" def c_quic_client_conn_handle(epH: Int64): 
 extern "sdr_quic_server_accept_conn" def c_quic_server_accept_conn(epH: Int64): Int64
 extern "sdr_quic_conn_open_stream" def c_quic_conn_open_stream(connH: Int64): Int64
 extern "sdr_quic_conn_accept_stream" def c_quic_conn_accept_stream(connH: Int64): Int64
+extern "sdr_quic_conn_channel_binding" def c_quic_binding(connH: Int64, out: Ptr): Int32
 extern "sdr_quic_conn_peer_fp" def c_quic_conn_peer_fp(connH: Int64, outBuf: Ptr, outCap: Int32): Int32
 extern "sdr_quic_conn_is_closed" def c_quic_conn_is_closed(connH: Int64): Int32
 extern "sdr_quic_stream_read_ex" def c_quic_stream_read_ex(streamH: Int64, buf: Ptr, cap: Int32, isPeek: Int32): Int32
@@ -59,6 +60,7 @@ def lastQuicErr(fallback: String): String = {
 
 data StunWaiter {
     txIdHex: String,
+    endpoints: List (String, Int),
     result: MVar (Option (String, Int)),
 }
 
@@ -146,7 +148,7 @@ def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
                 let gotHex = bytesToHex(pkt.txId);
                 let wOpt = mvarTake(core.stunWaiter);
                 match wOpt {
-                    Some(w) if (w.txIdHex == gotHex) -> {
+                    Some(w) if (w.txIdHex == gotHex && listAny(w.endpoints, ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
                         mvarPut(core.stunWaiter, None);
                         let _ = mvarTake(w.result);
                         mvarPut(w.result, Some((pkt.mappedIp, pkt.mappedPort)))
@@ -204,74 +206,41 @@ def pumpEndpointLoop(core: EndpointCore): Void = {
     c_quic_ep_close(core.epHandle)
 }
 
-def makeRandomTxId(seed: Int): Bytes = {
-    let b = bytesNew();
-    let x = cell (seed ^ 1469598103934665603);
-    let i = cell 0;
-    while (@i < 12) {
-        let v = (@x * 6364136223846793005) + 1442695040888963407;
-        x <- v;
-        let byteVal = ((v >> 32) ^ v) & 255;
-        bytesPushByte(b, byteVal);
-        i <- @i + 1
-    };
-    b
-}
-
-def parseHostPort(spec: String): Option (String, Int) = {
-    let s = strTrim(spec);
-    let n = strLen(s);
-    let colon = cell -1;
-    let i = cell (n - 1);
-    while (@i >= 0 && @colon < 0) {
-        if ((strByteAt(s, @i) & 255) == 58) colon <- @i;
-        i <- @i - 1
-    };
-    if (@colon <= 0 || @colon + 1 >= n) None
-    else {
-        let h = strSlice(s, 0, @colon);
-        match parseInt(strSlice(s, @colon + 1, n)) {
-            Ok(p) if (p > 0 && p <= 65535) -> Some((h, p)),
-            _ -> None,
-        }
-    }
-}
+use std.list.listAny
 
 def gatherSrflxOnCore(core: EndpointCore, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
-    let txId = makeRandomTxId(monotonicMs());
+    let deadline = monotonicMs() + (if (timeoutMs < 100) 100 else timeoutMs);
+    let txId = match stunRandomTxId() { Ok(id) -> Some(id), _ -> None }?;
     let req = stunBuildDiscoveryRequest(txId);
     let resBox: MVar (Option (String, Int)) = mvarNew(None);
-    let _ = mvarTake(core.stunWaiter);
-    mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: bytesToHex(txId), result: resBox }));
-
-    let nSrv = vecLen(stunServers);
-    let i = cell 0;
-    while (@i < nSrv) {
-        let spec = vecGetOr(stunServers, @i, "");
-        match parseHostPort(spec) {
-            Some((host, port)) ->
-                match udpResolveIpv4(host, 1000) {
-                    Ok(ip) -> { let _ = udpSendTo(core.sock, ip, port, req); () },
-                    Err(_) -> (),
-                },
+    let targets = cell Nil;
+    let index = cell 0;
+    while (@index < vecLen(stunServers)) {
+        let spec = vecGetOr(stunServers, @index, "");
+        index <- @index + 1;
+        let rem = deadline - monotonicMs();
+        if (rem <= 0) break;
+        match parseStunHostPort(spec) {
+            Some((host, port)) -> match resolveStunHost(host, if (rem > 450) 450 else rem) {
+                Ok(ip) -> targets <- Cons((ip, port), @targets),
+                Err(_) -> (),
+            },
             None -> (),
-        };
-        i <- @i + 1
-    };
-
-    let deadline = monotonicMs() + (if (timeoutMs < 100) 100 else timeoutMs);
-    let found: Cell (Option (String, Int)) = cell None;
-    while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
-        let cur = mvarTake(resBox);
-        mvarPut(resBox, cur);
-        match cur {
-            Some(pair) -> found <- Some(pair),
-            None -> sleepMs(15),
         }
     };
-    let _ = mvarTake(core.stunWaiter);
-    mvarPut(core.stunWaiter, None);
-    @found
+    let id = bytesToHex(txId);
+    let prior = mvarTake(core.stunWaiter);
+    if (match prior { Some(_) -> true, None -> false } || match @targets { Nil -> true, _ -> false }) {
+        mvarPut(core.stunWaiter, prior);
+        None
+    } else {
+        mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: id, result: resBox, endpoints: @targets }));
+        for (ip, port) in @targets { let _ = udpSendTo(core.sock, ip, port, req); () };
+        while (monotonicMs() < deadline && match mvarRead(resBox) { None -> true, _ -> false }) { sleepMs(10) };
+        let current = mvarTake(core.stunWaiter);
+        mvarPut(core.stunWaiter, match current { Some(w) if (w.txIdHex == id) -> None, _ -> current });
+        mvarRead(resBox)
+    }
 }
 
 // ============================================================================
@@ -330,7 +299,7 @@ pub def quicServerGatherSrflx(srv: QuicServer, stunServers: Vec String, timeoutM
 /// Send STUN Binding Request hole-punch packets from the server's live UDP socket toward a remote client `ip:port`.
 pub def quicServerPunch(srv: QuicServer, remoteIp: String, remotePort: Int, burstCount: Int): Result Void String = {
     let count = if (burstCount <= 0) 1 else if (burstCount > 8) 8 else burstCount;
-    let txId = makeRandomTxId(monotonicMs() + remotePort);
+    let txId = stunRandomTxId()?;
     let pkt = stunBuildDiscoveryRequest(txId);
     let i = cell 0;
     let firstErr = cell "";
@@ -518,6 +487,14 @@ pub def quicConnAcceptStream(conn: QuicConn, timeoutMs: Int): Result (Option Qui
         }
     };
     @res
+}
+
+/// Return this established connection's 32 raw RFC 9266 tls-exporter bytes.
+pub def quicConnChannelBinding(conn: QuicConn): Result String String = {
+    let out = allocBytes(32);
+    if (quicConnIsClosed(conn) || i32ToInt(c_quic_binding(conn.connHandle, out)) != 1)
+        Err("QUIC TLS exporter unavailable")
+    else Ok(sliceToString(out, 32))
 }
 
 /// Return the peer certificate's SHA-256 fingerprint (`AA:BB:...`) if available.
