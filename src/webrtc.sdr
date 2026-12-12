@@ -401,7 +401,7 @@ pub def webrtcAcceptOfferWithClose(
     onChannelClose: (DataChannel) -> Void,
     onPeerClose: (String) -> Void,
 ): Result WebRtcAnswer String =
-    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, false)
+    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, false, false)
 
 /// Dual-stack direct-only ICE. Advertises real interfaces, no loopback or relay.
 pub def webrtcAcceptDirectOffer(
@@ -413,7 +413,21 @@ pub def webrtcAcceptDirectOffer(
     onChannelClose: (DataChannel) -> Void,
     onPeerClose: (String) -> Void,
 ): Result WebRtcAnswer String =
-    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true)
+    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true, true)
+
+/// Same direct-only admission, with a per-peer address family policy.
+/// Setting ipv6 to false binds only IPv4 and skips remote IPv6 checks.
+pub def webrtcAcceptDirectOfferWithIpv6(
+    srv: WebRtcServer,
+    offerSdp: String,
+    cfg: WebRtcConfig,
+    ipv6: Bool,
+    onOpen: (DataChannel) -> Void,
+    onMessage: (DataChannel, String) -> Void,
+    onChannelClose: (DataChannel) -> Void,
+    onPeerClose: (String) -> Void,
+): Result WebRtcAnswer String =
+    acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true, ipv6)
 
 def acceptOffer(
     srv: WebRtcServer,
@@ -424,6 +438,7 @@ def acceptOffer(
     onChannelClose: (DataChannel) -> Void,
     onPeerClose: (String) -> Void,
     direct: Bool,
+    ipv6: Bool,
 ): Result WebRtcAnswer String = {
     let offer = parseWebRtcOffer(offerSdp)?;
     let localUfrag = randomIceToken(8)?;
@@ -433,7 +448,7 @@ def acceptOffer(
     let sctpSeed = sctpNewSeed()?;
     reservePeerSlot(srv, cfg.maxPeers)?;
 
-    match (if (direct) udpBindDualStack(0) else udpBind("0.0.0.0", 0)) {
+    match (if (ipv6) udpBindDualStack(0) else udpBind("0.0.0.0", 0)) {
         Err(e) -> {
             let _ = atomicAdd(srv.activePeers, -1);
             Err(e)
@@ -523,8 +538,8 @@ def acceptOffer(
                                     let c = vecGetOr(offer.candidates, @ci, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
                                     let allowed = (c.typ == "host" || c.typ == "srflx" || c.typ == "prflx") &&
                                         match parseIpv4Quad(c.ip) {
-                                            Some((a, _, _, _)) -> a > 0 && a != 127 && a < 224,
-                                            None -> true,
+                                            Some((a, b, _, _)) -> a > 0 && a != 127 && a < 224 && !(a == 169 && b == 254),
+                                            None -> ipv6,
                                         };
                                     if (!direct || (allowed && @ci < 16)) candListCell <- Cons((c.ip, c.port), @candListCell);
                                     ci <- @ci - 1

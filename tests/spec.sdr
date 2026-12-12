@@ -43,7 +43,7 @@ use net.dtls.{
     dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated, dtlsRead, dtlsWrite, dtlsDrain,
     dtlsDrainChecked, dtlsPeerFingerprint
 }
-use net.ice.{iceGatherSrflx,
+use net.ice.{IceCandidate, iceGatherSrflx,
     crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse,
     stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
     stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
@@ -57,7 +57,7 @@ use net.sctp.{
 }
 use net.webrtc.{
     DataChannel, WebRtcConfig, webrtcDefaultConfig, webrtcServerNew, webrtcServerClose,
-    webrtcServerFingerprint, webrtcAcceptOffer, webrtcAcceptOfferWithClose,
+    webrtcServerFingerprint, webrtcAcceptDirectOfferWithIpv6, webrtcAcceptOffer, webrtcAcceptOfferWithClose,
     dcSendText, dcClosePeer
 }
 
@@ -1085,6 +1085,17 @@ def testLiveWebRtcLoopback(): Result Void String = {
         idleTimeoutMs: 10000,
         maxPeers: 4,
     };
+    let restricted = webrtcServerNew()?;
+    let v4 = webrtcAcceptDirectOfferWithIpv6(restricted, offerSdp, cfg, false,
+        _ -> (), (_, _) -> (), _ -> (), _ -> ())?;
+    let local = parseWebRtcOffer(v4.sdp)?;
+    let i4 = cell 0;
+    while (@i4 < vecLen(local.candidates)) {
+        let c = vecGetOr(local.candidates, @i4, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
+        assertTrue("IPv4 direct-only", !isIpv6Addr(c.ip) && c.ip != "127.0.0.1" && c.typ == "host")?;
+        i4 <- @i4 + 1
+    };
+    webrtcServerClose(restricted);
     let peerClosedBox = std.conc.atomicNew(0);
     let ans = webrtcAcceptOfferWithClose(
         srv,
