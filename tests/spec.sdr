@@ -2056,6 +2056,37 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
     Ok(())
 }
 
+use net.tls.{tlsListen,tlsAccept,tlsHandshake,tlsListenerPort,tlsListenerClose,tlsRead,tlsWrite,tlsClose,tlsConnectInsecure}
+use sys.proc.{run,command,Exited,Output}
+use sys.fs.{mkdirAll,removeDirAll}
+def testTlsListener():Result Void String = {
+    let dir = "build/tls-test-"+intToStr(monotonicMs());
+    mkdirAll(dir)?;
+    let cert = dir+"/chain.pem";
+    let key = dir+"/key.pem";
+    match run(command("openssl",["req","-x509","-nodes","-newkey","rsa:2048","-subj","/CN=localhost","-days","1","-keyout",key,"-out",cert]))? {
+        Output {status:Exited(0),stdout:_,stderr:_} -> (),_ -> Err("test certificate generation failed")?,
+    };
+    let srv = tlsListen("127.0.0.1",0,cert,key)?;
+    let _ = removeDirAll(dir);
+    let port = tlsListenerPort(srv);
+    assertTrue("server port",port>0)?;
+    assertTrue("listener poll",match tlsAccept(srv,1) {Ok(None)->true,_ -> false})?;
+    let task = spawn(() -> {
+        let client = tlsConnectInsecure("127.0.0.1",port,3000)?;
+        let r = tlsRead(client,16);
+        tlsClose(client);
+        r
+    });
+    let peer = match tlsAccept(srv,3000)? {Some(p)->Ok(p),None->Err("accept timeout")}?;
+    tlsListenerClose(srv);
+    let stream = tlsHandshake(peer,3000)?;
+    tlsWrite(stream,"hello")?;
+    tlsClose(stream);
+    let msg = await(task)?;
+    assertTrue("server handoff",msg=="hello")
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
@@ -2068,6 +2099,7 @@ def runAllTests(): Result Void String = {
     testWebRtcRemoteShutdownDrain()?;
     testWebRtcShutdownProgressAndStall()?;
     testQuicStunDemuxAndMultiStream()?;
+    testTlsListener()?;
     testLiveHttps()?;
     Ok(())
 }
