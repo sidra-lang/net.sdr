@@ -8,16 +8,16 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesToString, bytesWithPtr}
-use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
+use std.conc.{MVar, mvarNew, mvarTake, mvarPut, spawn, chanNew, chanSend, chanTryRecv, chanClose}
 use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.rand.{fromEntropy, nextInt}
 use sys.env.{hostOs}
 use sys.fs.{fileExists, readFile}
-use sys.time.{monotonicMs}
+use sys.time.{monotonicMs, sleepMs}
 use sys.ffi.{
     allocBytes, setByte, byteAt, readU16Le, writeU16Le, readI32Le, writeI32Le, readI64Le, writeI64Le,
-    ptrFromInt, dlSymDefault
+    ptrFromInt, dlSymDefault, toString
 }
 
 extern "socket" def c_socket(domain: Int32, sockType: Int32, proto: Int32): Int32
@@ -33,6 +33,8 @@ extern "fcntl" def c_fcntl2(fd: Int32, cmd: Int32): Int32
 extern "close" def c_close(fd: Int32): Int32
 extern "getifaddrs" def c_getifaddrs(outPtr: Ptr): Int32
 extern "freeifaddrs" def c_freeifaddrs(ifa: Ptr): Void
+extern "getaddrinfo" def c_getaddrinfo(node: String, service: String, hints: Ptr, resOut: Ptr): Int32
+extern "freeaddrinfo" def c_freeaddrinfo(res: Ptr): Void
 extern "getpid" def c_getpid(): Int32
 
 // Non-variadic 3-arg Darwin syscall stub (`__fcntl`, macOS 14+ libsystem_kernel) & errno accessor via dlsym.
@@ -771,8 +773,24 @@ pub def udpPrimaryIpv6(): String = primaryV6(false)
 
 use std.list.{listAppend, listRev, listAny, listLen}
 
+/// Return `true` if `name` is an iOS cellular PDP interface (`pdp_ip*`).
+pub def isCellularInterfaceName(name: String): Bool =
+    strStartsWith(name, "pdp_ip")
+
+/// Decide whether an interface's `ifa_flags` and name are eligible for direct host candidates.
+/// Allows `IFF_UP` non-loopback non-P2P interfaces for all families, and also allows iOS
+/// cellular `pdp_ip*` interfaces (which carry `IFF_POINTOPOINT`) for global IPv6 (`family == 6`).
+pub def isAllowedHostInterface(flags: Int, name: String, family: Int): Bool =
+    if ((flags & 9) != 1) {
+        false
+    } else if ((flags & 16) == 0) {
+        true
+    } else {
+        family == 6 && isCellularInterfaceName(name)
+    }
+
 /// Non-loopback interfaces, grouped by address family. Skip point-to-point
-/// tunnels and reserve room for both ULA and globally routed IPv6.
+/// tunnels (except iOS cellular `pdp_ip*` global IPv6) and reserve room for both ULA and globally routed IPv6.
 def interfaceHosts(family: Int): List String = {
     let headSlot = allocBytes(8);
     writeI64Le(headSlot, 0, 0);
@@ -787,7 +805,14 @@ def interfaceHosts(family: Int): List String = {
                         None -> break,
                         Some(ifa) -> {
                             cur <- ptrFromInt(readI64Le(ifa, 0));
-                            if ((readI32Le(ifa, 16) & 25) != 1) continue;
+                            let flags = readI32Le(ifa, 16);
+                            let ifName = if ((flags & 16) != 0) {
+                                match ptrFromInt(readI64Le(ifa, 8)) {
+                                    Some(np) -> toString(np),
+                                    None -> "",
+                                }
+                            } else "";
+                            if (!isAllowedHostInterface(flags, ifName, family)) continue;
                             match ptrFromInt(readI64Le(ifa, 24)) {
                                 None -> (),
                                 Some(sa) -> {
@@ -1124,16 +1149,171 @@ def vecContainsStr(v: Vec String, target: String): Bool = {
     @found
 }
 
-/// Resolve a hostname (or IPv4 literal) to an IPv4 string using validated DNS-over-UDP.
+def isUsableResolvedIpv4(a: Int, b: Int): Bool =
+    a > 0 && a < 224 && !(a == 198 && (b == 18 || b == 19))
+
+def isUsableResolvedIpv6(raw: Bytes): Bool =
+    if (bytesLen(raw) != 16 || isIpv4MappedBytes(raw)) {
+        false
+    } else {
+        let b0 = bytesGet(raw, 0) & 255;
+        let b1 = bytesGet(raw, 1) & 255;
+        let b2 = bytesGet(raw, 2) & 255;
+        let b3 = bytesGet(raw, 3) & 255;
+        let isGlobal = (b0 & 224) == 32;
+        let isUla = (b0 & 254) == 252;
+        let isNat64 = b0 == 0 && b1 == 100 && b2 == 255 && b3 == 155;
+        let isLoopback = formatIpv6(raw) == "::1";
+        isGlobal || isUla || isNat64 || isLoopback
+    }
+
+def systemResolveOnce(host: String, wantAf: Int): Option String = {
+    let hints = allocBytes(48);
+    let zi = cell 0;
+    while (@zi < 48) { setByte(hints, @zi, 0); zi <- @zi + 1 };
+    writeI32Le(hints, 4, wantAf);
+    writeI32Le(hints, 8, 2); // SOCK_DGRAM
+    let resOut = allocBytes(8);
+    writeI64Le(resOut, 0, 0);
+    let rc = i32ToInt(c_getaddrinfo(host, "0", hints, resOut));
+    if (rc != 0) {
+        None
+    } else {
+        match ptrFromInt(readI64Le(resOut, 0)) {
+            None -> None,
+            Some(head) -> {
+                let addrOff = if (isDarwin()) 32 else 24;
+                let v4 = cell None;
+                let v6 = cell None;
+                let cur = cell Some(head);
+                while (match @cur { Some(_) -> true, None -> false }) {
+                    match @cur {
+                        None -> (),
+                        Some(ai) -> {
+                            cur <- ptrFromInt(readI64Le(ai, 40));
+                            let fam = readI32Le(ai, 4);
+                            match ptrFromInt(readI64Le(ai, addrOff)) {
+                                None -> (),
+                                Some(sa) ->
+                                    if (fam == 2 && (wantAf == 0 || wantAf == 2) && match @v4 { None -> true, Some(_) -> false }) {
+                                        let a = byteAt(sa, 4) & 255;
+                                        let b = byteAt(sa, 5) & 255;
+                                        let c = byteAt(sa, 6) & 255;
+                                        let d = byteAt(sa, 7) & 255;
+                                        if (isUsableResolvedIpv4(a, b)) {
+                                            v4 <- Some(formatIpv4Quad(a, b, c, d))
+                                        }
+                                    } else if (fam == afInet6() && (wantAf == 0 || wantAf == afInet6()) && match @v6 { None -> true, Some(_) -> false }) {
+                                        let raw = bytesNew();
+                                        let k = cell 0;
+                                        while (@k < 16) {
+                                            bytesPushByte(raw, byteAt(sa, 8 + @k) & 255);
+                                            k <- @k + 1
+                                        };
+                                        if (isUsableResolvedIpv6(raw)) {
+                                            v6 <- Some(formatIpv6(raw))
+                                        }
+                                    },
+                            }
+                        },
+                    }
+                };
+                c_freeaddrinfo(head);
+                if (wantAf == 2) @v4
+                else if (wantAf == afInet6()) @v6
+                else match @v4 { Some(ip) -> Some(ip), None -> @v6 }
+            },
+        }
+    }
+}
+
+def systemResolveTimed(host: String, wantAf: Int, timeoutMs: Int): Option String = {
+    let ch = chanNew(1);
+    let _ = spawn(() -> {
+        let res = systemResolveOnce(host, wantAf);
+        let _ = chanSend(ch, res);
+        ()
+    });
+    let deadline = monotonicMs() + (if (timeoutMs <= 0) 800 else timeoutMs);
+    let out = cell None;
+    let done = cell false;
+    while (!@done && monotonicMs() < deadline) {
+        match chanTryRecv(ch) {
+            Some(v) -> { out <- v; done <- true },
+            None -> sleepMs(5),
+        }
+    };
+    chanClose(ch);
+    @out
+}
+
+/// Resolve a hostname (or IPv4 literal) to an IPv4 string, preferring the OS resolver (compatible with iOS/cellular)
+/// and falling back to validated DNS-over-UDP when the OS resolver returns no usable IP (e.g. Fake-IP proxy).
 pub def udpResolveIpv4(host: String, timeoutMs: Int): Result String String =
     match parseIpv4Quad(host) {
         Some(_) -> Ok(host),
-        None -> dnsLookup(host, timeoutMs, 1),
+        None -> {
+            let budget = if (timeoutMs <= 0) 1500 else timeoutMs;
+            let sysBudget = if (budget > 600) budget * 2 / 3 else budget;
+            let t0 = monotonicMs();
+            match systemResolveTimed(host, 2, sysBudget) {
+                Some(ip) -> Ok(ip),
+                None -> {
+                    let rem = budget - (monotonicMs() - t0);
+                    if (rem <= 30) Err("DNS lookup failed for " + host)
+                    else dnsLookup(host, rem, 1)
+                },
+            }
+        },
     }
 
+/// Resolve a hostname (or IPv6 literal) to an IPv6 string, preferring the OS resolver (including NAT64)
+/// and falling back to validated DNS-over-UDP.
 pub def udpResolveIpv6(host: String, timeoutMs: Int): Result String String =
     match parseIpv6(host) {
-        Some(raw) -> Ok(formatIpv6(raw)), None -> dnsLookup(host, timeoutMs, 28),
+        Some(raw) -> Ok(formatIpv6(raw)),
+        None -> {
+            let budget = if (timeoutMs <= 0) 1500 else timeoutMs;
+            let sysBudget = if (budget > 600) budget * 2 / 3 else budget;
+            let t0 = monotonicMs();
+            match systemResolveTimed(host, afInet6(), sysBudget) {
+                Some(ip) -> Ok(ip),
+                None -> {
+                    let rem = budget - (monotonicMs() - t0);
+                    if (rem <= 30) Err("DNS lookup failed for " + host)
+                    else dnsLookup(host, rem, 28)
+                },
+            }
+        },
+    }
+
+/// Resolve a hostname (or IPv4/IPv6 literal) to a routable IPv4 or IPv6 address (prefers IPv4, supports NAT64/IPv6).
+pub def udpResolveHost(host: String, timeoutMs: Int): Result String String =
+    match parseIpv4Quad(host) {
+        Some(_) -> Ok(host),
+        None -> match parseIpv6(host) {
+            Some(raw) -> Ok(formatIpv6(raw)),
+            None -> {
+                let budget = if (timeoutMs <= 0) 1500 else timeoutMs;
+                let sysBudget = if (budget > 600) budget * 2 / 3 else budget;
+                let t0 = monotonicMs();
+                match systemResolveTimed(host, 0, sysBudget) {
+                    Some(ip) -> Ok(ip),
+                    None -> {
+                        let rem = budget - (monotonicMs() - t0);
+                        if (rem <= 30) Err("DNS lookup failed for " + host)
+                        else match dnsLookup(host, rem / 2 + 1, 1) {
+                            Ok(ip) -> Ok(ip),
+                            Err(_) -> {
+                                let rem2 = budget - (monotonicMs() - t0);
+                                if (rem2 <= 20) Err("DNS lookup failed for " + host)
+                                else dnsLookup(host, rem2, 28)
+                            },
+                        }
+                    },
+                }
+            },
+        },
     }
 
 def dnsLookup(host: String, timeoutMs: Int, kind: Int): Result String String = {
