@@ -2115,7 +2115,16 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
     Ok(())
 }
 
-use net.tls.{tlsListen,tlsAccept,tlsHandshake,tlsListenerPort,tlsListenerClose,tlsRead,tlsWrite,tlsClose,tlsConnectInsecure}
+use std.conc.{fiberSpawn, fiberAwait, fiberWaitAll}
+use sys.time.{sleepMs}
+use net.http.{httpRequestOn}
+use net.ws.{wsUpgradeClient}
+use net.tls.{
+    TlsStream, tlsListen, tlsAccept, tlsAcceptBlocking, tlsHandshake, tlsDiscard,
+    tlsListenerPort, tlsListenerClose, tlsRead, tlsReadPtr, tlsReadExactPtr, tlsPeekPtr,
+    tlsWrite, tlsPollRead, tlsSetReadTimeout, tlsShutdownTransport, tlsClose,
+    tlsConnectInsecure, tlsConnectWithTimeout,
+}
 use sys.proc.{run,command,Exited,Output}
 use sys.fs.{mkdirAll,removeDirAll,writeFile}
 def testTlsListener():Result Void String = {
@@ -2149,6 +2158,260 @@ def testTlsListener():Result Void String = {
     assertTrue("server handoff",msg=="hello")
 }
 
+def makePatternString(seed: Int, totalLen: Int): String = {
+    let b = bytesNew();
+    let i = cell 0;
+    while (@i < totalLen) {
+        bytesPushByte(b, 65 + ((@i + seed) % 26));
+        i <- @i + 1
+    };
+    bytesToString(b)
+}
+
+def testFiberConcurrentTlsHttpWs(): Result Void String = {
+    let dir = "build/tls-fiber-test-" + intToStr(monotonicMs());
+    mkdirAll(dir)?;
+    let cert = dir + "/chain.pem";
+    let key = dir + "/key.pem";
+    let config = dir + "/test.cnf";
+    writeFile(config, "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=localhost\n")?;
+    match run(command("openssl", [
+        "req", "-config", config, "-x509", "-nodes", "-newkey", "rsa:2048",
+        "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", cert,
+    ]))? {
+        Output { status: Exited(0), stdout: _, stderr: _ } -> (),
+        Output { status: _, stdout: _, stderr: err } -> Err("fiber tls cert gen failed: " + err)?,
+    };
+
+    // 1. Concurrent 24-connection Fiber TLS echo + 48 KiB multi-record transfer + peek + clean EOF
+    let srv = tlsListen("127.0.0.1", 0, cert, key)?;
+    let port = tlsListenerPort(srv);
+    let numConns = 24;
+    let largeLen = 49152; // 48 KiB > 3x TLS max record size (16 KiB)
+
+    let acceptLoop = fiberSpawn(() -> {
+        let handlers: Cell (List (std.conc.Fiber (Result Void String))) = cell Nil;
+        let accepted = cell 0;
+        let acceptErr = cell "";
+        while (@accepted < numConns && strLen(@acceptErr) == 0) {
+            match tlsAcceptBlocking(srv) {
+                Err(e) -> acceptErr <- e,
+                Ok(pending) -> {
+                    accepted <- @accepted + 1;
+                    let hf = fiberSpawn(() -> {
+                        let s = tlsHandshake(pending, 5000)?;
+                        let buf = allocBytes(largeLen);
+                        let _ = tlsReadExactPtr(s, buf, largeLen)?;
+                        let payload = sliceToString(buf, largeLen);
+                        let _ = tlsWrite(s, payload)?;
+                        tlsClose(s);
+                        Ok(())
+                    });
+                    handlers <- Cons(hf, @handlers)
+                },
+            }
+        };
+        if (strLen(@acceptErr) > 0) {
+            Err(@acceptErr)
+        } else {
+            let results = fiberWaitAll(@handlers);
+            let cur = cell results;
+            let firstErr = cell "";
+            while (match @cur { Nil -> false, Cons(_, _) -> true } && strLen(@firstErr) == 0) {
+                match @cur {
+                    Nil -> (),
+                    Cons(Ok(()), rest) -> cur <- rest,
+                    Cons(Err(e), rest) -> { firstErr <- e; cur <- rest },
+                }
+            };
+            if (strLen(@firstErr) > 0) Err(@firstErr) else Ok(())
+        }
+    });
+
+    let clientFibers: Cell (List (std.conc.Fiber (Result Void String))) = cell Nil;
+    let ci = cell 0;
+    while (@ci < numConns) {
+        let idx = @ci;
+        let cf = fiberSpawn(() -> {
+            let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+            let want = makePatternString(idx, largeLen);
+            let _ = tlsWrite(cli, want)?;
+            let pbuf = allocBytes(8);
+            let pn = tlsPeekPtr(cli, pbuf, 8)?;
+            if (pn <= 0 || sliceToString(pbuf, pn) != strSlice(want, 0, pn)) {
+                tlsClose(cli);
+                Err("fiber TLS peek mismatch on conn " + intToStr(idx))
+            } else {
+                let rbuf = allocBytes(largeLen);
+                let _ = tlsReadExactPtr(cli, rbuf, largeLen)?;
+                let got = sliceToString(rbuf, largeLen);
+                let eofStr = tlsRead(cli, 16)?;
+                tlsClose(cli);
+                tlsClose(cli); // idempotent close
+                if (got != want) Err("fiber TLS 48KiB roundtrip mismatch on conn " + intToStr(idx))
+                else if (strLen(eofStr) != 0) Err("expected clean TLS EOF on conn " + intToStr(idx))
+                else Ok(())
+            }
+        });
+        clientFibers <- Cons(cf, @clientFibers);
+        ci <- idx + 1
+    };
+
+    let cliResults = fiberWaitAll(@clientFibers);
+    let _ = fiberAwait(acceptLoop)?;
+    let curCli = cell cliResults;
+    while (match @curCli { Nil -> false, Cons(_, _) -> true }) {
+        match @curCli {
+            Nil -> (),
+            Cons(r, rest) -> { r?; curCli <- rest },
+        }
+    };
+
+    // 2. Fiber tlsPollRead (idle false -> active true), read timeout, and concurrent cert-error isolation (zero _Thread_local leakage)
+    let badSrv = tlsListen("127.0.0.1", 0, cert, key)?;
+    let badPort = tlsListenerPort(badSrv);
+    let slowSrv = fiberSpawn(() -> {
+        let p1 = tlsAcceptBlocking(srv)?;
+        let s1 = tlsHandshake(p1, 5000)?;
+        sleepMs(120);
+        let _ = tlsWrite(s1, "delayed-ok")?;
+        sleepMs(260);
+        tlsClose(s1);
+        Ok(())
+    });
+    let pollAndTimeoutCli = fiberSpawn(() -> {
+        let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        let idleReady = tlsPollRead(cli, 30)?;
+        assertTrue("fiber tlsPollRead idle == false", !idleReady)?;
+        let activeReady = tlsPollRead(cli, 1000)?;
+        assertTrue("fiber tlsPollRead active == true", activeReady)?;
+        let msg = tlsRead(cli, 32)?;
+        assertEqStr("fiber tlsRead after tlsPollRead", msg, "delayed-ok")?;
+        tlsSetReadTimeout(cli, 60)?;
+        let t0 = monotonicMs();
+        let timedOut = match tlsRead(cli, 32) {
+            Ok(_) -> false,
+            Err(_) -> true,
+        };
+        let dt = monotonicMs() - t0;
+        tlsClose(cli);
+        assertTrue("fiber tlsRead timed out cleanly", timedOut && dt >= 40 && dt < 1500)?;
+        Ok(())
+    });
+    let badCertSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(badSrv)?;
+        let _ = tlsHandshake(p, 2000);
+        Ok(())
+    });
+    let badCertCli = fiberSpawn(() -> {
+        match tlsConnectWithTimeout("127.0.0.1", badPort, 2000) {
+            Ok(s) -> { tlsClose(s); Err("self-signed cert unexpectedly verified") },
+            Err(e) -> assertTrue("cert verify error non-empty (no TLS err loss)", strLen(e) > 5),
+        }
+    });
+    let _ = fiberAwait(pollAndTimeoutCli)?;
+    let _ = fiberAwait(slowSrv)?;
+    let _ = fiberAwait(badCertCli)?;
+    let _ = fiberAwait(badCertSrv)?;
+    tlsListenerClose(badSrv);
+
+    // 3. tlsShutdownTransport wakes a Fiber blocked inside tlsRead
+    let wakeSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        sleepMs(400);
+        tlsClose(s);
+        Ok(())
+    });
+    let wakeCli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+    let _ = tlsSetReadTimeout(wakeCli, 5000);
+    let readerFiber = fiberSpawn(() -> tlsRead(wakeCli, 32));
+    let wakerFiber = fiberSpawn(() -> {
+        sleepMs(50);
+        let _ = tlsShutdownTransport(wakeCli);
+        ()
+    });
+    let tWake0 = monotonicMs();
+    let _ = fiberAwait(readerFiber);
+    let wakeDt = monotonicMs() - tWake0;
+    fiberAwait(wakerFiber);
+    tlsClose(wakeCli);
+    let _ = fiberAwait(wakeSrv)?;
+    assertTrue("tlsShutdownTransport wakes blocked Fiber promptly", wakeDt < 1500)?;
+
+    // 4. Concurrent HTTPS (`httpRequestOn` over `TlsStream`) + WSS (`wsAccept`/`wsUpgradeClient` over `TlsStream`) in Fibers
+    let protoSrv = fiberSpawn(() -> {
+        let p1 = tlsAcceptBlocking(srv)?;
+        let p2 = tlsAcceptBlocking(srv)?;
+        let handleProto = (p: net.tls.TlsPending) -> fiberSpawn(() -> {
+            let s = tlsHandshake(p, 5000)?;
+            let peekBuf = allocBytes(32);
+            let pn = tlsPeekPtr(s, peekBuf, 32)?;
+            let prefix = sliceToString(peekBuf, pn);
+            if (strStartsWith(prefix, "GET /ws ")) {
+                let ws = wsAccept(s)?;
+                match wsRecv(ws) {
+                    Ok(WsText(m)) -> {
+                        wsSendText(ws, "wss:" + m)?;
+                        wsClose(ws);
+                        Ok(())
+                    },
+                    _ -> { wsClose(ws); Err("unexpected wss frame") },
+                }
+            } else {
+                let req = tlsRead(s, 1024)?;
+                assertTrue("TLS HTTP request arrived", strContains(req, "GET /fiber-tls HTTP/1.1"))?;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfiber-ok!";
+                tlsWrite(s, resp)?;
+                tlsClose(s);
+                Ok(())
+            }
+        });
+        let f1 = handleProto(p1);
+        let f2 = handleProto(p2);
+        fiberAwait(f1)?;
+        fiberAwait(f2)?;
+        Ok(())
+    });
+    let httpCli = fiberSpawn(() -> {
+        let s = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        let resp = httpRequestOn(s, "GET", "127.0.0.1", port, 443, "/fiber-tls", Nil, "")?;
+        assertTrue("Fiber HTTPS status 200", resp.status == 200)?;
+        assertEqStr("Fiber HTTPS body", resp.body, "fiber-ok!")?;
+        Ok(())
+    });
+    let wsCli = fiberSpawn(() -> {
+        let s = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        let ws = wsUpgradeClient(s, "127.0.0.1", "/ws", "")?;
+        wsSendTextMasked(ws, "hello-wss-fiber")?;
+        let r = wsRecv(ws)?;
+        wsClose(ws);
+        match r {
+            WsText(txt) -> assertEqStr("Fiber WSS echo", txt, "wss:hello-wss-fiber"),
+            _ -> Err("expected WsText from Fiber WSS"),
+        }
+    });
+    fiberAwait(httpCli)?;
+    fiberAwait(wsCli)?;
+    fiberAwait(protoSrv)?;
+
+    // 5. tlsListenerClose wakes parked tlsAccept immediately
+    let parkedAccept = fiberSpawn(() -> tlsAccept(srv, 5000));
+    sleepMs(40);
+    let tClose0 = monotonicMs();
+    tlsListenerClose(srv);
+    let parkedRes = fiberAwait(parkedAccept);
+    let closeDt = monotonicMs() - tClose0;
+    assertTrue("tlsListenerClose wakes parked tlsAccept with Err promptly", match parkedRes {
+        Err(_) -> closeDt < 1500,
+        _ -> false,
+    })?;
+
+    let _ = removeDirAll(dir);
+    printLn("  [PASS] net.tls + net.http + net.ws: 24-conn Fiber BIO_pair TLS (48KiB), timeouts, pollRead, HTTPS & WSS");
+    Ok(())
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
@@ -2162,6 +2425,7 @@ def runAllTests(): Result Void String = {
     testWebRtcShutdownProgressAndStall()?;
     testQuicStunDemuxAndMultiStream()?;
     testTlsListener()?;
+    testFiberConcurrentTlsHttpWs()?;
     testLiveHttps()?;
     Ok(())
 }
