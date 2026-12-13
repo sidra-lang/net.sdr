@@ -29,7 +29,8 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use net.stream.{ByteStream, streamReadPtr, streamPeekPtr, streamWrite}
 use net.udp.{
     udpBind, udpBindReuse, udpBindDualStack, udpLocalPort, udpIsCloseOnExec, udpSendTo,
-    udpRecvTimeout, udpClose, udpPrimaryIpv4, udpPrimaryIpv6, parseIpv6, formatIpv6, isIpv6Addr
+    udpRecvTimeout, udpClose, udpPrimaryIpv4, udpPrimaryIpv6, parseIpv6, formatIpv6, isIpv6Addr,
+    isCellularInterfaceName, isAllowedHostInterface, udpResolveHost
 }
 use net.quic.{
     QuicServer, QuicConn, QuicStream, quicServerBind, quicServerLocalPort, quicServerFingerprint,
@@ -1952,6 +1953,19 @@ def testUdpIpv6AndDualStack(): Result Void String = {
     udpClose(r1);
     let _ = udpPrimaryIpv6();
 
+    // Cellular PDP interface policy & system DNS resolution
+    assertTrue("pdp_ip0 is cellular", isCellularInterfaceName("pdp_ip0"))?;
+    assertTrue("utun0 is not cellular", !isCellularInterfaceName("utun0"))?;
+    assertTrue("pdp_ip0 IFF_UP|IFF_POINTOPOINT allowed for global IPv6", isAllowedHostInterface(17, "pdp_ip0", 6))?;
+    assertTrue("pdp_ip0 IFF_UP|IFF_POINTOPOINT skipped for IPv4", !isAllowedHostInterface(17, "pdp_ip0", 4))?;
+    assertTrue("utun0 IFF_UP|IFF_POINTOPOINT skipped for IPv6", !isAllowedHostInterface(17, "utun0", 6))?;
+    assertTrue("en0 IFF_UP allowed for IPv4 & IPv6", isAllowedHostInterface(1, "en0", 4) && isAllowedHostInterface(1, "en0", 6))?;
+    assertTrue("lo0 IFF_UP|IFF_LOOPBACK skipped", !isAllowedHostInterface(9, "lo0", 4) && !isAllowedHostInterface(9, "lo0", 6))?;
+    assertEqStr("udpResolveHost IPv4 literal", udpResolveHost("1.1.1.1", 500)?, "1.1.1.1")?;
+    assertEqStr("udpResolveHost IPv6 literal", udpResolveHost("2001:db8::1", 500)?, "2001:db8::1")?;
+    let lh = udpResolveHost("localhost", 1000)?;
+    assertTrue("udpResolveHost localhost", lh == "127.0.0.1" || lh == "::1")?;
+
     printLn("  [PASS] net.udp: IPv6 parse/format, dual-stack IPv4+IPv6 single-socket & SO_REUSEPORT");
     Ok(())
 }
@@ -2068,6 +2082,18 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
     udpClose(probe);
     let second = quicServerBind("::", 0, "net-test/2")?;
     assertTrue("live v6 demux", match quicServerGatherSrflx(second, endpoints, 800) { Some(("::1", p)) -> p == quicServerLocalPort(second), _ -> false })?;
+    // Parallel STUN resolution: an unresolvable/slow first server must not block a fast second server.
+    let mixedEps = vecNew();
+    vecPush(mixedEps, "stun:nonexistent.invalid:3478");
+    vecPush(mixedEps, "stun:[::1]:" + intToStr(port));
+    let probePar = udpBindDualStack(0)?;
+    let tPar0 = monotonicMs();
+    assertTrue("parallel iceGatherSrflx bypasses bad first STUN", match iceGatherSrflx(probePar, mixedEps, 1000) { Some(("::1", p)) -> p == udpLocalPort(probePar), _ -> false })?;
+    assertTrue("parallel iceGatherSrflx completes promptly", monotonicMs() - tPar0 < 900)?;
+    udpClose(probePar);
+    let tPar1 = monotonicMs();
+    assertTrue("parallel quicServerGatherSrflx bypasses bad first STUN", match quicServerGatherSrflx(second, mixedEps, 1000) { Some(("::1", p)) -> p == quicServerLocalPort(second), _ -> false })?;
+    assertTrue("parallel quicServerGatherSrflx completes promptly", monotonicMs() - tPar1 < 900)?;
     quicServerClose(second);
     let last = cell "";
     for addr in ["::1", "127.0.0.1"] {

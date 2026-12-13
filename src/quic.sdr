@@ -14,7 +14,8 @@ use std.bytes.{
     Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr, bytesToString, bytesWithPtr
 }
 use std.conc.{
-    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarRead, mvarPut, mvarTake, spawn
+    AtomicInt, MVar, atomicLoad, atomicNew, atomicStore, mvarNew, mvarRead, mvarPut, mvarTake, spawn,
+    chanNew, chanSend, chanTryRecv, chanClose
 }
 use std.str.{intToStr, parseInt, strTrim}
 use std.vec.{Vec, vecNew, vecLen, vecGetOr}
@@ -60,7 +61,7 @@ def lastQuicErr(fallback: String): String = {
 
 data StunWaiter {
     txIdHex: String,
-    endpoints: List (String, Int),
+    endpoints: MVar (List (String, Int)),
     result: MVar (Option (String, Int)),
 }
 
@@ -148,7 +149,7 @@ def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
                 let gotHex = bytesToHex(pkt.txId);
                 let wOpt = mvarTake(core.stunWaiter);
                 match wOpt {
-                    Some(w) if (w.txIdHex == gotHex && listAny(w.endpoints, ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
+                    Some(w) if (w.txIdHex == gotHex && listAny(mvarRead(w.endpoints), ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
                         mvarPut(core.stunWaiter, None);
                         let _ = mvarTake(w.result);
                         mvarPut(w.result, Some((pkt.mappedIp, pkt.mappedPort)))
@@ -209,37 +210,76 @@ def pumpEndpointLoop(core: EndpointCore): Void = {
 use std.list.listAny
 
 def gatherSrflxOnCore(core: EndpointCore, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
-    let deadline = monotonicMs() + (if (timeoutMs < 100) 100 else timeoutMs);
-    let txId = match stunRandomTxId() { Ok(id) -> Some(id), _ -> None }?;
-    let req = stunBuildDiscoveryRequest(txId);
-    let resBox: MVar (Option (String, Int)) = mvarNew(None);
-    let targets = cell Nil;
-    let index = cell 0;
-    while (@index < vecLen(stunServers)) {
-        let spec = vecGetOr(stunServers, @index, "");
-        index <- @index + 1;
-        let rem = deadline - monotonicMs();
-        if (rem <= 0) break;
-        match parseStunHostPort(spec) {
-            Some((host, port)) -> match resolveStunHost(host, if (rem > 450) 450 else rem) {
-                Ok(ip) -> targets <- Cons((ip, port), @targets),
-                Err(_) -> (),
-            },
-            None -> (),
-        }
-    };
-    let id = bytesToHex(txId);
-    let prior = mvarTake(core.stunWaiter);
-    if (match prior { Some(_) -> true, None -> false } || match @targets { Nil -> true, _ -> false }) {
-        mvarPut(core.stunWaiter, prior);
+    let n = vecLen(stunServers);
+    if (n == 0) {
         None
     } else {
-        mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: id, result: resBox, endpoints: @targets }));
-        for (ip, port) in @targets { let _ = udpSendTo(core.sock, ip, port, req); () };
-        while (monotonicMs() < deadline && match mvarRead(resBox) { None -> true, _ -> false }) { sleepMs(10) };
-        let current = mvarTake(core.stunWaiter);
-        mvarPut(core.stunWaiter, match current { Some(w) if (w.txIdHex == id) -> None, _ -> current });
-        mvarRead(resBox)
+        let budget = if (timeoutMs < 100) 100 else timeoutMs;
+        let started = monotonicMs();
+        let deadline = started + budget;
+        let txId = match stunRandomTxId() { Ok(id) -> Some(id), _ -> None }?;
+        let req = stunBuildDiscoveryRequest(txId);
+        let resBox: MVar (Option (String, Int)) = mvarNew(None);
+        let epsBox: MVar (List (String, Int)) = mvarNew(Nil);
+        let id = bytesToHex(txId);
+        let prior = mvarTake(core.stunWaiter);
+        if (match prior { Some(_) -> true, None -> false }) {
+            mvarPut(core.stunWaiter, prior);
+            None
+        } else {
+            mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: id, result: resBox, endpoints: epsBox }));
+            let resolvedCh = chanNew(if (n < 4) 4 else n);
+            let pendingRes = cell 0;
+            let index = cell 0;
+            while (@index < n) {
+                let spec = vecGetOr(stunServers, @index, "");
+                index <- @index + 1;
+                match parseStunHostPort(spec) {
+                    Some((host, port)) -> {
+                        pendingRes <- @pendingRes + 1;
+                        let dnsBudget = if (budget > 700) 700 else budget;
+                        let _ = spawn(() -> {
+                            let res = match resolveStunHost(host, dnsBudget) {
+                                Ok(ip) -> Some((ip, port)),
+                                Err(_) -> None,
+                            };
+                            let _ = chanSend(resolvedCh, res);
+                            ()
+                        });
+                        ()
+                    },
+                    None -> (),
+                }
+            };
+            let retried = cell false;
+            while (monotonicMs() < deadline && match mvarRead(resBox) { None -> true, _ -> false }) {
+                let drained = cell true;
+                while (@drained) {
+                    match chanTryRecv(resolvedCh) {
+                        Some(Some((ip, port))) -> {
+                            pendingRes <- @pendingRes - 1;
+                            let curEps = mvarTake(epsBox);
+                            let exists = listAny(curEps, ((eip, ep)) -> eip == ip && ep == port);
+                            mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
+                            if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () }
+                        },
+                        Some(None) -> pendingRes <- @pendingRes - 1,
+                        None -> drained <- false,
+                    }
+                };
+                let epsNow = mvarRead(epsBox);
+                if (@pendingRes <= 0 && match epsNow { Nil -> true, _ -> false }) break;
+                if (!@retried && monotonicMs() - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
+                    retried <- true;
+                    for (ip, port) in epsNow { let _ = udpSendTo(core.sock, ip, port, req); () }
+                };
+                sleepMs(10)
+            };
+            chanClose(resolvedCh);
+            let current = mvarTake(core.stunWaiter);
+            mvarPut(core.stunWaiter, match current { Some(w) if (w.txIdHex == id) -> None, _ -> current });
+            mvarRead(resBox)
+        }
     }
 }
 

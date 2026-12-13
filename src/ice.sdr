@@ -7,9 +7,10 @@ use std.bytes.{
     bytesPushSlice, bytesPushBytes, bytesFromString, bytesSlice, bytesToString
 }
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.conc.{spawn, chanNew, chanSend, chanTryRecv, chanClose}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
 use sys.time.{monotonicMs}
-use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv6, formatIpv6, parseIpv4Quad, formatIpv4Quad, udpResolveIpv4, udpResolveIpv6}
+use net.udp.{UdpSocket, udpSendTo, udpRecvTimeout, parseIpv6, formatIpv6, parseIpv4Quad, formatIpv4Quad, udpResolveHost}
 use net.dtls.{dtlsRandomBytes}
 
 // ---------------------------------------------------------------------------
@@ -1117,12 +1118,7 @@ pub def buildWebRtcAnswerWithHosts(
 }
 
 pub def resolveStunHost(host: String, budget: Int): Result String String =
-    match parseIpv6(host) {
-        Some(raw) -> Ok(formatIpv6(raw)),
-        None -> match udpResolveIpv4(host, budget / 2 + 1) {
-            Ok(ip) -> Ok(ip), Err(_) -> udpResolveIpv6(host, budget / 2 + 1),
-        },
-    }
+    udpResolveHost(host, budget)
 
 pub def parseStunHostPort(raw: String): Option (String, Int) = {
     let trimmed = strTrim(raw);
@@ -1166,46 +1162,82 @@ def endpointInList(eps: Vec (String, Int), ip: String, port: Int): Bool = {
 }
 
 /// Gather a server-reflexive (`srflx`) public IP:port via validated STUN responses under a single shared deadline.
+/// Resolves all configured STUN hostnames in parallel and dispatches probes immediately as each resolves.
 pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
     let n = vecLen(stunServers);
     if (n == 0) {
         None
     } else {
         let budget = if (timeoutMs <= 0) 1200 else timeoutMs;
-        let deadline = monotonicMs() + budget;
+        let started = monotonicMs();
+        let deadline = started + budget;
         match stunRandomTxId() {
             Err(_) -> None,
             Ok(txId) -> {
                 let req = stunBuildDiscoveryRequest(txId);
-                let queried: Vec (String, Int) = vecNew();
+                let resolvedCh = chanNew(if (n < 4) 4 else n);
+                let pendingRes = cell 0;
                 let i = cell 0;
-                while (@i < n && monotonicMs() < deadline) {
-                    let rem = deadline - monotonicMs();
-                    if (rem > 50) {
-                        let entry = vecGetOr(stunServers, @i, "");
-                        match parseStunHostPort(entry) {
-                            Some((host, port)) -> {
-                                let dnsBudget = if (rem > 450) 450 else rem;
-                                match resolveStunHost(host, dnsBudget) {
-                                    Ok(ip) -> {
-                                        let _ = udpSendTo(sock, ip, port, req);
-                                        vecPush(queried, (ip, port))
-                                    },
-                                    Err(_) -> (),
-                                }
-                            },
-                            None -> (),
-                        }
+                while (@i < n) {
+                    let entry = vecGetOr(stunServers, @i, "");
+                    match parseStunHostPort(entry) {
+                        Some((host, port)) -> {
+                            pendingRes <- @pendingRes + 1;
+                            let dnsBudget = if (budget > 700) 700 else budget;
+                            let _ = spawn(() -> {
+                                let res = match resolveStunHost(host, dnsBudget) {
+                                    Ok(ip) -> Some((ip, port)),
+                                    Err(_) -> None,
+                                };
+                                let _ = chanSend(resolvedCh, res);
+                                ()
+                            });
+                            ()
+                        },
+                        None -> (),
                     };
                     i <- @i + 1
                 };
-                if (vecLen(queried) == 0) {
+                if (@pendingRes == 0) {
+                    chanClose(resolvedCh);
                     None
                 } else {
+                    let queried: Vec (String, Int) = vecNew();
                     let found = cell None;
+                    let retried = cell false;
                     while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
-                        let rem = deadline - monotonicMs();
-                        let slice = if (rem > 80) 80 else (if (rem < 1) 1 else rem);
+                        let drained = cell true;
+                        while (@drained) {
+                            match chanTryRecv(resolvedCh) {
+                                Some(Some((ip, port))) -> {
+                                    pendingRes <- @pendingRes - 1;
+                                    if (!endpointInList(queried, ip, port)) {
+                                        vecPush(queried, (ip, port));
+                                        let _ = udpSendTo(sock, ip, port, req);
+                                        ()
+                                    }
+                                },
+                                Some(None) -> pendingRes <- @pendingRes - 1,
+                                None -> drained <- false,
+                            }
+                        };
+                        if (@pendingRes <= 0 && vecLen(queried) == 0) break;
+                        let now = monotonicMs();
+                        if (!@retried && now - started >= 350 && vecLen(queried) > 0) {
+                            retried <- true;
+                            let qi = cell 0;
+                            while (@qi < vecLen(queried)) {
+                                let (qip, qport) = vecGetOr(queried, @qi, ("", 0));
+                                if (strLen(qip) > 0 && qport > 0) {
+                                    let _ = udpSendTo(sock, qip, qport, req);
+                                    ()
+                                };
+                                qi <- @qi + 1
+                            }
+                        };
+                        let rem = deadline - now;
+                        if (rem <= 0) break;
+                        let slice = if (rem > 25) 25 else rem;
                         match udpRecvTimeout(sock, 1500, slice) {
                             Ok(Some(dg)) if (!dg.truncated && endpointInList(queried, dg.ip, dg.port)) ->
                                 match stunParsePacket(dg.payload) {
@@ -1219,6 +1251,7 @@ pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int)
                             _ -> (),
                         }
                     };
+                    chanClose(resolvedCh);
                     @found
                 }
             },
