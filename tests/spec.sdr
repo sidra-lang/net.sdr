@@ -2115,15 +2115,16 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
     Ok(())
 }
 
-use std.conc.{fiberSpawn, fiberAwait, fiberWaitAll}
+use std.conc.{fiberSpawn, fiberAwait, fiberWaitAll, Chan, chanNew, chanSend, chanRecv}
+use sys.net.{tcpConnect, tcpReadBytes, tcpWriteBytes, tcpClose}
 use sys.time.{sleepMs}
 use net.http.{httpRequestOn}
 use net.ws.{wsUpgradeClient}
 use net.tls.{
     TlsStream, tlsListen, tlsAccept, tlsAcceptBlocking, tlsHandshake, tlsDiscard,
     tlsListenerPort, tlsListenerClose, tlsRead, tlsReadPtr, tlsReadExactPtr, tlsPeekPtr,
-    tlsWrite, tlsPollRead, tlsSetReadTimeout, tlsShutdownTransport, tlsClose,
-    tlsConnectInsecure, tlsConnectWithTimeout,
+    tlsWrite, tlsPollRead, tlsSetReadTimeout, tlsSetWriteTimeout, tlsShutdownTransport, tlsClose,
+    tlsConnectInsecure, tlsConnectWithTimeout, tlsConnectStream,
 }
 use sys.proc.{run,command,Exited,Output}
 use sys.fs.{mkdirAll,removeDirAll,writeFile}
@@ -2412,6 +2413,334 @@ def testFiberConcurrentTlsHttpWs(): Result Void String = {
     Ok(())
 }
 
+def testTlsRound2Regressions(): Result Void String = {
+    let dir = "build/tls-r2-test-" + intToStr(monotonicMs());
+    mkdirAll(dir)?;
+    let cert = dir + "/chain.pem";
+    let key = dir + "/key.pem";
+    let config = dir + "/test.cnf";
+    writeFile(config, "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=localhost\n")?;
+    match run(command("openssl", [
+        "req", "-config", config, "-x509", "-nodes", "-newkey", "rsa:2048",
+        "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", cert,
+    ]))? {
+        Output { status: Exited(0), stdout: _, stderr: _ } -> (),
+        Output { status: _, stdout: _, stderr: err } -> Err("r2 tls cert gen failed: " + err)?,
+    };
+
+    let srv = tlsListen("127.0.0.1", 0, cert, key)?;
+    let port = tlsListenerPort(srv);
+
+    // N1a: Clean TLS close_notify returns Ok("") (and pollRead sees Ok(true) before EOF)
+    let cleanSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        tlsWrite(s, "hi")?;
+        tlsClose(s);
+        Ok(())
+    });
+    let cleanCli = fiberSpawn(() -> {
+        let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        assertTrue("N1a pollRead sees data", tlsPollRead(cli, 1000)?)?;
+        assertEqStr("N1a data", tlsRead(cli, 16)?, "hi")?;
+        assertTrue("N1a pollRead sees clean close_notify", tlsPollRead(cli, 1000)?)?;
+        assertEqStr("N1a clean close_notify == Ok('')", tlsRead(cli, 16)?, "")?;
+        tlsClose(cli);
+        Ok(())
+    });
+    fiberAwait(cleanCli)?;
+    fiberAwait(cleanSrv)?;
+
+    // N1b: Bare TCP EOF without close_notify MUST return Err (both direct tlsRead and poll-before-read)
+    let gateN1b: Chan Void = chanNew(1);
+    let abruptSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        tlsWrite(s, "hi")?;
+        let _ = tlsShutdownTransport(s);
+        let _ = chanRecv(gateN1b);
+        tlsClose(s);
+        Ok(())
+    });
+    let abruptCli = fiberSpawn(() -> {
+        let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        assertEqStr("N1b reads data before bare EOF", tlsRead(cli, 16)?, "hi")?;
+        let eofIsErr = match tlsRead(cli, 16) {
+            Ok(_) -> false,
+            Err(_) -> true,
+        };
+        let _ = chanSend(gateN1b, ());
+        tlsClose(cli);
+        assertTrue("N1b bare TCP EOF returns Err (not clean EOF)", eofIsErr)
+    });
+    fiberAwait(abruptCli)?;
+    fiberAwait(abruptSrv)?;
+
+    let gateN1bPoll: Chan Void = chanNew(1);
+    let abruptPollSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        tlsWrite(s, "hi")?;
+        let _ = tlsShutdownTransport(s);
+        let _ = chanRecv(gateN1bPoll);
+        tlsClose(s);
+        Ok(())
+    });
+    let abruptPollCli = fiberSpawn(() -> {
+        let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        assertEqStr("N1b-poll reads data before bare EOF", tlsRead(cli, 16)?, "hi")?;
+        let pollIsErr = match tlsPollRead(cli, 1000) {
+            Ok(_) -> false,
+            Err(_) -> true,
+        };
+        let readAfterPollIsErr = match tlsRead(cli, 16) {
+            Ok(_) -> false,
+            Err(_) -> true,
+        };
+        let _ = chanSend(gateN1bPoll, ());
+        tlsClose(cli);
+        assertTrue("N1b-poll bare TCP EOF returns Err on tlsPollRead", pollIsErr)?;
+        assertTrue("N1b-poll latches error for subsequent tlsRead", readAfterPollIsErr)
+    });
+    fiberAwait(abruptPollCli)?;
+    fiberAwait(abruptPollSrv)?;
+
+    // N1c: Truncated partial TLS record on raw TCP peer returns Err during handshake
+    let truncLis = tcpListen("127.0.0.1", 0)?;
+    let truncPort = tcpLocalPort(truncLis);
+    let truncPeer = fiberSpawn(() -> {
+        let c = tcpAccept(truncLis)?;
+        let buf = std.bytes.bytesZeroed(1024);
+        let _ = tcpReadBytes(c, buf, 1024);
+        let partialRec = bytesNew();
+        bytesPushByte(partialRec, 0x16);
+        bytesPushByte(partialRec, 0x03);
+        bytesPushByte(partialRec, 0x03);
+        bytesPushByte(partialRec, 0x00);
+        bytesPushByte(partialRec, 0x40);
+        bytesPushByte(partialRec, 0x02);
+        bytesPushByte(partialRec, 0x00);
+        bytesPushByte(partialRec, 0x00);
+        let _ = tcpWriteBytes(c, partialRec, bytesLen(partialRec));
+        tcpClose(c);
+        tcpCloseListener(truncLis);
+        Ok(())
+    });
+    let truncRes = tlsConnectInsecure("127.0.0.1", truncPort, 3000);
+    fiberAwait(truncPeer)?;
+    assertTrue("N1c truncated TLS record fails with Err", match truncRes {
+        Ok(s) -> { tlsClose(s); false },
+        Err(_) -> true,
+    })?;
+
+    // N2: Failed ciphertext flush latches fatal error; subsequent tlsWrite MUST fail deterministically
+    let gateN2Release: Chan Void = chanNew(1);
+    let gateN2Done: Chan Void = chanNew(1);
+    let backpressureSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        let _ = chanRecv(gateN2Release);
+        // Drain briefly so peer's loopback buffer frees up before follow-up write check
+        let _ = tlsSetReadTimeout(s, 100);
+        let _ = tlsRead(s, 4096);
+        let _ = chanSend(gateN2Done, ());
+        tlsClose(s);
+        Ok(())
+    });
+    let backpressureCli = fiberSpawn(() -> {
+        let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+        tlsSetWriteTimeout(cli, 60)?;
+        let big = makePatternString(7, 8388608); // 8 MiB exceeds loopback send+recv buffers
+        let firstFailed = match tlsWrite(cli, big) {
+            Ok(()) -> false,
+            Err(_) -> true,
+        };
+        let _ = chanSend(gateN2Release, ());
+        let _ = chanRecv(gateN2Done);
+        // Even after server resumes reading, subsequent write MUST fail with latched fatal error!
+        let secondFailed = match tlsWrite(cli, "followup-must-fail") {
+            Ok(()) -> false,
+            Err(_) -> true,
+        };
+        let tClose0 = monotonicMs();
+        tlsClose(cli);
+        let closeDt = monotonicMs() - tClose0;
+        assertTrue("N2 backpressured 8MiB tlsWrite timed out with Err", firstFailed)?;
+        assertTrue("N2 subsequent tlsWrite fails deterministically (latched)", secondFailed)?;
+        assertTrue("N2 tlsClose on fatal stream exits promptly", closeDt < 1000)
+    });
+    fiberAwait(backpressureCli)?;
+    fiberAwait(backpressureSrv)?;
+
+    // N3a: Full-duplex concurrent tlsRead (unlimited timeout) + tlsWrite + tlsSetWriteTimeout on 1 Fiber worker
+    let duplexSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        let got = tlsRead(s, 64)?;
+        assertEqStr("N3a server received ping while client reader parked", got, "ping-duplex")?;
+        tlsWrite(s, "pong-duplex")?;
+        tlsClose(s);
+        Ok(())
+    });
+    let duplexCli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+    tlsSetReadTimeout(duplexCli, 0)?; // unlimited read timeout!
+    let duplexReader = fiberSpawn(() -> tlsRead(duplexCli, 64));
+    let duplexWriter = fiberSpawn(() -> {
+        sleepMs(40);
+        tlsSetWriteTimeout(duplexCli, 2000)?;
+        tlsWrite(duplexCli, "ping-duplex")
+    });
+    fiberAwait(duplexWriter)?;
+    let duplexReply = fiberAwait(duplexReader)?;
+    tlsClose(duplexCli);
+    fiberAwait(duplexSrv)?;
+    assertEqStr("N3a full-duplex reader received pong", duplexReply, "pong-duplex")?;
+
+    // N3b: tlsClose from Fiber B wakes Fiber A parked in unlimited tlsRead cleanly with zero deadlock
+    let closeSrvGate: Chan Void = chanNew(1);
+    let closeSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        let _ = chanRecv(closeSrvGate);
+        tlsClose(s);
+        Ok(())
+    });
+    let closeCli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
+    tlsSetReadTimeout(closeCli, 0)?; // unlimited read timeout!
+    let parkedReader = fiberSpawn(() -> tlsRead(closeCli, 64));
+    let closerFiber = fiberSpawn(() -> {
+        sleepMs(40);
+        let t0 = monotonicMs();
+        tlsClose(closeCli);
+        monotonicMs() - t0
+    });
+    let closeElapsed = fiberAwait(closerFiber);
+    let parkedReadRes = fiberAwait(parkedReader);
+    let _ = chanSend(closeSrvGate, ());
+    fiberAwait(closeSrv)?;
+    assertTrue("N3b tlsClose wakes parked reader promptly", closeElapsed < 1500)?;
+    assertTrue("N3b parked reader returns Err on tlsClose", match parkedReadRes {
+        Ok(_) -> false,
+        Err(_) -> true,
+    })?;
+
+    // N4: IPv6 `::1` and `[::1]` dual-stack loopback listen + connect + echo + clean EOF
+    match tlsListen("::1", 0, cert, key) {
+        Err(_) -> printLn("  [SKIP] net.tls N4: IPv6 ::1 unavailable on host"),
+        Ok(srv6) -> {
+            let port6 = tlsListenerPort(srv6);
+            assertTrue("N4 IPv6 ::1 listener port > 0", port6 > 0)?;
+            let srv6Task = fiberSpawn(() -> {
+                let p1 = tlsAcceptBlocking(srv6)?;
+                let s1 = tlsHandshake(p1, 5000)?;
+                let m1 = tlsRead(s1, 64)?;
+                tlsWrite(s1, "v6:" + m1)?;
+                tlsClose(s1);
+                let p2 = tlsAcceptBlocking(srv6)?;
+                let s2 = tlsHandshake(p2, 5000)?;
+                let m2 = tlsRead(s2, 64)?;
+                tlsWrite(s2, "v6b:" + m2)?;
+                tlsClose(s2);
+                Ok(())
+            });
+            let cli6a = fiberSpawn(() -> {
+                let c = tlsConnectInsecure("::1", port6, 5000)?;
+                tlsWrite(c, "bare")?;
+                let r = tlsRead(c, 64)?;
+                let eof = tlsRead(c, 16)?;
+                tlsClose(c);
+                assertEqStr("N4 ::1 echo", r, "v6:bare")?;
+                assertEqStr("N4 ::1 clean EOF", eof, "")
+            });
+            fiberAwait(cli6a)?;
+            let cli6b = fiberSpawn(() -> {
+                let c = tlsConnectInsecure("[::1]", port6, 5000)?;
+                tlsWrite(c, "bracket")?;
+                let r = tlsRead(c, 64)?;
+                let eof = tlsRead(c, 16)?;
+                tlsClose(c);
+                assertEqStr("N4 [::1] echo", r, "v6b:bracket")?;
+                assertEqStr("N4 [::1] clean EOF", eof, "")
+            });
+            fiberAwait(cli6b)?;
+            fiberAwait(srv6Task)?;
+            tlsListenerClose(srv6)
+        },
+    };
+
+    // N5a: Handshake timeout enforced under single absolute deadline
+    let silentLis = tcpListen("127.0.0.1", 0)?;
+    let silentPort = tcpLocalPort(silentLis);
+    let silentGate: Chan Void = chanNew(1);
+    let silentPeer = fiberSpawn(() -> {
+        let c = tcpAccept(silentLis)?;
+        let _ = chanRecv(silentGate);
+        tcpClose(c);
+        tcpCloseListener(silentLis);
+        Ok(())
+    });
+    let tHs0 = monotonicMs();
+    let hsTimeoutRes = tlsConnectInsecure("127.0.0.1", silentPort, 120);
+    let hsDt = monotonicMs() - tHs0;
+    let _ = chanSend(silentGate, ());
+    fiberAwait(silentPeer)?;
+    assertTrue("N5a handshake timed out cleanly", match hsTimeoutRes {
+        Ok(s) -> { tlsClose(s); false },
+        Err(_) -> hsDt >= 70 && hsDt < 1500,
+    })?;
+
+    // N5b: tlsPollRead(0) non-blocking & tlsPollRead(60) bounded + ManagedTcp tlsConnectStream
+    let mgGate: Chan Void = chanNew(1);
+    let mgSrv = fiberSpawn(() -> {
+        let p = tlsAcceptBlocking(srv)?;
+        let s = tlsHandshake(p, 5000)?;
+        let _ = chanRecv(mgGate);
+        tlsWrite(s, "managed-ok")?;
+        tlsClose(s);
+        Ok(())
+    });
+    let rawTcp = tcpConnect("127.0.0.1", port)?;
+    let mgCli = tlsConnectStream(rawTcp, "127.0.0.1", false, 5000)?;
+    let tP0 = monotonicMs();
+    let pZero = tlsPollRead(mgCli, 0)?;
+    let dtP0 = monotonicMs() - tP0;
+    assertTrue("N5b tlsPollRead(0) returns Ok(false) immediately", !pZero && dtP0 < 100)?;
+    let tP60 = monotonicMs();
+    let p60 = tlsPollRead(mgCli, 60)?;
+    let dtP60 = monotonicMs() - tP60;
+    assertTrue("N5b tlsPollRead(60) returns Ok(false) within bound", !p60 && dtP60 >= 35 && dtP60 < 1000)?;
+    let _ = chanSend(mgGate, ());
+    assertTrue("N5b ManagedTcp tlsPollRead sees data", tlsPollRead(mgCli, 1000)?)?;
+    assertEqStr("N5b ManagedTcp tlsRead", tlsRead(mgCli, 32)?, "managed-ok")?;
+    assertEqStr("N5b ManagedTcp clean EOF", tlsRead(mgCli, 16)?, "")?;
+    tlsClose(mgCli);
+    fiberAwait(mgSrv)?;
+
+    // N5c: Concurrent tlsAccept(srv, 0) and tlsAccept(srv, 50) do NOT wait for sibling tlsAccept(srv, 300)
+    let longAccept = fiberSpawn(() -> tlsAccept(srv, 300));
+    sleepMs(20);
+    let tAcc0 = monotonicMs();
+    let zeroAcc = tlsAccept(srv, 0)?;
+    let dtAcc0 = monotonicMs() - tAcc0;
+    assertTrue("N5c tlsAccept(0) returns Ok(None) immediately under contention", match zeroAcc {
+        None -> dtAcc0 < 80,
+        Some(p) -> { tlsDiscard(p); false },
+    })?;
+    let tAcc50 = monotonicMs();
+    let shortAcc = tlsAccept(srv, 50)?;
+    let dtAcc50 = monotonicMs() - tAcc50;
+    assertTrue("N5c tlsAccept(50) bounded under sibling 300ms accept", match shortAcc {
+        None -> dtAcc50 >= 30 && dtAcc50 < 200,
+        Some(p) -> { tlsDiscard(p); false },
+    })?;
+    let _ = fiberAwait(longAccept)?;
+
+    tlsListenerClose(srv);
+    let _ = removeDirAll(dir);
+    printLn("  [PASS] net.tls R2 regressions: N1 bare-EOF/truncation, N2 fatal-flush latch, N3 full-duplex/close, N4 IPv6 ::1, N5 deadlines");
+    Ok(())
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
@@ -2426,6 +2755,7 @@ def runAllTests(): Result Void String = {
     testQuicStunDemuxAndMultiStream()?;
     testTlsListener()?;
     testFiberConcurrentTlsHttpWs()?;
+    testTlsRound2Regressions()?;
     testLiveHttps()?;
     Ok(())
 }

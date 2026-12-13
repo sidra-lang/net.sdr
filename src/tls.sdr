@@ -1,36 +1,65 @@
 /// Native TLS 1.2/1.3 client & server streams (`net.tls`) backed by non-blocking
-/// OpenSSL 3 `BIO_new_bio_pair` over pure-Sidra `sys.net.TcpStream` / `TcpListener`.
+/// OpenSSL 3 `BIO_new_bio_pair` over dual-stack (IPv4/IPv6) non-blocking sockets
+/// and a shared `sys.poll` readiness reactor (`TlsReactor`), plus support for
+/// caller-supplied `sys.net.TcpStream` via `tlsConnectStream`.
 ///
-/// Design:
-/// - All TCP transport I/O, connects, accepts, and timeouts execute through `sys.net`,
-///   automatically suspending on Sidra's M:N Fiber Netpoller without blocking OS workers.
+/// Design invariants:
+/// - Transport connect, accept, handshake, read, peek, write, and poll never block
+///   M:N Fiber OS worker threads (DNS resolution and PEM file loading remain synchronous).
 /// - Zero `_Thread_local` error buffers and zero fixed connection slot limits.
-/// - `TlsStream`, `TlsListener`, and `TlsPending` are `pub opaque data` and `Send`.
+/// - Clean TLS `close_notify` (`SSL_ERROR_ZERO_RETURN`) returns `Ok(0)`; unexpected
+///   bare TCP EOF / truncated records are signaled via `BIO_shutdown_wr` so OpenSSL
+///   classifies them as errors (`Err`).
+/// - Outbound ciphertext is staged in an exact cursor buffer; failed/timed-out writes
+///   and fatal OpenSSL errors latch permanently on the stream so subsequent operations
+///   fail deterministically and `tlsClose` skips `SSL_shutdown` on broken sessions.
+/// - 3-level deadlock-free lock hierarchy (`readOpMu`/`writeOpMu` -> `rxPumpMu`/`txPumpMu`
+///   -> leaf `sslMu`) keeps OpenSSL calls serialized without holding locks across waits,
+///   enabling full-duplex concurrent read + write and prompt `tlsClose` cancellation.
 
 use std.bytes.{Bytes, bytesZeroed, bytesLen, bytesGet, bytesSliceToString, bytesWithPtr}
 use std.conc.{
-    AtomicInt, atomicNew, atomicLoad, atomicAdd,
-    MVar, mvarNew, mvarTake, mvarPut,
-    Fiber, fiberSpawn, fiberAwait, fiberIsReady, fiberToTask, waitAny, isInFiber,
+    AtomicInt, atomicNew, atomicLoad, atomicAdd, atomicCas,
+    MVar, mvarNew, mvarTake, mvarPut, mvarTryTake,
+    Chan, chanNew, chanSend, chanRecv, chanClose,
+    Actor, actorSpawn, actorSend,
 }
+use std.list.{listRev}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use sys.ffi.{allocBytes, offset, sliceToString}
-use sys.io.{Ready, WouldBlock, IoErr}
+use sys.ffi.{allocBytes, offset, sliceToString, withStack, readI32Le}
+use sys.gc.{pin, deref, tryDeref, unpin, raw}
+use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
 use sys.net.{
-    TcpListener, TcpStream, ShutdownBoth,
-    tcpListen, tcpLocalPort, tcpAccept, tcpTryAccept, tcpCloseListener,
-    tcpConnect, tcpClose, tcpReadBytes, tcpTryReadBytes, tcpWriteBytes,
-    tcpSetReadTimeout, tcpSetWriteTimeout, tcpSetNoDelay, tcpSetNonBlocking, tcpShutdown,
+    TcpStream, ShutdownBoth,
+    tcpClose, tcpTryReadBytes, tcpTryWriteBytesAt, tcpSetNoDelay, tcpShutdown,
 }
 use sys.poll.{
-    PollToken, Level, AfterMs,
-    interestRead, interestWithMode, pollEventsNew, withPoller, pollerRegister, pollWait,
+    Poller, Waker, PollSource, PollToken, Level, BlockForever, AfterMs,
+    pollSource, pollSourceFromRawFd, pollTokenValue,
+    interestRead, interestWrite, interestReadWrite, interestWithMode,
+    pollEventsNew, pollEventAt, pollerNew, pollerClose, pollerWaker, wake,
+    pollerRegister, pollerModify, pollerRemove, pollWait,
 }
-use sys.time.{monotonicMs}
+use sys.time.{monotonicMs, sleepMs}
 use net.stream.ByteStream
 
-// ---- Non-blocking OpenSSL BIO_pair C FFI ----
+// ---- C FFI: Reactor Singleton, Non-Blocking Sockets, and OpenSSL BIO_pair ----
+
+extern "sdr_tls_reactor_get" def c_tls_reactor_get(): GCHandle TlsReactor
+extern "sdr_tls_reactor_cas" def c_tls_reactor_cas(h: GCHandle TlsReactor): GCHandle TlsReactor
+
+extern "sdr_tls_sock_listen" def c_tls_sock_listen(host: String, port: Int32, backlog: Int32, errBuf: ScopedPtr, errCap: Int32): Int32
+extern "sdr_tls_sock_local_port" def c_tls_sock_local_port(fd: Int32): Int32
+extern "sdr_tls_sock_try_accept" def c_tls_sock_try_accept(listenFd: Int32): Int32
+extern "sdr_tls_sock_connect_iter_open" def c_tls_sock_connect_iter_open(host: String, port: Int32, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_sock_connect_iter_next" def c_tls_sock_connect_iter_next(iter: Int, outInProg: ScopedPtr, errBuf: ScopedPtr, errCap: Int32): Int32
+extern "sdr_tls_sock_connect_iter_close" def c_tls_sock_connect_iter_close(iter: Int): Void
+extern "sdr_tls_sock_take_error" def c_tls_sock_take_error(fd: Int32): Int32
+extern "sdr_tls_sock_try_read" def c_tls_sock_try_read(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_sock_try_write" def c_tls_sock_try_write(fd: Int32, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_tls_sock_shutdown" def c_tls_sock_shutdown(fd: Int32): Void
+extern "sdr_tls_sock_close" def c_tls_sock_close(fd: Int32): Void
 
 extern "sdr_tls_server_ctx_new" def c_tls_server_ctx_new(chain: String, key: String, errBuf: ScopedPtr, errCap: Int32): Int
 extern "sdr_tls_ctx_up_ref" def c_tls_ctx_up_ref(ctx: Int): Int32
@@ -39,6 +68,7 @@ extern "sdr_tls_client_session_new" def c_tls_client_session_new(host: String, v
 extern "sdr_tls_server_session_new" def c_tls_server_session_new(ctx: Int, errBuf: ScopedPtr, errCap: Int32): Int
 extern "sdr_tls_session_free" def c_tls_session_free(sess: Int): Void
 
+extern "sdr_tls_bio_eof_in" def c_tls_bio_eof_in(sess: Int): Void
 extern "sdr_tls_handshake_step" def c_tls_handshake_step(sess: Int): Int32
 extern "sdr_tls_read_step" def c_tls_read_step(sess: Int, buf: Ptr, cap: Int32): Int32
 extern "sdr_tls_read_step" def c_tls_read_step_scoped(sess: Int, buf: ScopedPtr, cap: Int32): Int32
@@ -46,35 +76,601 @@ extern "sdr_tls_peek_step" def c_tls_peek_step(sess: Int, buf: Ptr, cap: Int32):
 extern "sdr_tls_peek_step" def c_tls_peek_step_scoped(sess: Int, buf: ScopedPtr, cap: Int32): Int32
 extern "sdr_tls_write_step" def c_tls_write_step(sess: Int, buf: Ptr, len: Int32): Int32
 extern "sdr_tls_write_step" def c_tls_write_step_scoped(sess: Int, buf: ScopedPtr, len: Int32): Int32
-extern "sdr_tls_write_str_step" def c_tls_write_str_step(sess: Int, payload: String, off: Int32, len: Int32): Int32
+extern "sdr_tls_write_str_step" def c_tls_write_str_step(sess: Int, payload: String, off: Int, len: Int32): Int32
 extern "sdr_tls_shutdown_step" def c_tls_shutdown_step(sess: Int): Int32
 
-extern "sdr_tls_bio_pending_out" def c_tls_bio_pending_out(sess: Int): Int32
-extern "sdr_tls_bio_drain_out" def c_tls_bio_drain_out(sess: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_tx_has_pending" def c_tls_tx_has_pending(sess: Int): Int32
+extern "sdr_tls_tx_peek" def c_tls_tx_peek(sess: Int, dst: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_tx_consume" def c_tls_tx_consume(sess: Int, count: Int32): Void
 extern "sdr_tls_bio_write_space" def c_tls_bio_write_space(sess: Int): Int32
 extern "sdr_tls_bio_feed_in" def c_tls_bio_feed_in(sess: Int, buf: ScopedPtr, len: Int32): Int32
 extern "sdr_tls_session_error" def c_tls_session_error(sess: Int, dst: ScopedPtr, cap: Int32): Int32
 
-// ---- Internal State Types (`Send`) ----
+// ---- Shared `sys.poll` Reactor for Non-Blocking Dual-Stack Sockets ----
 
-data TlsConnState {
-    TlsConnState {
+data FdWaiter {
+    FdWaiter {
+        ch: Chan Int,
+        deadlineMs: Int,
+    }
+}
+
+data FdEntry {
+    FdEntry {
+        key: Int,
+        src: PollSource,
+        token: Int,
+        armedMask: Int,
+        readWaiter: Option FdWaiter,
+        writeWaiter: Option FdWaiter,
+    }
+}
+
+data ReactorState {
+    ReactorState {
+        nextToken: Int,
+        entries: List FdEntry,
+    }
+}
+
+data TlsReactor {
+    TlsReactor {
+        poller: Poller,
+        waker: Waker,
+        started: AtomicInt,
+        nextKey: AtomicInt,
+        state: MVar ReactorState,
+    }
+}
+
+def reactorAllocKey(r: TlsReactor): Int =
+    atomicAdd(r.nextKey, 1) + 1
+
+def entryWantMask(e: FdEntry): Int =
+    (match e.readWaiter { Some(_) -> 1, None -> 0 }) |
+    (match e.writeWaiter { Some(_) -> 2, None -> 0 })
+
+def syncEntryPoller(poller: Poller, e: FdEntry): FdEntry = {
+    let want = entryWantMask(e);
+    if (want == e.armedMask) {
+        e
+    } else if (want == 0) {
+        if (e.armedMask != 0) {
+            let _ = pollerRemove(poller, e.src);
+            ()
+        };
+        FdEntry { ..e, armedMask: 0 }
+    } else {
+        let baseInt = if (want == 1) interestRead() else if (want == 2) interestWrite() else interestReadWrite();
+        let interest = interestWithMode(baseInt, Level);
+        let rc = if (e.armedMask == 0) {
+            pollerRegister(poller, e.src, PollToken(e.token), interest)
+        } else {
+            pollerModify(poller, e.src, PollToken(e.token), interest)
+        };
+        match rc {
+            Ok(()) -> FdEntry { ..e, armedMask: want },
+            Err(_) -> e,
+        }
+    }
+}
+
+def reactorLoop(r: TlsReactor): Void = {
+    let evs = pollEventsNew(256);
+    while (true) {
+        let st = mvarTake(r.state);
+        let now = monotonicMs();
+        let keptRev: Cell (List FdEntry) = cell Nil;
+        let hasMin = cell false;
+        let minRem = cell 0;
+        let cur = cell st.entries;
+        while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(e0, rest) -> {
+                    cur <- rest;
+                    let rw1 = match e0.readWaiter {
+                        Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
+                            let _ = chanSend(w.ch, -6);
+                            None
+                        },
+                        other -> other,
+                    };
+                    let ww1 = match e0.writeWaiter {
+                        Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
+                            let _ = chanSend(w.ch, -6);
+                            None
+                        },
+                        other -> other,
+                    };
+                    let e1 = syncEntryPoller(r.poller, FdEntry { ..e0, readWaiter: rw1, writeWaiter: ww1 });
+                    if (entryWantMask(e1) > 0) {
+                        match e1.readWaiter {
+                            Some(w) if (w.deadlineMs > 0) -> {
+                                let rem = w.deadlineMs - now;
+                                if (!@hasMin || rem < @minRem) { hasMin <- true; minRem <- rem }
+                            },
+                            _ -> (),
+                        };
+                        match e1.writeWaiter {
+                            Some(w) if (w.deadlineMs > 0) -> {
+                                let rem = w.deadlineMs - now;
+                                if (!@hasMin || rem < @minRem) { hasMin <- true; minRem <- rem }
+                            },
+                            _ -> (),
+                        };
+                        keptRev <- Cons(e1, @keptRev)
+                    }
+                },
+            }
+        };
+        mvarPut(r.state, ReactorState { ..st, entries: listRev(@keptRev) });
+
+        let waitTimeout = if (@hasMin) {
+            let ms = if (@minRem < 1) 1 else @minRem;
+            AfterMs(ms)
+        } else {
+            BlockForever
+        };
+        match pollWait(r.poller, evs, waitTimeout) {
+            Ok(cnt) if (cnt > 0) -> {
+                let st2 = mvarTake(r.state);
+                let entriesCell = cell st2.entries;
+                let idx = cell 0;
+                while (@idx < cnt) {
+                    let ev = pollEventAt(evs, @idx);
+                    let tok = pollTokenValue(ev.token);
+                    let rdHit = ev.readable || ev.readClosed || ev.error;
+                    let wrHit = ev.writable || ev.writeClosed || ev.error;
+                    let nextRev: Cell (List FdEntry) = cell Nil;
+                    let it = cell @entriesCell;
+                    while (match @it { Nil -> false, Cons(_, _) -> true }) {
+                        match @it {
+                            Nil -> (),
+                            Cons(e, rest) -> {
+                                it <- rest;
+                                if (e.token == tok) {
+                                    let rw = if (rdHit) {
+                                        match e.readWaiter {
+                                            Some(w) -> { let _ = chanSend(w.ch, 1); None },
+                                            None -> None,
+                                        }
+                                    } else e.readWaiter;
+                                    let ww = if (wrHit) {
+                                        match e.writeWaiter {
+                                            Some(w) -> { let _ = chanSend(w.ch, 1); None },
+                                            None -> None,
+                                        }
+                                    } else e.writeWaiter;
+                                    let e2 = syncEntryPoller(r.poller, FdEntry { ..e, readWaiter: rw, writeWaiter: ww });
+                                    if (entryWantMask(e2) > 0) {
+                                        nextRev <- Cons(e2, @nextRev)
+                                    }
+                                } else {
+                                    nextRev <- Cons(e, @nextRev)
+                                }
+                            },
+                        }
+                    };
+                    entriesCell <- listRev(@nextRev);
+                    idx <- @idx + 1
+                };
+                mvarPut(r.state, ReactorState { ..st2, entries: @entriesCell })
+            },
+            _ -> (),
+        }
+    }
+}
+
+def getTlsReactor(): Result TlsReactor String =
+    match tryDeref(c_tls_reactor_get()) {
+        Some(r) -> Ok(r),
+        None -> match pollerNew() {
+            Err(e) -> Err("TLS reactor poller init failed: " + ioErrorToString(e)),
+            Ok(poller) -> {
+                let rNew = TlsReactor {
+                    poller: poller,
+                    waker: pollerWaker(poller),
+                    started: atomicNew(0),
+                    nextKey: atomicNew(0),
+                    state: mvarNew(ReactorState { nextToken: 1, entries: Nil }),
+                };
+                let nh = pin(rNew);
+                let winner = c_tls_reactor_cas(nh);
+                if (raw(winner) != raw(nh)) {
+                    unpin(nh);
+                    pollerClose(poller)
+                };
+                let r = deref(winner);
+                if (atomicCas(r.started, 0, 1)) {
+                    let act: Actor Void = actorSpawn(() -> ());
+                    actorSend(act, _ -> reactorLoop(r))
+                };
+                Ok(r)
+            },
+        },
+    }
+
+/// Park the calling Fiber (or OS thread) until `src` is ready for read/write, `deadlineMs` expires (`-6`),
+/// or `cancelFlag` is set / `reactorCancelKey` cancels it (`-1`).
+/// Checks `cancelFlag` while holding `r.state` so concurrent close/shutdown cannot race with registration.
+def reactorWait(
+    r: TlsReactor,
+    key: Int,
+    src: PollSource,
+    isWrite: Bool,
+    deadlineMs: Int,
+    cancelFlag: AtomicInt,
+): Int =
+    if (atomicLoad(cancelFlag) != 0) {
+        -1
+    } else if (deadlineMs > 0 && monotonicMs() >= deadlineMs) {
+        -6
+    } else {
+        let ch: Chan Int = chanNew(1);
+        let waiter = FdWaiter { ch: ch, deadlineMs: deadlineMs };
+        let st = mvarTake(r.state);
+        if (atomicLoad(cancelFlag) != 0) {
+            mvarPut(r.state, st);
+            -1
+        } else {
+            let found = cell false;
+            let nextRev: Cell (List FdEntry) = cell Nil;
+            let cur = cell st.entries;
+            while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+                match @cur {
+                    Nil -> (),
+                    Cons(e, rest) -> {
+                        cur <- rest;
+                        if (e.key == key) {
+                            found <- true;
+                            let e1 = if (isWrite) {
+                                match e.writeWaiter { Some(old) -> { let _ = chanSend(old.ch, -1); () }, None -> () };
+                                FdEntry { ..e, writeWaiter: Some(waiter) }
+                            } else {
+                                match e.readWaiter { Some(old) -> { let _ = chanSend(old.ch, -1); () }, None -> () };
+                                FdEntry { ..e, readWaiter: Some(waiter) }
+                            };
+                            let e2 = syncEntryPoller(r.poller, e1);
+                            nextRev <- Cons(e2, @nextRev)
+                        } else {
+                            nextRev <- Cons(e, @nextRev)
+                        }
+                    },
+                }
+            };
+            let nextTok = if (@found) st.nextToken else st.nextToken + 1;
+            if (!@found) {
+                let eNew = FdEntry {
+                    key: key,
+                    src: src,
+                    token: st.nextToken,
+                    armedMask: 0,
+                    readWaiter: if (isWrite) None else Some(waiter),
+                    writeWaiter: if (isWrite) Some(waiter) else None,
+                };
+                let eArmed = syncEntryPoller(r.poller, eNew);
+                nextRev <- Cons(eArmed, @nextRev)
+            };
+            mvarPut(r.state, ReactorState { nextToken: nextTok, entries: listRev(@nextRev) });
+            let _ = wake(r.waker);
+            match chanRecv(ch) {
+                Some(rc) -> rc,
+                None -> -1,
+            }
+        }
+    }
+
+/// Deregister `key` from the reactor poller and wake any parked read/write waiters with `-1`.
+/// MUST be called after setting `cancelFlag` and before closing the underlying socket.
+def reactorCancelKey(r: TlsReactor, key: Int): Void = {
+    let st = mvarTake(r.state);
+    let nextRev: Cell (List FdEntry) = cell Nil;
+    let cur = cell st.entries;
+    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
+        match @cur {
+            Nil -> (),
+            Cons(e, rest) -> {
+                cur <- rest;
+                if (e.key == key) {
+                    if (e.armedMask != 0) {
+                        let _ = pollerRemove(r.poller, e.src);
+                        ()
+                    };
+                    match e.readWaiter { Some(w) -> { let _ = chanSend(w.ch, -1); () }, None -> () };
+                    match e.writeWaiter { Some(w) -> { let _ = chanSend(w.ch, -1); () }, None -> () }
+                } else {
+                    nextRev <- Cons(e, @nextRev)
+                }
+            },
+        }
+    };
+    mvarPut(r.state, ReactorState { ..st, entries: listRev(@nextRev) });
+    let _ = wake(r.waker);
+    ()
+}
+
+// ---- Transport Abstraction (`RawFd` & `ManagedTcp`, both driven uniformly by `TlsReactor`) ----
+
+data TlsTransport {
+    RawFd { fd: Int, reactor: TlsReactor, key: Int, cancelled: AtomicInt },
+    ManagedTcp { tcp: TcpStream, reactor: TlsReactor, key: Int, cancelled: AtomicInt },
+}
+
+def transportShutdown(tr: TlsTransport): Result Void String = match tr {
+    RawFd { fd, reactor, key, cancelled } -> {
+        let _ = atomicAdd(cancelled, 1);
+        c_tls_sock_shutdown(intToI32(fd));
+        reactorCancelKey(reactor, key);
+        Ok(())
+    },
+    ManagedTcp { tcp, reactor, key, cancelled } -> {
+        let _ = atomicAdd(cancelled, 1);
+        let r = tcpShutdown(tcp, ShutdownBoth);
+        reactorCancelKey(reactor, key);
+        r
+    },
+}
+
+def transportClose(tr: TlsTransport): Void = match tr {
+    RawFd { fd, reactor, key, cancelled } -> {
+        let _ = atomicAdd(cancelled, 1);
+        reactorCancelKey(reactor, key);
+        c_tls_sock_close(intToI32(fd))
+    },
+    ManagedTcp { tcp, reactor, key, cancelled } -> {
+        let _ = atomicAdd(cancelled, 1);
+        reactorCancelKey(reactor, key);
+        tcpClose(tcp)
+    },
+}
+
+def effectiveDeadline(absDeadlineMs: Int, idleMs: Int): Int =
+    if (absDeadlineMs > 0) absDeadlineMs
+    else if (idleMs > 0) monotonicMs() + idleMs
+    else 0
+
+/// Read up to `cap` ciphertext bytes from `tr` into `buf[0..cap)`.
+/// Returns: `Ok(n)` (`n > 0`), `Ok(0)` (TCP FIN/EOF), `Ok(-2)` (`WouldBlock` when `nonBlocking`),
+/// or `Err(msg)` (exact `"TLS read timed out"` on timeout, or transport failure).
+def transportReadChunk(
+    tr: TlsTransport,
+    buf: Bytes,
+    cap: Int,
+    absDeadlineMs: Int,
+    idleMs: Int,
+    nonBlocking: Bool,
+): Result Int String = match tr {
+    RawFd { fd, reactor, key, cancelled } -> {
+        let dl = effectiveDeadline(absDeadlineMs, idleMs);
+        let src = pollSourceFromRawFd(fd);
+        let done = cell false;
+        let out = cell 0;
+        let err = cell "";
+        while (!@done) {
+            if (atomicLoad(cancelled) != 0) {
+                err <- "TLS transport closed";
+                done <- true
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_sock_try_read(intToI32(fd), p, intToI32(cap))));
+                if (n >= 0) {
+                    out <- n;
+                    done <- true
+                } else if (n == -2) {
+                    if (nonBlocking) {
+                        out <- -2;
+                        done <- true
+                    } else {
+                        let wrc = reactorWait(reactor, key, src, false, dl, cancelled);
+                        if (wrc == -6) {
+                            err <- "TLS read timed out";
+                            done <- true
+                        } else if (wrc < 0) {
+                            err <- "TLS transport closed";
+                            done <- true
+                        }
+                    }
+                } else {
+                    err <- "TLS transport read failed";
+                    done <- true
+                }
+            }
+        };
+        if (strLen(@err) > 0) Err(@err) else Ok(@out)
+    },
+    ManagedTcp { tcp, reactor, key, cancelled } -> {
+        let dl = effectiveDeadline(absDeadlineMs, idleMs);
+        let src = pollSource(tcp);
+        let done = cell false;
+        let out = cell 0;
+        let err = cell "";
+        while (!@done) {
+            if (atomicLoad(cancelled) != 0) {
+                err <- "TLS transport closed";
+                done <- true
+            } else {
+                match tcpTryReadBytes(tcp, buf, cap) {
+                    Ready(n) -> { out <- n; done <- true },
+                    IoErr(e) -> { err <- "TLS transport read failed: " + ioErrorToString(e); done <- true },
+                    WouldBlock ->
+                        if (nonBlocking) {
+                            out <- -2;
+                            done <- true
+                        } else {
+                            let wrc = reactorWait(reactor, key, src, false, dl, cancelled);
+                            if (wrc == -6) {
+                                err <- "TLS read timed out";
+                                done <- true
+                            } else if (wrc < 0) {
+                                err <- "TLS transport closed";
+                                done <- true
+                            }
+                        },
+                }
+            }
+        };
+        if (strLen(@err) > 0) Err(@err) else Ok(@out)
+    },
+}
+
+/// Write up to `len` bytes from `buf[off .. off + len)` to `tr`.
+/// Returns: `Ok(k)` (`k > 0` exact bytes written), `Ok(0)` (`WouldBlock` when `nonBlocking`),
+/// or `Err(msg)` (exact `"TLS write timed out"` on timeout, or transport failure).
+def transportWritePartial(
+    tr: TlsTransport,
+    buf: Bytes,
+    off: Int,
+    len: Int,
+    absDeadlineMs: Int,
+    idleMs: Int,
+    nonBlocking: Bool,
+): Result Int String = match tr {
+    RawFd { fd, reactor, key, cancelled } -> {
+        let dl = effectiveDeadline(absDeadlineMs, idleMs);
+        let src = pollSourceFromRawFd(fd);
+        let done = cell false;
+        let out = cell 0;
+        let err = cell "";
+        while (!@done) {
+            if (atomicLoad(cancelled) != 0) {
+                err <- "TLS transport closed";
+                done <- true
+            } else {
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
+                    c_tls_sock_try_write(intToI32(fd), offset(p, off), intToI32(len))
+                ));
+                if (n > 0) {
+                    out <- n;
+                    done <- true
+                } else if (n == -2) {
+                    if (nonBlocking) {
+                        out <- 0;
+                        done <- true
+                    } else {
+                        let wrc = reactorWait(reactor, key, src, true, dl, cancelled);
+                        if (wrc == -6) {
+                            err <- "TLS write timed out";
+                            done <- true
+                        } else if (wrc < 0) {
+                            err <- "TLS transport closed";
+                            done <- true
+                        }
+                    }
+                } else {
+                    err <- "TLS transport write failed";
+                    done <- true
+                }
+            }
+        };
+        if (strLen(@err) > 0) Err(@err) else Ok(@out)
+    },
+    ManagedTcp { tcp, reactor, key, cancelled } -> {
+        let dl = effectiveDeadline(absDeadlineMs, idleMs);
+        let src = pollSource(tcp);
+        let done = cell false;
+        let out = cell 0;
+        let err = cell "";
+        while (!@done) {
+            if (atomicLoad(cancelled) != 0) {
+                err <- "TLS transport closed";
+                done <- true
+            } else {
+                match tcpTryWriteBytesAt(tcp, buf, off, len) {
+                    Ready(n) if (n > 0) -> { out <- n; done <- true },
+                    Ready(_) -> { err <- "TLS transport write returned zero"; done <- true },
+                    IoErr(e) -> { err <- "TLS transport write failed: " + ioErrorToString(e); done <- true },
+                    WouldBlock ->
+                        if (nonBlocking) {
+                            out <- 0;
+                            done <- true
+                        } else {
+                            let wrc = reactorWait(reactor, key, src, true, dl, cancelled);
+                            if (wrc == -6) {
+                                err <- "TLS write timed out";
+                                done <- true
+                            } else if (wrc < 0) {
+                                err <- "TLS transport closed";
+                                done <- true
+                            }
+                        },
+                }
+            }
+        };
+        if (strLen(@err) > 0) Err(@err) else Ok(@out)
+    },
+}
+
+// ---- Core `TlsStream` State & 3-Level Deadlock-Free Lock Hierarchy ----
+
+data TlsCoreState {
+    TlsCoreState {
         session: Int,
-        tcpEof: Bool,
+        rxEpoch: Int,
+        sslFatal: Bool,
+        fatalErr: String,
         readTimeoutMs: Int,
         writeTimeoutMs: Int,
     }
 }
 
 /// Encrypted TLS 1.2/1.3 stream (`Send`), implementing `net.stream.ByteStream`.
+/// Supports concurrent full-duplex reads and writes as well as prompt `tlsClose`
+/// cancellation while another Fiber is parked in `tlsRead`.
 pub opaque data TlsStream {
     TlsStream {
-        tcp: TcpStream,
-        state: MVar TlsConnState,
+        transport: TlsTransport,
+        closing: AtomicInt,
+        inFlight: AtomicInt,
+        drainChan: Chan Void,
+        readOpMu: MVar Void,
+        writeOpMu: MVar Void,
+        rxPumpMu: MVar Void,
+        txPumpMu: MVar Void,
+        sslMu: MVar TlsCoreState,
     }
 }
 
-// ---- BIO_pair Transport Pumping Helpers ----
+def makeTlsStream(tr: TlsTransport, sess: Int, readToMs: Int, writeToMs: Int): TlsStream =
+    TlsStream {
+        transport: tr,
+        closing: atomicNew(0),
+        inFlight: atomicNew(0),
+        drainChan: chanNew(0),
+        readOpMu: mvarNew(()),
+        writeOpMu: mvarNew(()),
+        rxPumpMu: mvarNew(()),
+        txPumpMu: mvarNew(()),
+        sslMu: mvarNew(TlsCoreState {
+            session: sess,
+            rxEpoch: 0,
+            sslFatal: false,
+            fatalErr: "",
+            readTimeoutMs: readToMs,
+            writeTimeoutMs: writeToMs,
+        }),
+    }
+
+// Dekker seq_cst acquire/release: prevents any operation from touching `session` or
+// `transport` after `tlsClose` begins tearing them down.
+def acquireOp(stream: TlsStream): Bool = {
+    let _ = atomicAdd(stream.inFlight, 1);
+    if (atomicLoad(stream.closing) != 0) {
+        let prev = atomicAdd(stream.inFlight, -1);
+        if (prev == 1) {
+            let _ = chanSend(stream.drainChan, ());
+            ()
+        };
+        false
+    } else true
+}
+
+def releaseOp(stream: TlsStream): Void = {
+    let prev = atomicAdd(stream.inFlight, -1);
+    if (prev == 1 && atomicLoad(stream.closing) != 0) {
+        let _ = chanSend(stream.drainChan, ());
+        ()
+    }
+}
 
 def readCStringBytes(buf: Bytes, cap: Int, fallback: String): String = {
     let i = cell 0;
@@ -90,143 +686,386 @@ def sessionError(sess: Int, fallback: String): String = {
     if (n > 0) bytesSliceToString(buf, 0, n) else fallback
 }
 
-/// Drain all pending outbound ciphertext from OpenSSL's `net_bio` and write it to `tcp`.
-def flushNetBio(sess: Int, tcp: TcpStream): Result Void String = {
-    let failed = cell false;
-    let err = cell "";
+def latchFatalError(sslMu: MVar TlsCoreState, msg: String): String = {
+    let st = mvarTake(sslMu);
+    let finalMsg = if (strLen(st.fatalErr) > 0) st.fatalErr else msg;
+    mvarPut(sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: finalMsg });
+    finalMsg
+}
+
+// ---- Ciphertext TX Flush & RX Feed Pumps (Never Hold `sslMu` Across Transport Waits!) ----
+
+/// Drain and write all staged/pending outbound ciphertext to `stream.transport`.
+/// - `latchOnTimeout`: `true` for write/handshake (write-all semantics — indeterminate partial write
+///   permanently fails the stream); `false` for `tlsPollRead` (exact `tx_off` cursor preserves all
+///   unsent control bytes cleanly on poll timeout/`WouldBlock`).
+/// - Returns `Ok(true)` if fully drained, `Ok(false)` on non-fatal timeout/`WouldBlock`, or `Err(msg)`.
+def flushTxPump(
+    stream: TlsStream,
+    absDeadlineMs: Int,
+    nonBlocking: Bool,
+    latchOnTimeout: Bool,
+): Result Bool String = {
+    let _ = mvarTake(stream.txPumpMu);
+    let scratch = bytesZeroed(16384);
     let done = cell false;
-    while (!@done && !@failed) {
-        let pending = i32ToInt(c_tls_bio_pending_out(sess));
-        if (pending <= 0) {
+    let drained = cell true;
+    let err = cell "";
+    while (!@done) {
+        if (absDeadlineMs > 0 && monotonicMs() >= absDeadlineMs) {
+            if (latchOnTimeout) {
+                err <- latchFatalError(stream.sslMu, "TLS write timed out")
+            } else {
+                drained <- false
+            };
             done <- true
         } else {
-            let chunk = if (pending > 16384) 16384 else pending;
-            let buf = bytesZeroed(chunk);
-            let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_bio_drain_out(sess, p, intToI32(chunk))));
-            if (n <= 0) {
+            let st = mvarTake(stream.sslMu);
+            if (st.session == 0) {
+                mvarPut(stream.sslMu, st);
+                err <- "TLS stream closed";
+                done <- true
+            } else if (strLen(st.fatalErr) > 0) {
+                let prevErr = st.fatalErr;
+                mvarPut(stream.sslMu, st);
+                err <- prevErr;
                 done <- true
             } else {
-                match tcpWriteBytes(tcp, buf, n) {
-                    Ok(()) -> (),
-                    Err(e) -> { err <- e; failed <- true },
+                let sess = st.session;
+                let idleW = st.writeTimeoutMs;
+                let n = i32ToInt(bytesWithPtr(scratch, (p, _) -> c_tls_tx_peek(sess, p, 16384i32)));
+                if (n < 0) {
+                    let msg = sessionError(sess, "TLS BIO drain failed");
+                    mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                    err <- msg;
+                    done <- true
+                } else if (n == 0) {
+                    mvarPut(stream.sslMu, st);
+                    done <- true
+                } else {
+                    // Release leaf `sslMu` BEFORE performing transport write!
+                    mvarPut(stream.sslMu, st);
+                    let off = cell 0;
+                    while (@off < n && !@done) {
+                        if (absDeadlineMs > 0 && monotonicMs() >= absDeadlineMs) {
+                            if (latchOnTimeout) {
+                                err <- latchFatalError(stream.sslMu, "TLS write timed out")
+                            } else {
+                                drained <- false
+                            };
+                            done <- true
+                        } else {
+                            match transportWritePartial(
+                                stream.transport,
+                                scratch,
+                                @off,
+                                n - @off,
+                                absDeadlineMs,
+                                idleW,
+                                nonBlocking,
+                            ) {
+                                Ok(0) -> {
+                                    // Non-blocking WouldBlock with 0 bytes consumed: tx_buf stays exact!
+                                    drained <- false;
+                                    done <- true
+                                },
+                                Ok(k) -> {
+                                    let st2 = mvarTake(stream.sslMu);
+                                    if (st2.session != 0) {
+                                        c_tls_tx_consume(st2.session, intToI32(k))
+                                    };
+                                    mvarPut(stream.sslMu, st2);
+                                    off <- @off + k
+                                },
+                                Err(e) -> {
+                                    let isTo = e == "TLS write timed out";
+                                    if (isTo && !latchOnTimeout) {
+                                        drained <- false
+                                    } else {
+                                        err <- latchFatalError(stream.sslMu, e)
+                                    };
+                                    done <- true
+                                },
+                            }
+                        }
+                    }
                 }
             }
         }
     };
-    if (@failed) Err(@err) else Ok(())
+    mvarPut(stream.txPumpMu, ());
+    if (strLen(@err) > 0) Err(@err) else Ok(@drained)
 }
 
-def flushNetBioBestEffort(sess: Int, tcp: TcpStream): Void = {
-    let _ = flushNetBio(sess, tcp);
-    ()
-}
-
-/// Read ciphertext from `tcp` and feed it into OpenSSL's `net_bio`.
-/// Returns `Ok(0)` on underlying TCP EOF, `Ok(n)` on `n > 0` ciphertext bytes fed.
-def feedNetBio(sess: Int, tcp: TcpStream): Result Int String = {
-    let space = i32ToInt(c_tls_bio_write_space(sess));
-    if (space <= 0) {
-        Err("TLS BIO input buffer full")
+/// Read one chunk of ciphertext from `stream.transport` and feed it into `net_bio`
+/// (or call `BIO_shutdown_wr` on TCP EOF). Serialized under `rxPumpMu`; never holds `sslMu` across waits.
+/// Returns `Ok(1)` if fresh bytes/EOF arrived, `Ok(0)` if `nonBlocking` `WouldBlock`, or `Err(msg)`.
+def pumpRxOnce(
+    stream: TlsStream,
+    seenEpoch: Int,
+    absDeadlineMs: Int,
+    nonBlocking: Bool,
+): Result Int String = {
+    let _ = mvarTake(stream.rxPumpMu);
+    let st0 = mvarTake(stream.sslMu);
+    let res = if (st0.session == 0) {
+        mvarPut(stream.sslMu, st0);
+        Err("TLS stream closed")
+    } else if (strLen(st0.fatalErr) > 0) {
+        let prevErr = st0.fatalErr;
+        mvarPut(stream.sslMu, st0);
+        Err(prevErr)
+    } else if (st0.rxEpoch != seenEpoch) {
+        // Another Fiber already fed fresh ciphertext/EOF into net_bio while we waited for rxPumpMu
+        mvarPut(stream.sslMu, st0);
+        Ok(1)
     } else {
-        let chunk = if (space > 16384) 16384 else space;
-        let buf = bytesZeroed(chunk);
-        let n = tcpReadBytes(tcp, buf, chunk)?;
-        if (n == 0) {
-            Ok(0)
+        let space = i32ToInt(c_tls_bio_write_space(st0.session));
+        let idleR = st0.readTimeoutMs;
+        mvarPut(stream.sslMu, st0);
+        if (space <= 0) {
+            Err(latchFatalError(stream.sslMu, "TLS BIO input buffer full"))
         } else {
-            let fed = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_bio_feed_in(sess, p, intToI32(n))));
-            if (fed < n) Err("TLS BIO feed short write")
-            else Ok(fed)
+            let chunk = if (space > 16384) 16384 else space;
+            let buf = bytesZeroed(chunk);
+            match transportReadChunk(stream.transport, buf, chunk, absDeadlineMs, idleR, nonBlocking) {
+                Ok(-2) -> Ok(0),
+                Ok(0) -> {
+                    // Signal end-of-input to OpenSSL via BIO_shutdown_wr so OpenSSL classifies
+                    // clean close_notify vs unexpected EOF / truncated record!
+                    let st1 = mvarTake(stream.sslMu);
+                    if (st1.session != 0) {
+                        c_tls_bio_eof_in(st1.session);
+                        mvarPut(stream.sslMu, TlsCoreState { ..st1, rxEpoch: st1.rxEpoch + 1 })
+                    } else {
+                        mvarPut(stream.sslMu, st1)
+                    };
+                    Ok(1)
+                },
+                Ok(n) -> {
+                    let st1 = mvarTake(stream.sslMu);
+                    if (st1.session == 0) {
+                        mvarPut(stream.sslMu, st1);
+                        Err("TLS stream closed")
+                    } else {
+                        let fed = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_bio_feed_in(st1.session, p, intToI32(n))));
+                        if (fed < n) {
+                            let msg = "TLS BIO feed short write";
+                            mvarPut(stream.sslMu, TlsCoreState { ..st1, sslFatal: true, fatalErr: msg });
+                            Err(msg)
+                        } else {
+                            mvarPut(stream.sslMu, TlsCoreState { ..st1, rxEpoch: st1.rxEpoch + 1 });
+                            Ok(1)
+                        }
+                    }
+                },
+                Err(e) -> {
+                    // Timeout on read is NOT fatal to the session (caller may retry); transport failure IS fatal.
+                    if (e == "TLS read timed out") {
+                        Err("TLS read timed out")
+                    } else {
+                        Err(latchFatalError(stream.sslMu, e))
+                    }
+                },
+            }
         }
-    }
+    };
+    mvarPut(stream.rxPumpMu, ());
+    res
 }
 
-def applyDeadlineTimeouts(tcp: TcpStream, deadlineMs: Int): Result Void String =
-    if (deadlineMs <= 0) Ok(())
-    else {
-        let rem = deadlineMs - monotonicMs();
-        if (rem <= 0) {
-            Err("TLS handshake timed out")
-        } else {
-            let _ = tcpSetReadTimeout(tcp, rem);
-            let _ = tcpSetWriteTimeout(tcp, rem);
-            Ok(())
-        }
-    }
+// ---- Handshake Driver (Single Absolute Deadline Across Every Flight & Flush) ----
 
-def driveTlsHandshake(sess: Int, tcp: TcpStream, timeoutMs: Int): Result Void String = {
-    let deadlineMs = if (timeoutMs > 0) monotonicMs() + timeoutMs else 0;
+def driveHandshake(stream: TlsStream, absDeadlineMs: Int): Result Void String = {
     let done = cell false;
-    let failed = cell false;
     let err = cell "";
-    while (!@done && !@failed) {
-        let rc = i32ToInt(c_tls_handshake_step(sess));
-        if (rc == 1) {
-            match applyDeadlineTimeouts(tcp, deadlineMs) {
-                Err(e) -> { err <- e; failed <- true },
-                Ok(()) -> match flushNetBio(sess, tcp) {
-                    Err(e) -> { err <- e; failed <- true },
-                    Ok(()) -> done <- true,
-                },
-            }
-        } else if (rc == -2) {
-            match applyDeadlineTimeouts(tcp, deadlineMs) {
-                Err(e) -> { err <- e; failed <- true },
-                Ok(()) -> match flushNetBio(sess, tcp) {
-                    Err(e) -> { err <- e; failed <- true },
-                    Ok(()) -> match applyDeadlineTimeouts(tcp, deadlineMs) {
-                        Err(e) -> { err <- e; failed <- true },
-                        Ok(()) -> match feedNetBio(sess, tcp) {
-                            Err(e) -> { err <- e; failed <- true },
-                            Ok(0) -> { err <- "unexpected EOF during TLS handshake"; failed <- true },
-                            Ok(_) -> (),
-                        },
-                    },
-                },
-            }
-        } else if (rc == -3) {
-            if (i32ToInt(c_tls_bio_pending_out(sess)) <= 0) {
-                err <- "TLS handshake BIO write stalled";
-                failed <- true
+    while (!@done) {
+        if (absDeadlineMs > 0 && monotonicMs() >= absDeadlineMs) {
+            err <- latchFatalError(stream.sslMu, "TLS handshake timed out");
+            done <- true
+        } else {
+            let st = mvarTake(stream.sslMu);
+            if (st.session == 0) {
+                mvarPut(stream.sslMu, st);
+                err <- "TLS stream closed";
+                done <- true
+            } else if (strLen(st.fatalErr) > 0) {
+                let pe = st.fatalErr;
+                mvarPut(stream.sslMu, st);
+                err <- pe;
+                done <- true
             } else {
-                match applyDeadlineTimeouts(tcp, deadlineMs) {
-                    Err(e) -> { err <- e; failed <- true },
-                    Ok(()) -> match flushNetBio(sess, tcp) {
-                        Err(e) -> { err <- e; failed <- true },
-                        Ok(()) -> (),
-                    },
+                let sess = st.session;
+                let epoch = st.rxEpoch;
+                let rc = i32ToInt(c_tls_handshake_step(sess));
+                let hasTx = i32ToInt(c_tls_tx_has_pending(sess)) != 0;
+                if (rc == 1) {
+                    mvarPut(stream.sslMu, st);
+                    match flushTxPump(stream, absDeadlineMs, false, true) {
+                        Err(e) -> { err <- e; done <- true },
+                        Ok(_) ->
+                            if (absDeadlineMs > 0 && monotonicMs() >= absDeadlineMs) {
+                                err <- latchFatalError(stream.sslMu, "TLS handshake timed out");
+                                done <- true
+                            } else {
+                                done <- true
+                            },
+                    }
+                } else if (rc == -2) {
+                    mvarPut(stream.sslMu, st);
+                    let flushOk = if (hasTx) {
+                        match flushTxPump(stream, absDeadlineMs, false, true) {
+                            Err(e) -> { err <- e; done <- true; false },
+                            Ok(_) -> true,
+                        }
+                    } else true;
+                    if (flushOk && !@done) {
+                        match pumpRxOnce(stream, epoch, absDeadlineMs, false) {
+                            Err(e) -> {
+                                let msg = if (e == "TLS read timed out") "TLS handshake timed out" else e;
+                                err <- latchFatalError(stream.sslMu, msg);
+                                done <- true
+                            },
+                            Ok(_) -> (),
+                        }
+                    }
+                } else if (rc == -3) {
+                    if (!hasTx) {
+                        let msg = "TLS handshake BIO write stalled";
+                        mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                        err <- msg;
+                        done <- true
+                    } else {
+                        mvarPut(stream.sslMu, st);
+                        match flushTxPump(stream, absDeadlineMs, false, true) {
+                            Err(e) -> { err <- e; done <- true },
+                            Ok(_) -> (),
+                        }
+                    }
+                } else {
+                    let msg = sessionError(sess, "TLS handshake failed");
+                    mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                    // Best-effort alert flush without overwriting latched error
+                    let alertDl = monotonicMs() + 100;
+                    let _ = flushAlertBestEffort(stream, alertDl);
+                    err <- msg;
+                    done <- true
                 }
             }
-        } else {
-            let msg = sessionError(sess, "TLS handshake failed");
-            flushNetBioBestEffort(sess, tcp);
-            err <- msg;
-            failed <- true
         }
     };
-    if (@failed) {
-        Err(@err)
+    if (strLen(@err) > 0) Err(@err) else Ok(())
+}
+
+/// Best-effort single-pass alert flush after a fatal protocol error (does not touch `sslFatal`).
+def flushAlertBestEffort(stream: TlsStream, deadlineMs: Int): Void = {
+    let _ = mvarTake(stream.txPumpMu);
+    let scratch = bytesZeroed(16384);
+    let done = cell false;
+    while (!@done && monotonicMs() < deadlineMs) {
+        let st = mvarTake(stream.sslMu);
+        let n = if (st.session != 0) {
+            i32ToInt(bytesWithPtr(scratch, (p, _) -> c_tls_tx_peek(st.session, p, 16384i32)))
+        } else 0;
+        mvarPut(stream.sslMu, st);
+        if (n <= 0) {
+            done <- true
+        } else {
+            match transportWritePartial(stream.transport, scratch, 0, n, deadlineMs, 100, false) {
+                Ok(k) if (k > 0) -> {
+                    let st2 = mvarTake(stream.sslMu);
+                    if (st2.session != 0) { c_tls_tx_consume(st2.session, intToI32(k)) };
+                    mvarPut(stream.sslMu, st2)
+                },
+                _ -> done <- true,
+            }
+        }
+    };
+    mvarPut(stream.txPumpMu, ())
+}
+
+// ---- Non-Blocking Dual-Stack TCP Dialer (Honoring Single Absolute Deadline) ----
+
+def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTransport String = {
+    let reactor = getTlsReactor()?;
+    let errBuf = bytesZeroed(512);
+    let iter = bytesWithPtr(errBuf, (p, _) ->
+        c_tls_sock_connect_iter_open(host, intToI32(port), p, 512i32)
+    );
+    if (iter == 0) {
+        Err(readCStringBytes(errBuf, 512, "TCP connect failed to " + host))
     } else {
-        let finalTo = if (timeoutMs > 0) timeoutMs else 0;
-        let _ = tcpSetReadTimeout(tcp, finalTo);
-        let _ = tcpSetWriteTimeout(tcp, finalTo);
-        Ok(())
+        let connectedFd = cell (-1);
+        let lastErr = cell "";
+        let stop = cell false;
+        while (!@stop) {
+            if (absDeadlineMs > 0 && monotonicMs() >= absDeadlineMs) {
+                lastErr <- "TCP connect timed out to " + host;
+                stop <- true
+            } else {
+                let (fd, inProg) = withStack(4, (pProg) -> {
+                    let rawFd = i32ToInt(bytesWithPtr(errBuf, (pErr, _) ->
+                        c_tls_sock_connect_iter_next(iter, pProg, pErr, 512i32)
+                    ));
+                    let prog = if (rawFd >= 0) readI32Le(pProg, 0) else 0;
+                    (rawFd, prog)
+                });
+                if (fd < 0) {
+                    if (strLen(@lastErr) == 0) {
+                        lastErr <- readCStringBytes(errBuf, 512, "TCP connect failed to " + host)
+                    };
+                    stop <- true
+                } else if (inProg == 0) {
+                    connectedFd <- fd;
+                    stop <- true
+                } else {
+                    let dialKey = reactorAllocKey(reactor);
+                    let neverCancel = atomicNew(0);
+                    let wrc = reactorWait(reactor, dialKey, pollSourceFromRawFd(fd), true, absDeadlineMs, neverCancel);
+                    if (wrc > 0 && c_tls_sock_take_error(intToI32(fd)) == 0i32) {
+                        connectedFd <- fd;
+                        stop <- true
+                    } else {
+                        reactorCancelKey(reactor, dialKey);
+                        c_tls_sock_close(intToI32(fd));
+                        if (wrc == -6) {
+                            lastErr <- "TCP connect timed out to " + host;
+                            stop <- true
+                        }
+                    }
+                }
+            }
+        };
+        c_tls_sock_connect_iter_close(iter);
+        if (@connectedFd >= 0) {
+            Ok(RawFd {
+                fd: @connectedFd,
+                reactor: reactor,
+                key: reactorAllocKey(reactor),
+                cancelled: atomicNew(0),
+            })
+        } else {
+            Err(if (strLen(@lastErr) > 0) @lastErr else "TCP connect failed to " + host)
+        }
     }
 }
 
 // ---- Client Connection API ----
 
 /// Upgrade an already-connected `TcpStream` to a client TLS 1.2/1.3 stream.
+/// Enforces `timeoutMs` as an absolute handshake deadline when `timeoutMs > 0`.
 /// On failure, closes `tcp` and returns `Err`.
 pub def tlsConnectStream(tcp: TcpStream, host: String, verify: Bool, timeoutMs: Int): Result TlsStream String =
     if (strLen(host) == 0) {
         tcpClose(tcp);
         Err("invalid TLS host")
     } else {
+        let reactor = match getTlsReactor() {
+            Ok(r) -> r,
+            Err(e) -> { tcpClose(tcp); Err(e)? },
+        };
         let _ = tcpSetNoDelay(tcp, true);
         let initTo = if (timeoutMs > 0) timeoutMs else 0;
-        let _ = tcpSetReadTimeout(tcp, initTo);
-        let _ = tcpSetWriteTimeout(tcp, initTo);
         let errBuf = bytesZeroed(512);
         let sess = bytesWithPtr(errBuf, (p, _) ->
             c_tls_client_session_new(host, if (verify) 1i32 else 0i32, p, 512i32)
@@ -235,21 +1074,20 @@ pub def tlsConnectStream(tcp: TcpStream, host: String, verify: Bool, timeoutMs: 
             tcpClose(tcp);
             Err(readCStringBytes(errBuf, 512, "TLS client setup failed"))
         } else {
-            match driveTlsHandshake(sess, tcp, timeoutMs) {
+            let absDl = if (timeoutMs > 0) monotonicMs() + timeoutMs else 0;
+            let tr = ManagedTcp {
+                tcp: tcp,
+                reactor: reactor,
+                key: reactorAllocKey(reactor),
+                cancelled: atomicNew(0),
+            };
+            let stream = makeTlsStream(tr, sess, initTo, initTo);
+            match driveHandshake(stream, absDl) {
                 Err(e) -> {
-                    c_tls_session_free(sess);
-                    tcpClose(tcp);
+                    tlsClose(stream);
                     Err(e)
                 },
-                Ok(()) -> Ok(TlsStream {
-                    tcp: tcp,
-                    state: mvarNew(TlsConnState {
-                        session: sess,
-                        tcpEof: false,
-                        readTimeoutMs: initTo,
-                        writeTimeoutMs: initTo,
-                    }),
-                }),
+                Ok(()) -> Ok(stream),
             }
         }
     }
@@ -258,221 +1096,311 @@ def tlsDial(host: String, port: Int, verify: Bool, timeoutMs: Int): Result TlsSt
     if (strLen(host) == 0 || port <= 0 || port > 65535) {
         Err("invalid host or port")
     } else {
-        let tcp = tcpConnect(host, port)?;
-        tlsConnectStream(tcp, host, verify, timeoutMs)
+        let absDl = if (timeoutMs > 0) monotonicMs() + timeoutMs else 0;
+        let tr = dialRawNbFd(host, port, absDl)?;
+        let errBuf = bytesZeroed(512);
+        let sess = bytesWithPtr(errBuf, (p, _) ->
+            c_tls_client_session_new(host, if (verify) 1i32 else 0i32, p, 512i32)
+        );
+        if (sess == 0) {
+            transportClose(tr);
+            Err(readCStringBytes(errBuf, 512, "TLS client setup failed"))
+        } else {
+            let initTo = if (timeoutMs > 0) timeoutMs else 0;
+            let stream = makeTlsStream(tr, sess, initTo, initTo);
+            match driveHandshake(stream, absDl) {
+                Err(e) -> {
+                    tlsClose(stream);
+                    Err(e)
+                },
+                Ok(()) -> Ok(stream),
+            }
+        }
     }
 
-/// Connect to `host:port` over TLS 1.2/1.3 with system CA + SNI verification (15s timeout).
+/// Connect to `host:port` over TLS 1.2/1.3 with system CA + SNI/IP verification (15s timeout).
+/// Supports IPv4, IPv6 (`::1`, `[::1]`), and `AF_UNSPEC` dual-stack hostnames.
 pub def tlsConnect(host: String, port: Int): Result TlsStream String =
     tlsConnectWithTimeout(host, port, 15000)
 
-/// Connect to `host:port` over TLS 1.2/1.3 with system CA + SNI verification and timeout in ms.
+/// Connect to `host:port` over TLS 1.2/1.3 with system CA + SNI/IP verification.
+/// `timeoutMs > 0` bounds the combined TCP connect + TLS handshake deadline and
+/// becomes the stream's default per-operation idle read/write timeout.
 pub def tlsConnectWithTimeout(host: String, port: Int, timeoutMs: Int): Result TlsStream String =
     tlsDial(host, port, true, timeoutMs)
 
 /// Connect to `host:port` over TLS 1.2/1.3 without peer certificate verification (for self-signed tests).
+/// Supports IPv4, IPv6 (`::1`, `[::1]`), and `AF_UNSPEC` hostnames.
 pub def tlsConnectInsecure(host: String, port: Int, timeoutMs: Int): Result TlsStream String =
     tlsDial(host, port, false, timeoutMs)
 
 // ---- Stream Timeouts, Shutdown & Close ----
 
-/// Configure read idle timeout in milliseconds (`ms <= 0` clears timeout).
-pub def tlsSetReadTimeout(stream: TlsStream, ms: Int): Result Void String = match stream {
-    TlsStream { tcp, state } -> {
-        let st = mvarTake(state);
-        if (st.session == 0) {
-            mvarPut(state, st);
+/// Configure per-operation idle read timeout in milliseconds (`ms <= 0` clears timeout).
+/// Safe to call while another Fiber is blocked on `tlsRead`.
+pub def tlsSetReadTimeout(stream: TlsStream, ms: Int): Result Void String =
+    if (!acquireOp(stream)) {
+        Err("TLS stream closed")
+    } else {
+        let eff = if (ms > 0) ms else 0;
+        let st = mvarTake(stream.sslMu);
+        let res = if (st.session == 0) {
+            mvarPut(stream.sslMu, st);
             Err("TLS stream closed")
         } else {
-            let eff = if (ms > 0) ms else 0;
-            let res = tcpSetReadTimeout(tcp, eff);
-            match res {
-                Ok(()) -> mvarPut(state, TlsConnState { ..st, readTimeoutMs: eff }),
-                Err(_) -> mvarPut(state, st),
-            };
-            res
-        }
-    },
-}
+            mvarPut(stream.sslMu, TlsCoreState { ..st, readTimeoutMs: eff });
+            Ok(())
+        };
+        releaseOp(stream);
+        res
+    }
 
-/// Configure write idle timeout in milliseconds (`ms <= 0` clears timeout).
-pub def tlsSetWriteTimeout(stream: TlsStream, ms: Int): Result Void String = match stream {
-    TlsStream { tcp, state } -> {
-        let st = mvarTake(state);
-        if (st.session == 0) {
-            mvarPut(state, st);
+/// Configure per-operation idle write timeout in milliseconds (`ms <= 0` clears timeout).
+/// Safe to call while another Fiber is blocked on `tlsRead`.
+pub def tlsSetWriteTimeout(stream: TlsStream, ms: Int): Result Void String =
+    if (!acquireOp(stream)) {
+        Err("TLS stream closed")
+    } else {
+        let eff = if (ms > 0) ms else 0;
+        let st = mvarTake(stream.sslMu);
+        let res = if (st.session == 0) {
+            mvarPut(stream.sslMu, st);
             Err("TLS stream closed")
         } else {
-            let eff = if (ms > 0) ms else 0;
-            let res = tcpSetWriteTimeout(tcp, eff);
-            match res {
-                Ok(()) -> mvarPut(state, TlsConnState { ..st, writeTimeoutMs: eff }),
-                Err(_) -> mvarPut(state, st),
-            };
-            res
-        }
-    },
-}
+            mvarPut(stream.sslMu, TlsCoreState { ..st, writeTimeoutMs: eff });
+            Ok(())
+        };
+        releaseOp(stream);
+        res
+    }
 
-/// Wake any Fiber/thread blocked on `stream`'s underlying TCP transport without closing the fd.
+/// Wake any Fiber/thread parked on `stream`'s underlying transport without closing the fd.
 /// Safe to invoke concurrently during graceful shutdown cancellation.
-pub def tlsShutdownTransport(stream: TlsStream): Result Void String = match stream {
-    TlsStream { tcp, state: _ } -> tcpShutdown(tcp, ShutdownBoth),
-}
+pub def tlsShutdownTransport(stream: TlsStream): Result Void String =
+    if (!acquireOp(stream)) {
+        Ok(())
+    } else {
+        let r = transportShutdown(stream.transport);
+        releaseOp(stream);
+        r
+    }
 
-/// Send a best-effort TLS `close_notify`, free OpenSSL session state, and close the underlying TCP socket.
-/// Idempotent on already-closed streams.
-pub def tlsClose(stream: TlsStream): Void = match stream {
-    TlsStream { tcp, state } -> {
-        let st = mvarTake(state);
-        if (st.session != 0) {
-            let _ = c_tls_shutdown_step(st.session);
-            let _ = tcpSetWriteTimeout(tcp, 200);
-            flushNetBioBestEffort(st.session, tcp);
-            c_tls_session_free(st.session);
-            tcpClose(tcp);
-            mvarPut(state, TlsConnState {
-                session: 0,
-                tcpEof: true,
-                readTimeoutMs: 0,
-                writeTimeoutMs: 0,
-            })
-        } else {
-            mvarPut(state, st)
-        }
-    },
-}
+/// Close `stream` cleanly and idempotently.
+/// - If another Fiber is currently parked in `tlsRead`/`tlsWrite`, wakes the underlying transport
+///   immediately, waits for in-flight operations to unwind, then frees OpenSSL state and closes the fd.
+/// - On a healthy idle stream, emits a best-effort one-way TLS `close_notify` (skipped when the
+///   session already hit a fatal SSL or transport error, per OpenSSL `SSL_shutdown` guidance).
+pub def tlsClose(stream: TlsStream): Void =
+    if (atomicAdd(stream.closing, 1) == 0) {
+        let forced = atomicLoad(stream.inFlight) > 0;
+        if (forced) {
+            let _ = transportShutdown(stream.transport);
+            while (atomicLoad(stream.inFlight) > 0) {
+                let _ = chanRecv(stream.drainChan);
+                ()
+            }
+        };
+        chanClose(stream.drainChan);
+        let st = mvarTake(stream.sslMu);
+        let sess = st.session;
+        let canSendCloseNotify = sess != 0 && !forced && !st.sslFatal && strLen(st.fatalErr) == 0;
+        mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true });
+        if (canSendCloseNotify) {
+            let _ = c_tls_shutdown_step(sess);
+            flushAlertBestEffort(stream, monotonicMs() + 200)
+        };
+        let stFinal = mvarTake(stream.sslMu);
+        let finalSess = stFinal.session;
+        mvarPut(stream.sslMu, TlsCoreState {
+            session: 0,
+            rxEpoch: stFinal.rxEpoch,
+            sslFatal: true,
+            fatalErr: "TLS stream closed",
+            readTimeoutMs: 0,
+            writeTimeoutMs: 0,
+        });
+        if (finalSess != 0) {
+            c_tls_session_free(finalSess)
+        };
+        transportClose(stream.transport)
+    } else ()
 
-// ---- Unified Non-Blocking BIO_pair Read & Write Drivers ----
+// ---- Full-Duplex Non-Blocking Read / Peek / Write Drivers ----
 
-def driveTlsReadLoop(stream: TlsStream, fallbackErr: String, step: (Int) -> Int): Result Int String = match stream {
-    TlsStream { tcp, state } -> {
-        let st = mvarTake(state);
-        if (st.session == 0) {
-            mvarPut(state, st);
-            Err("TLS stream closed")
-        } else {
-            let sess = st.session;
-            let eofFlag = cell st.tcpEof;
-            let done = cell false;
-            let out = cell 0;
-            let failed = cell false;
-            let err = cell "";
-            while (!@done && !@failed) {
-                let n = step(sess);
-                if (n > 0) {
-                    if (i32ToInt(c_tls_bio_pending_out(sess)) > 0) {
-                        flushNetBioBestEffort(sess, tcp)
-                    };
-                    out <- n;
-                    done <- true
-                } else if (n == 0) {
-                    out <- 0;
-                    done <- true
-                } else if (n == -2) {
-                    match flushNetBio(sess, tcp) {
-                        Err(e) -> { err <- e; failed <- true },
-                        Ok(()) ->
-                            if (@eofFlag) {
-                                out <- 0;
-                                done <- true
-                            } else {
-                                match feedNetBio(sess, tcp) {
-                                    Err(e) -> { err <- e; failed <- true },
-                                    Ok(0) -> {
-                                        eofFlag <- true;
-                                        out <- 0;
-                                        done <- true
-                                    },
-                                    Ok(_) -> (),
-                                }
-                            },
-                    }
-                } else if (n == -3) {
-                    if (i32ToInt(c_tls_bio_pending_out(sess)) <= 0) {
-                        err <- "TLS BIO write stalled";
-                        failed <- true
-                    } else {
-                        match flushNetBio(sess, tcp) {
-                            Err(e) -> { err <- e; failed <- true },
-                            Ok(()) -> (),
-                        }
-                    }
-                } else {
-                    let msg = sessionError(sess, fallbackErr);
-                    flushNetBioBestEffort(sess, tcp);
-                    err <- msg;
-                    failed <- true
-                }
-            };
-            mvarPut(state, TlsConnState { ..st, tcpEof: @eofFlag });
-            if (@failed) Err(@err) else Ok(@out)
-        }
-    },
-}
-
-def driveTlsWriteLoop(stream: TlsStream, totalLen: Int, step: (Int, Int, Int) -> Int): Result Void String = match stream {
-    TlsStream { tcp, state } ->
-        if (totalLen <= 0) Ok(())
-        else {
-            let st = mvarTake(state);
-            if (st.session == 0) {
-                mvarPut(state, st);
-                Err("TLS stream closed")
+def driveTlsReadLoop(stream: TlsStream, fallbackErr: String, step: (Int) -> Int): Result Int String =
+    if (!acquireOp(stream)) {
+        Err("TLS stream closed")
+    } else {
+        let _ = mvarTake(stream.readOpMu);
+        let done = cell false;
+        let out = cell 0;
+        let err = cell "";
+        while (!@done) {
+            if (atomicLoad(stream.closing) != 0) {
+                err <- "TLS stream closed";
+                done <- true
             } else {
-                let sess = st.session;
-                let eofFlag = cell st.tcpEof;
-                let sent = cell 0;
-                let failed = cell false;
-                let err = cell "";
-                while (@sent < totalLen && !@failed) {
+                let st = mvarTake(stream.sslMu);
+                if (st.session == 0) {
+                    mvarPut(stream.sslMu, st);
+                    err <- "TLS stream closed";
+                    done <- true
+                } else if (strLen(st.fatalErr) > 0) {
+                    let pe = st.fatalErr;
+                    mvarPut(stream.sslMu, st);
+                    err <- pe;
+                    done <- true
+                } else {
+                    let sess = st.session;
+                    let epoch = st.rxEpoch;
+                    let n = step(sess);
+                    let hasTx = i32ToInt(c_tls_tx_has_pending(sess)) != 0;
+                    if (n > 0) {
+                        mvarPut(stream.sslMu, st);
+                        if (hasTx) {
+                            match flushTxPump(stream, 0, false, true) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(_) -> { out <- n; done <- true },
+                            }
+                        } else {
+                            out <- n;
+                            done <- true
+                        }
+                    } else if (n == 0) {
+                        // Clean TLS close_notify EOF (`SSL_ERROR_ZERO_RETURN`)
+                        mvarPut(stream.sslMu, st);
+                        out <- 0;
+                        done <- true
+                    } else if (n == -2) {
+                        mvarPut(stream.sslMu, st);
+                        let flushOk = if (hasTx) {
+                            match flushTxPump(stream, 0, false, true) {
+                                Err(e) -> { err <- e; done <- true; false },
+                                Ok(_) -> true,
+                            }
+                        } else true;
+                        if (flushOk && !@done) {
+                            match pumpRxOnce(stream, epoch, 0, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(_) -> (),
+                            }
+                        }
+                    } else if (n == -3) {
+                        if (!hasTx) {
+                            let msg = "TLS BIO write stalled";
+                            mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                            err <- msg;
+                            done <- true
+                        } else {
+                            mvarPut(stream.sslMu, st);
+                            match flushTxPump(stream, 0, false, true) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(_) -> (),
+                            }
+                        }
+                    } else {
+                        let msg = sessionError(sess, fallbackErr);
+                        mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                        flushAlertBestEffort(stream, monotonicMs() + 100);
+                        err <- msg;
+                        done <- true
+                    }
+                }
+            }
+        };
+        mvarPut(stream.readOpMu, ());
+        releaseOp(stream);
+        if (strLen(@err) > 0) Err(@err) else Ok(@out)
+    }
+
+def driveTlsWriteLoop(stream: TlsStream, totalLen: Int, step: (Int, Int, Int) -> Int): Result Void String =
+    if (totalLen <= 0) Ok(())
+    else if (!acquireOp(stream)) Err("TLS stream closed")
+    else {
+        let _ = mvarTake(stream.writeOpMu);
+        let sent = cell 0;
+        let done = cell false;
+        let err = cell "";
+        while (@sent < totalLen && !@done) {
+            if (atomicLoad(stream.closing) != 0) {
+                err <- "TLS stream closed";
+                done <- true
+            } else {
+                let st = mvarTake(stream.sslMu);
+                if (st.session == 0) {
+                    mvarPut(stream.sslMu, st);
+                    err <- "TLS stream closed";
+                    done <- true
+                } else if (strLen(st.fatalErr) > 0) {
+                    let pe = st.fatalErr;
+                    mvarPut(stream.sslMu, st);
+                    err <- pe;
+                    done <- true
+                } else {
+                    let sess = st.session;
+                    let epoch = st.rxEpoch;
                     let off = @sent;
                     let rem = totalLen - off;
                     let chunk = if (rem > 2147483647) 2147483647 else rem;
                     let n = step(sess, off, chunk);
+                    let hasTx = i32ToInt(c_tls_tx_has_pending(sess)) != 0;
                     if (n > 0) {
+                        mvarPut(stream.sslMu, st);
                         sent <- off + n;
-                        match flushNetBio(sess, tcp) {
-                            Err(e) -> { err <- e; failed <- true },
-                            Ok(()) -> (),
+                        match flushTxPump(stream, 0, false, true) {
+                            Err(e) -> { err <- e; done <- true },
+                            Ok(_) -> (),
                         }
                     } else if (n == -3) {
-                        if (i32ToInt(c_tls_bio_pending_out(sess)) <= 0) {
-                            err <- "TLS BIO write stalled";
-                            failed <- true
+                        if (!hasTx) {
+                            let msg = "TLS BIO write stalled";
+                            mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                            err <- msg;
+                            done <- true
                         } else {
-                            match flushNetBio(sess, tcp) {
-                                Err(e) -> { err <- e; failed <- true },
-                                Ok(()) -> (),
+                            mvarPut(stream.sslMu, st);
+                            match flushTxPump(stream, 0, false, true) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(_) -> (),
                             }
                         }
                     } else if (n == -2) {
-                        match flushNetBio(sess, tcp) {
-                            Err(e) -> { err <- e; failed <- true },
-                            Ok(()) -> match feedNetBio(sess, tcp) {
-                                Err(e) -> { err <- e; failed <- true },
-                                Ok(0) -> { eofFlag <- true; err <- "unexpected EOF during TLS write"; failed <- true },
+                        mvarPut(stream.sslMu, st);
+                        let flushOk = if (hasTx) {
+                            match flushTxPump(stream, 0, false, true) {
+                                Err(e) -> { err <- e; done <- true; false },
+                                Ok(_) -> true,
+                            }
+                        } else true;
+                        if (flushOk && !@done) {
+                            match pumpRxOnce(stream, epoch, 0, false) {
+                                Err(e) -> {
+                                    err <- latchFatalError(stream.sslMu, e);
+                                    done <- true
+                                },
                                 Ok(_) -> (),
-                            },
+                            }
                         }
                     } else {
                         let msg = sessionError(sess, "TLS write failed");
-                        flushNetBioBestEffort(sess, tcp);
+                        mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                        flushAlertBestEffort(stream, monotonicMs() + 100);
                         err <- msg;
-                        failed <- true
+                        done <- true
                     }
-                };
-                if (!@failed) {
-                    match flushNetBio(sess, tcp) {
-                        Err(e) -> { err <- e; failed <- true },
-                        Ok(()) -> (),
-                    }
-                };
-                mvarPut(state, TlsConnState { ..st, tcpEof: @eofFlag });
-                if (@failed) Err(@err) else Ok(())
+                }
             }
-        },
-}
+        };
+        if (strLen(@err) == 0) {
+            match flushTxPump(stream, 0, false, true) {
+                Err(e) -> err <- e,
+                Ok(_) -> (),
+            }
+        };
+        mvarPut(stream.writeOpMu, ());
+        releaseOp(stream);
+        if (strLen(@err) > 0) Err(@err) else Ok(())
+    }
 
 pub def tlsReadPtr(stream: TlsStream, buf: Ptr, cap: Int): Result Int String =
     if (cap <= 0) Err("invalid TLS handle or buffer")
@@ -488,7 +1416,7 @@ pub def tlsPeekPtr(stream: TlsStream, buf: Ptr, cap: Int): Result Int String =
         driveTlsReadLoop(stream, "TLS peek failed", sess -> i32ToInt(c_tls_peek_step(sess, buf, intToI32(clamped))))
     }
 
-/// Read up to `maxLen` decrypted bytes into `buf[0..maxLen)` (`Ok(0)` on EOF),
+/// Read up to `maxLen` decrypted bytes into `buf[0..maxLen)` (`Ok(0)` on clean TLS `close_notify` EOF),
 /// bounds-checked against `bytesLen(buf)`.
 pub def tlsReadBytes(stream: TlsStream, buf: Bytes, maxLen: Int): Result Int String = {
     let cap = bytesLen(buf);
@@ -548,7 +1476,7 @@ pub def tlsWriteBytes(stream: TlsStream, buf: Bytes, len: Int): Result Void Stri
 
 pub def tlsWrite(stream: TlsStream, payload: String): Result Void String =
     driveTlsWriteLoop(stream, strLen(payload), (sess, off, chunk) ->
-        i32ToInt(c_tls_write_str_step(sess, payload, intToI32(off), intToI32(chunk)))
+        i32ToInt(c_tls_write_str_step(sess, payload, off, intToI32(chunk)))
     )
 
 instance ByteStream TlsStream {
@@ -560,360 +1488,353 @@ instance ByteStream TlsStream {
     def streamClose(s) = tlsClose(s)
 }
 
-/// Wait for decrypted application bytes or EOF/error activity within `ms` milliseconds.
-/// Transparently drains TLS 1.3 post-handshake messages (e.g. `NewSessionTicket`) without
-/// spurious wakeups. Single-owner use, for running periodic maintenance between reads without
-/// racing an `SSL_write`. Inside M:N Fibers, suspends on the Fiber Netpoller without blocking OS workers.
-pub def tlsPollRead(stream: TlsStream, ms: Int): Result Bool String = match stream {
-    TlsStream { tcp, state } ->
-        if (ms < 0) {
-            Err("TLS poll failed")
-        } else {
-            let st = mvarTake(state);
-            if (st.session == 0) {
-                mvarPut(state, st);
-                Err("TLS poll failed")
+/// Wait up to an absolute budget of `ms` milliseconds for decrypted application bytes
+/// or clean TLS `close_notify` EOF (`Ok(true)`). Returns `Ok(false)` when the budget elapses
+/// without application data (including across TLS 1.3 `NewSessionTicket` or control-only traffic),
+/// and `Err(...)` on fatal TLS errors, unexpected bare TCP EOF, or transport failures (latching
+/// the terminal failure so a subsequent `tlsRead` observes the exact same error).
+pub def tlsPollRead(stream: TlsStream, ms: Int): Result Bool String =
+    if (ms < 0) {
+        Err("TLS poll failed")
+    } else if (!acquireOp(stream)) {
+        Err("TLS poll failed")
+    } else {
+        let _ = mvarTake(stream.readOpMu);
+        let nonBlocking = ms == 0;
+        let absDl = if (ms > 0) monotonicMs() + ms else 0;
+        let dummy = bytesZeroed(1);
+        let done = cell false;
+        let ready = cell false;
+        let err = cell "";
+        let firstIter = cell true;
+        while (!@done) {
+            if (atomicLoad(stream.closing) != 0) {
+                err <- "TLS poll failed";
+                done <- true
+            } else if (!@firstIter && absDl > 0 && monotonicMs() >= absDl) {
+                ready <- false;
+                done <- true
             } else {
-                let sess = st.session;
-                let eofFlag = cell st.tcpEof;
-                let deadlineMs = if (ms > 0) monotonicMs() + ms else 0;
-                let dummy = bytesZeroed(1);
-                let done = cell false;
-                let ready = cell false;
-                let failed = cell false;
-                let err = cell "";
-                while (!@done && !@failed) {
+                firstIter <- false;
+                let st = mvarTake(stream.sslMu);
+                if (st.session == 0) {
+                    mvarPut(stream.sslMu, st);
+                    err <- "TLS poll failed";
+                    done <- true
+                } else if (strLen(st.fatalErr) > 0) {
+                    let pe = st.fatalErr;
+                    mvarPut(stream.sslMu, st);
+                    err <- pe;
+                    done <- true
+                } else {
+                    let sess = st.session;
+                    let epoch = st.rxEpoch;
                     let n = i32ToInt(bytesWithPtr(dummy, (p, _) -> c_tls_peek_step_scoped(sess, p, 1i32)));
+                    let hasTx = i32ToInt(c_tls_tx_has_pending(sess)) != 0;
                     if (n > 0 || n == 0) {
-                        if (i32ToInt(c_tls_bio_pending_out(sess)) > 0) {
-                            flushNetBioBestEffort(sess, tcp)
-                        };
-                        ready <- true;
-                        done <- true
-                    } else if (n == -3) {
-                        if (i32ToInt(c_tls_bio_pending_out(sess)) <= 0) {
-                            err <- "TLS poll BIO write stalled";
-                            failed <- true
+                        mvarPut(stream.sslMu, st);
+                        if (hasTx) {
+                            match flushTxPump(stream, absDl, nonBlocking, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(_) -> { ready <- true; done <- true },
+                            }
                         } else {
-                            match flushNetBio(sess, tcp) {
-                                Err(e) -> { err <- e; failed <- true },
-                                Ok(()) -> (),
+                            ready <- true;
+                            done <- true
+                        }
+                    } else if (n == -3) {
+                        if (!hasTx) {
+                            let msg = "TLS poll BIO write stalled";
+                            mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                            err <- msg;
+                            done <- true
+                        } else {
+                            mvarPut(stream.sslMu, st);
+                            match flushTxPump(stream, absDl, nonBlocking, false) {
+                                Err(e) -> { err <- e; done <- true },
+                                Ok(false) -> { ready <- false; done <- true },
+                                Ok(true) -> (),
                             }
                         }
                     } else if (n == -2) {
-                        match flushNetBio(sess, tcp) {
-                            Err(e) -> { err <- e; failed <- true },
-                            Ok(()) ->
-                                if (@eofFlag) {
-                                    ready <- true;
-                                    done <- true
-                                } else {
-                                    let space = i32ToInt(c_tls_bio_write_space(sess));
-                                    if (space <= 0) {
-                                        ready <- true;
-                                        done <- true
-                                    } else {
-                                        let chunk = if (space > 16384) 16384 else space;
-                                        let tmp = bytesZeroed(chunk);
-                                        match tcpTryReadBytes(tcp, tmp, chunk) {
-                                            Ready(0) -> {
-                                                eofFlag <- true;
-                                                ready <- true;
-                                                done <- true
-                                            },
-                                            Ready(k) -> {
-                                                let fed = i32ToInt(bytesWithPtr(tmp, (p, _) ->
-                                                    c_tls_bio_feed_in(sess, p, intToI32(k))
-                                                ));
-                                                if (fed < k) {
-                                                    err <- "TLS BIO feed short write";
-                                                    failed <- true
-                                                }
-                                            },
-                                            IoErr(_) -> {
-                                                ready <- true;
-                                                done <- true
-                                            },
-                                            WouldBlock ->
-                                                if (ms == 0) {
-                                                    ready <- false;
-                                                    done <- true
-                                                } else {
-                                                    let rem = deadlineMs - monotonicMs();
-                                                    if (rem <= 0) {
-                                                        ready <- false;
-                                                        done <- true
-                                                    } else if (isInFiber()) {
-                                                        let _ = tcpSetReadTimeout(tcp, rem);
-                                                        let rd = tcpReadBytes(tcp, tmp, chunk);
-                                                        let _ = tcpSetReadTimeout(tcp, st.readTimeoutMs);
-                                                        match rd {
-                                                            Ok(0) -> {
-                                                                eofFlag <- true;
-                                                                ready <- true;
-                                                                done <- true
-                                                            },
-                                                            Ok(k) -> {
-                                                                let fed = i32ToInt(bytesWithPtr(tmp, (p, _) ->
-                                                                    c_tls_bio_feed_in(sess, p, intToI32(k))
-                                                                ));
-                                                                if (fed < k) {
-                                                                    err <- "TLS BIO feed short write";
-                                                                    failed <- true
-                                                                }
-                                                            },
-                                                            Err(e) ->
-                                                                if (e == "tcp read timed out") {
-                                                                    ready <- false;
-                                                                    done <- true
-                                                                } else {
-                                                                    ready <- true;
-                                                                    done <- true
-                                                                },
-                                                        }
-                                                    } else {
-                                                        let evs = pollEventsNew(1);
-                                                        let pollRes = withPoller((poller) -> {
-                                                            let _ = pollerRegister(poller, tcp, PollToken(1), interestWithMode(interestRead(), Level))?;
-                                                            pollWait(poller, evs, AfterMs(rem))
-                                                        });
-                                                        match pollRes {
-                                                            Ok(cnt) ->
-                                                                if (cnt <= 0) {
-                                                                    ready <- false;
-                                                                    done <- true
-                                                                },
-                                                            Err(_) -> {
-                                                                err <- "TLS poll failed";
-                                                                failed <- true
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                        }
-                                    }
-                                },
+                        mvarPut(stream.sslMu, st);
+                        let flushOk = if (hasTx) {
+                            match flushTxPump(stream, absDl, nonBlocking, false) {
+                                Err(e) -> { err <- e; done <- true; false },
+                                Ok(false) -> { ready <- false; done <- true; false },
+                                Ok(true) -> true,
+                            }
+                        } else true;
+                        if (flushOk && !@done) {
+                            if (absDl > 0 && monotonicMs() >= absDl) {
+                                ready <- false;
+                                done <- true
+                            } else {
+                                match pumpRxOnce(stream, epoch, absDl, nonBlocking) {
+                                    Ok(0) -> { ready <- false; done <- true },
+                                    Ok(_) -> (),
+                                    Err(e) ->
+                                        if (e == "TLS read timed out") {
+                                            ready <- false;
+                                            done <- true
+                                        } else {
+                                            err <- e;
+                                            done <- true
+                                        },
+                                }
+                            }
                         }
                     } else {
                         let msg = sessionError(sess, "TLS poll failed");
-                        flushNetBioBestEffort(sess, tcp);
+                        mvarPut(stream.sslMu, TlsCoreState { ..st, sslFatal: true, fatalErr: msg });
+                        flushAlertBestEffort(stream, monotonicMs() + 100);
                         err <- msg;
-                        failed <- true
+                        done <- true
                     }
-                };
-                mvarPut(state, TlsConnState { ..st, tcpEof: @eofFlag });
-                if (@failed) Err(@err) else Ok(@ready)
+                }
             }
-        },
-}
+        };
+        mvarPut(stream.readOpMu, ());
+        releaseOp(stream);
+        if (strLen(@err) > 0) Err(@err) else Ok(@ready)
+    }
 
-// ---- TLS 1.3 Server Listener (`TcpListener` + OpenSSL `SSL_CTX` + Fiber Netpoller) ----
+// ---- Dual-Stack TLS 1.3 Server Listener (`AF_INET` / `AF_INET6` + `TlsReactor`) ----
 
 data TlsPendingState {
     TlsPendingState {
-        tcp: Option TcpStream,
+        fd: Int,
         ctx: Int,
+        reactor: Option TlsReactor,
     }
 }
 
-/// Accepted TCP peer paired with an independent `SSL_CTX` reference, ready for `tlsHandshake` or `tlsDiscard`.
+/// Accepted non-blocking TCP peer paired with an independent `SSL_CTX` reference,
+/// ready for `tlsHandshake` or `tlsDiscard`.
 pub opaque data TlsPending(MVar TlsPendingState)
 
-/// TLS 1.3 server listener (`Send`) backed by `sys.net.TcpListener` and OpenSSL 3.
+/// Dual-stack TLS 1.3 server listener (`Send`) supporting IPv4 & IPv6 (`::1`, `[::1]`, `127.0.0.1`, `::`, `0.0.0.0`).
 pub opaque data TlsListener {
     TlsListener {
-        listener: TcpListener,
+        fd: Int,
+        reactor: TlsReactor,
+        key: Int,
         closed: AtomicInt,
+        acceptInFlight: AtomicInt,
+        drainChan: Chan Void,
         ctxBox: MVar Int,
-        acceptBox: MVar (Option (Fiber (Result TcpStream String))),
+        acceptMu: MVar Void,
     }
 }
 
-/// TLS 1.3 server on a bind address. Supply a PEM certificate chain and matching
-/// PEM private key. No early data, no interactive password prompt.
+def acquireListenerOp(srv: TlsListener): Bool = {
+    let _ = atomicAdd(srv.acceptInFlight, 1);
+    if (atomicLoad(srv.closed) != 0) {
+        let prev = atomicAdd(srv.acceptInFlight, -1);
+        if (prev == 1) {
+            let _ = chanSend(srv.drainChan, ());
+            ()
+        };
+        false
+    } else true
+}
+
+def releaseListenerOp(srv: TlsListener): Void = {
+    let prev = atomicAdd(srv.acceptInFlight, -1);
+    if (prev == 1 && atomicLoad(srv.closed) != 0) {
+        let _ = chanSend(srv.drainChan, ());
+        ()
+    }
+}
+
+/// TLS 1.3 server on a numeric IPv4 or IPv6 bind address (`127.0.0.1`, `::1`, `[::1]`, `0.0.0.0`, `::`).
+/// Supply a PEM certificate chain and matching PEM private key. No early data, no interactive password prompt.
 pub def tlsListen(host: String, port: Int, chain: String, key: String): Result TlsListener String =
     if (strLen(host) == 0 || port < 0 || port > 65535 || strLen(chain) == 0 || strLen(key) == 0) {
         Err("TLS listener setup failed")
     } else {
+        let reactor = getTlsReactor()?;
         let errBuf = bytesZeroed(512);
         let ctx = bytesWithPtr(errBuf, (p, _) -> c_tls_server_ctx_new(chain, key, p, 512i32));
         if (ctx == 0) {
             Err(readCStringBytes(errBuf, 512, "TLS listener setup failed"))
         } else {
-            match tcpListen(host, port) {
-                Err(e) -> {
-                    c_tls_ctx_free(ctx);
-                    Err(e)
-                },
-                Ok(listener) -> Ok(TlsListener {
-                    listener: listener,
+            let fd = i32ToInt(bytesWithPtr(errBuf, (p, _) ->
+                c_tls_sock_listen(host, intToI32(port), 128i32, p, 512i32)
+            ));
+            if (fd < 0) {
+                c_tls_ctx_free(ctx);
+                Err(readCStringBytes(errBuf, 512, "TLS listener setup failed"))
+            } else {
+                Ok(TlsListener {
+                    fd: fd,
+                    reactor: reactor,
+                    key: reactorAllocKey(reactor),
                     closed: atomicNew(0),
+                    acceptInFlight: atomicNew(0),
+                    drainChan: chanNew(0),
                     ctxBox: mvarNew(ctx),
-                    acceptBox: mvarNew(None),
-                }),
+                    acceptMu: mvarNew(()),
+                })
             }
         }
     }
 
-pub def tlsListenerPort(srv: TlsListener): Int = match srv {
-    TlsListener { listener, closed, ctxBox: _, acceptBox: _ } ->
-        if (atomicLoad(closed) != 0) -1 else tcpLocalPort(listener),
-}
+pub def tlsListenerPort(srv: TlsListener): Int =
+    if (!acquireListenerOp(srv)) {
+        -1
+    } else {
+        let p = i32ToInt(c_tls_sock_local_port(intToI32(srv.fd)));
+        releaseListenerOp(srv);
+        p
+    }
 
-pub def tlsListenerClose(srv: TlsListener): Void = match srv {
-    TlsListener { listener, closed, ctxBox, acceptBox } -> {
-        if (atomicAdd(closed, 1) == 0) {
-            tcpCloseListener(listener)
+pub def tlsListenerClose(srv: TlsListener): Void =
+    if (atomicAdd(srv.closed, 1) == 0) {
+        reactorCancelKey(srv.reactor, srv.key);
+        while (atomicLoad(srv.acceptInFlight) > 0) {
+            let _ = chanRecv(srv.drainChan);
+            ()
         };
-        let ctx = mvarTake(ctxBox);
-        mvarPut(ctxBox, 0);
+        chanClose(srv.drainChan);
+        c_tls_sock_close(intToI32(srv.fd));
+        let ctx = mvarTake(srv.ctxBox);
+        mvarPut(srv.ctxBox, 0);
         if (ctx != 0) {
             c_tls_ctx_free(ctx)
-        };
-        let pending = mvarTake(acceptBox);
-        mvarPut(acceptBox, None);
-        match pending {
-            Some(f) -> match fiberAwait(f) {
-                Ok(tcp) -> tcpClose(tcp),
-                Err(_) -> (),
-            },
-            None -> (),
         }
-    },
-}
+    } else ()
 
-def makePendingFromTcp(ctxBox: MVar Int, closed: AtomicInt, tcp: TcpStream): Result TlsPending String = {
-    let ctx = mvarTake(ctxBox);
-    if (ctx == 0 || atomicLoad(closed) != 0) {
-        mvarPut(ctxBox, ctx);
-        tcpClose(tcp);
+def makePendingFromFd(srv: TlsListener, clientFd: Int): Result TlsPending String = {
+    let ctx = mvarTake(srv.ctxBox);
+    if (ctx == 0 || atomicLoad(srv.closed) != 0) {
+        mvarPut(srv.ctxBox, ctx);
+        c_tls_sock_close(intToI32(clientFd));
         Err("TLS accept failed")
     } else if (c_tls_ctx_up_ref(ctx) != 1i32) {
-        mvarPut(ctxBox, ctx);
-        tcpClose(tcp);
+        mvarPut(srv.ctxBox, ctx);
+        c_tls_sock_close(intToI32(clientFd));
         Err("TLS accept failed")
     } else {
-        mvarPut(ctxBox, ctx);
-        Ok(TlsPending(mvarNew(TlsPendingState { tcp: Some(tcp), ctx: ctx })))
+        mvarPut(srv.ctxBox, ctx);
+        Ok(TlsPending(mvarNew(TlsPendingState { fd: clientFd, ctx: ctx, reactor: Some(srv.reactor) })))
     }
 }
 
-def awaitPendingAccept(
-    acceptBox: MVar (Option (Fiber (Result TcpStream String))),
-    ctxBox: MVar Int,
-    closed: AtomicInt,
-    af: Fiber (Result TcpStream String),
-    ms: Int,
-): Result (Option TlsPending) String =
-    if (fiberIsReady(af)) {
-        mvarPut(acceptBox, None);
-        match fiberAwait(af) {
-            Err(_) -> Err("TLS accept failed"),
-            Ok(tcp) -> match makePendingFromTcp(ctxBox, closed, tcp) {
+/// Wait at most `ms` milliseconds for a TCP connection without blocking OS Fiber worker threads.
+/// Pass a pending connection to one Fiber/worker which must `tlsHandshake` or `tlsDiscard` it,
+/// even after closing the listener.
+pub def tlsAccept(srv: TlsListener, ms: Int): Result (Option TlsPending) String =
+    if (ms < 0 || ms > 2147483647) {
+        Err("TLS accept failed")
+    } else if (!acquireListenerOp(srv)) {
+        Err("TLS accept failed")
+    } else {
+        let absDl = if (ms > 0) monotonicMs() + ms else 0;
+        let res = match i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd))) {
+            cfd if (cfd >= 0) -> match makePendingFromFd(srv, cfd) {
                 Ok(p) -> Ok(Some(p)),
                 Err(e) -> Err(e),
             },
-        }
-    } else if (ms == 0) {
-        mvarPut(acceptBox, Some(af));
-        Ok(None)
-    } else {
-        let (ready, _) = waitAny([fiberToTask(af)], 1, ms);
-        match ready {
-            Cons(_, _) -> {
-                mvarPut(acceptBox, None);
-                match fiberAwait(af) {
-                    Err(_) -> Err("TLS accept failed"),
-                    Ok(tcp) -> match makePendingFromTcp(ctxBox, closed, tcp) {
-                        Ok(p) -> Ok(Some(p)),
-                        Err(e) -> Err(e),
-                    },
-                }
-            },
-            Nil -> {
-                mvarPut(acceptBox, Some(af));
-                Ok(None)
-            },
-        }
+            -2 ->
+                if (ms == 0) {
+                    Ok(None)
+                } else {
+                    // Acquire acceptMu bounded by absDl so a second caller never overruns its own timeout.
+                    let acquired = cell false;
+                    while (!@acquired && monotonicMs() < absDl && atomicLoad(srv.closed) == 0) {
+                        match mvarTryTake(srv.acceptMu) {
+                            Some(()) -> acquired <- true,
+                            None -> sleepMs(2),
+                        }
+                    };
+                    if (atomicLoad(srv.closed) != 0) {
+                        if (@acquired) { mvarPut(srv.acceptMu, ()) };
+                        Err("TLS accept failed")
+                    } else if (!@acquired) {
+                        Ok(None)
+                    } else {
+                        let done = cell false;
+                        let out: Cell (Result (Option TlsPending) String) = cell Ok(None);
+                        while (!@done) {
+                            if (atomicLoad(srv.closed) != 0) {
+                                out <- Err("TLS accept failed");
+                                done <- true
+                            } else {
+                                let cfd = i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd)));
+                                if (cfd >= 0) {
+                                    out <- match makePendingFromFd(srv, cfd) {
+                                        Ok(p) -> Ok(Some(p)),
+                                        Err(e) -> Err(e),
+                                    };
+                                    done <- true
+                                } else if (cfd == -2) {
+                                    let wrc = reactorWait(srv.reactor, srv.key, pollSourceFromRawFd(srv.fd), false, absDl, srv.closed);
+                                    if (wrc == -6) {
+                                        out <- Ok(None);
+                                        done <- true
+                                    } else if (wrc < 0) {
+                                        out <- Err("TLS accept failed");
+                                        done <- true
+                                    }
+                                } else {
+                                    out <- Err("TLS accept failed");
+                                    done <- true
+                                }
+                            }
+                        };
+                        mvarPut(srv.acceptMu, ());
+                        @out
+                    }
+                },
+            _ -> Err("TLS accept failed"),
+        };
+        releaseListenerOp(srv);
+        res
     }
 
-/// Wait at most `ms` milliseconds for a TCP connection without blocking OS worker threads.
-/// Pass a pending connection to one Fiber/worker which must `tlsHandshake` or `tlsDiscard` it,
-/// even after closing the listener.
-pub def tlsAccept(srv: TlsListener, ms: Int): Result (Option TlsPending) String = match srv {
-    TlsListener { listener, closed, ctxBox, acceptBox } ->
-        if (ms < 0 || ms > 2147483647 || atomicLoad(closed) != 0) {
-            Err("TLS accept failed")
-        } else {
-            let existing = mvarTake(acceptBox);
-            if (atomicLoad(closed) != 0) {
-                mvarPut(acceptBox, None);
-                match existing {
-                    Some(f) -> match fiberAwait(f) {
-                        Ok(tcp) -> tcpClose(tcp),
-                        Err(_) -> (),
-                    },
-                    None -> (),
-                };
-                Err("TLS accept failed")
+/// Accept the next incoming TCP connection on `srv`, suspending on `TlsReactor`
+/// without blocking OS Fiber worker threads until a peer connects or `srv` closes.
+pub def tlsAcceptBlocking(srv: TlsListener): Result TlsPending String =
+    if (!acquireListenerOp(srv)) {
+        Err("TLS accept failed")
+    } else {
+        let _ = mvarTake(srv.acceptMu);
+        let done = cell false;
+        let out: Cell (Result TlsPending String) = cell Err("TLS accept failed");
+        while (!@done) {
+            if (atomicLoad(srv.closed) != 0) {
+                out <- Err("TLS accept failed");
+                done <- true
             } else {
-                match existing {
-                    None -> match tcpTryAccept(listener) {
-                        Ready(tcp) -> {
-                            mvarPut(acceptBox, None);
-                            let _ = tcpSetNonBlocking(tcp, false);
-                            match makePendingFromTcp(ctxBox, closed, tcp) {
-                                Ok(p) -> Ok(Some(p)),
-                                Err(e) -> Err(e),
-                            }
-                        },
-                        IoErr(_) -> {
-                            mvarPut(acceptBox, None);
-                            Err("TLS accept failed")
-                        },
-                        WouldBlock ->
-                            if (ms == 0) {
-                                mvarPut(acceptBox, None);
-                                Ok(None)
-                            } else {
-                                let af = fiberSpawn(() -> tcpAccept(listener));
-                                awaitPendingAccept(acceptBox, ctxBox, closed, af, ms)
-                            },
-                    },
-                    Some(af) -> awaitPendingAccept(acceptBox, ctxBox, closed, af, ms),
+                let cfd = i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd)));
+                if (cfd >= 0) {
+                    out <- makePendingFromFd(srv, cfd);
+                    done <- true
+                } else if (cfd == -2) {
+                    let wrc = reactorWait(srv.reactor, srv.key, pollSourceFromRawFd(srv.fd), false, 0, srv.closed);
+                    if (wrc < 0) {
+                        out <- Err("TLS accept failed");
+                        done <- true
+                    }
+                } else {
+                    out <- Err("TLS accept failed");
+                    done <- true
                 }
             }
-        },
-}
-
-/// Accept the next incoming TCP connection on `srv`, suspending on the Fiber Netpoller
-/// (when inside a Fiber) without blocking OS worker threads until a peer connects or `srv` closes.
-pub def tlsAcceptBlocking(srv: TlsListener): Result TlsPending String = match srv {
-    TlsListener { listener, closed, ctxBox, acceptBox } ->
-        if (atomicLoad(closed) != 0) {
-            Err("TLS accept failed")
-        } else {
-            let existing = mvarTake(acceptBox);
-            mvarPut(acceptBox, None);
-            let tcpRes = match existing {
-                Some(af) -> fiberAwait(af),
-                None -> tcpAccept(listener),
-            };
-            match tcpRes {
-                Err(_) -> Err("TLS accept failed"),
-                Ok(tcp) -> makePendingFromTcp(ctxBox, closed, tcp),
-            }
-        },
-}
+        };
+        mvarPut(srv.acceptMu, ());
+        releaseListenerOp(srv);
+        @out
+    }
 
 /// Discard an accepted `TlsPending` connection without performing a TLS handshake.
 pub def tlsDiscard(pending: TlsPending): Void = match pending {
     TlsPending(box) -> {
         let st = mvarTake(box);
-        mvarPut(box, TlsPendingState { tcp: None, ctx: 0 });
-        match st.tcp {
-            Some(tcp) -> tcpClose(tcp),
-            None -> (),
+        mvarPut(box, TlsPendingState { fd: -1, ctx: 0, reactor: None });
+        if (st.fd >= 0) {
+            c_tls_sock_close(intToI32(st.fd))
         };
         if (st.ctx != 0) {
             c_tls_ctx_free(st.ctx)
@@ -922,50 +1843,48 @@ pub def tlsDiscard(pending: TlsPending): Void = match pending {
 }
 
 /// Consume a pending connection and run the non-blocking OpenSSL server TLS handshake
-/// with a positive timeout `ms` (in milliseconds). On success the caller owns and must
-/// close the returned `TlsStream`.
+/// with a positive absolute deadline `ms` (also installed as the stream's default idle
+/// read/write timeout). On success the caller owns and must close the returned `TlsStream`.
 pub def tlsHandshake(pending: TlsPending, ms: Int): Result TlsStream String = match pending {
     TlsPending(box) -> {
         let st = mvarTake(box);
-        mvarPut(box, TlsPendingState { tcp: None, ctx: 0 });
-        match st.tcp {
-            None -> {
-                if (st.ctx != 0) { c_tls_ctx_free(st.ctx) };
-                Err("TLS handshake failed")
-            },
-            Some(tcp) ->
-                if (st.ctx == 0 || ms <= 0 || ms > 2147483647) {
-                    if (st.ctx != 0) { c_tls_ctx_free(st.ctx) };
-                    tcpClose(tcp);
+        mvarPut(box, TlsPendingState { fd: -1, ctx: 0, reactor: None });
+        if (st.fd < 0 || st.ctx == 0 || ms <= 0 || ms > 2147483647) {
+            if (st.fd >= 0) { c_tls_sock_close(intToI32(st.fd)) };
+            if (st.ctx != 0) { c_tls_ctx_free(st.ctx) };
+            Err("TLS handshake failed")
+        } else {
+            match st.reactor {
+                None -> {
+                    c_tls_sock_close(intToI32(st.fd));
+                    c_tls_ctx_free(st.ctx);
                     Err("TLS handshake failed")
-                } else {
-                    let _ = tcpSetNoDelay(tcp, true);
-                    let _ = tcpSetReadTimeout(tcp, ms);
-                    let _ = tcpSetWriteTimeout(tcp, ms);
+                },
+                Some(reactor) -> {
                     let errBuf = bytesZeroed(512);
                     let sess = bytesWithPtr(errBuf, (p, _) -> c_tls_server_session_new(st.ctx, p, 512i32));
                     if (sess == 0) {
-                        tcpClose(tcp);
+                        c_tls_sock_close(intToI32(st.fd));
                         Err(readCStringBytes(errBuf, 512, "TLS handshake failed"))
                     } else {
-                        match driveTlsHandshake(sess, tcp, ms) {
+                        let absDl = monotonicMs() + ms;
+                        let tr = RawFd {
+                            fd: st.fd,
+                            reactor: reactor,
+                            key: reactorAllocKey(reactor),
+                            cancelled: atomicNew(0),
+                        };
+                        let stream = makeTlsStream(tr, sess, ms, ms);
+                        match driveHandshake(stream, absDl) {
                             Err(e) -> {
-                                c_tls_session_free(sess);
-                                tcpClose(tcp);
+                                tlsClose(stream);
                                 Err(e)
                             },
-                            Ok(()) -> Ok(TlsStream {
-                                tcp: tcp,
-                                state: mvarNew(TlsConnState {
-                                    session: sess,
-                                    tcpEof: false,
-                                    readTimeoutMs: ms,
-                                    writeTimeoutMs: ms,
-                                }),
-                            }),
+                            Ok(()) -> Ok(stream),
                         }
                     }
                 },
+            }
         }
     },
 }
