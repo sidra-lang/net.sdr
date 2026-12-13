@@ -1,25 +1,34 @@
 /// Shared `sys.poll` readiness reactor (`net.reactor`) for non-blocking sockets.
 ///
 /// Design invariants:
-/// - Explicit poller error handling: `pollerRegister` / `pollerModify` failures never
-///   publish orphaned waiters; affected sibling waiters are woken immediately (`-1`)
-///   and the kernel registration is retired best-effort.
-/// - `wake` failure rolls back the newly inserted waiter instead of parking forever.
+/// - Typed `ReactorHandle` binds each monotonic key immutably to its `PollSource`
+///   (`pub opaque data`), making same-key different-source mismatches unrepresentable.
+/// - Explicit poller error handling:
+///   - A brand-new `pollerRegister` failure (`armedMask == 0`) NEVER calls `pollerRemove`,
+///     so a duplicate-source registration attempt cannot disturb another handle's live
+///     kernel registration.
+///   - A `pollerModify` failure (`armedMask != 0`) retires the entry best-effort and wakes
+///     any affected sibling waiter immediately (`-1`) with zero orphaned entries.
+/// - `wake` failure on `reactorWait` rolls back only the caller's exact `waiterId`.
 /// - Persistent `pollWait` failures transition the reactor to `broken`, wake every
-///   parked waiter (`-1`), and exit cleanly without spinning.
-/// - Single-pass `O(events + entries)` event batch dispatch per `pollWait` wakeup.
+///   parked waiter (`-1`), close the underlying `Poller`, and exit the loop cleanly.
+/// - `reactorClose` closes the `Poller` directly (unconditionally waking `BlockForever`
+///   even if `wake` fails) and stops+joins the dedicated `Actor` OS thread cleanly
+///   (zero leaked OS threads or kqueue/epoll descriptors).
+/// - Single-pass `O(events + entries)` event batch dispatch per `pollWait` wakeup, with
+///   fresh remaining-deadline computation right before `pollWait`.
 
 use std.conc.{
     AtomicInt, atomicNew, atomicLoad, atomicAdd, atomicCas,
     MVar, mvarNew, mvarTake, mvarPut,
     Chan, chanNew, chanSend, chanRecv, chanTryRecv,
-    Actor, actorSpawn, actorSend,
+    Actor, actorSpawn, actorSend, actorStop,
 }
 use std.list.{listRev}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use sys.io.{IoError, IoInvalidArg, IoOs, ioErrorToString}
+use sys.io.{IoError, IoClosed, IoInvalidArg, IoOs, ioErrorToString}
 use sys.poll.{
     Poller, Waker, PollSource, PollToken, PollEvents, PollTimeout, Interest,
     Level, BlockForever, AfterMs,
@@ -125,6 +134,15 @@ def rtClosePoller(rt: ReactorTransport): Void =
         FaultPoller { poller, waker: _, plan: _ } -> pollerClose(poller),
     }
 
+/// Immutable `(key, PollSource)` binding owned by one transport on an `IoReactor` (`Send`).
+/// Encapsulating `src` prevents mismatched same-key/different-source calls by construction.
+pub opaque data ReactorHandle {
+    ReactorHandle {
+        key: Int,
+        src: PollSource,
+    }
+}
+
 data FdWaiter {
     FdWaiter {
         id: Int,
@@ -152,17 +170,22 @@ data ReactorState {
     }
 }
 
-/// Shared non-blocking readiness reactor (`Send`) driven by a dedicated `sys.poll` Actor thread.
+/// Shared non-blocking readiness reactor (`Send`) driven by a stoppable `sys.poll` Actor thread.
 pub opaque data IoReactor {
     IoReactor {
         transport: ReactorTransport,
-        started: AtomicInt,
         broken: AtomicInt,
         pollerClosed: AtomicInt,
         nextKey: AtomicInt,
+        actorBox: MVar (Option (Actor Void)),
         state: MVar ReactorState,
     }
 }
+
+def closePollerOnce(r: IoReactor): Void =
+    if (atomicCas(r.pollerClosed, 0, 1)) {
+        rtClosePoller(r.transport)
+    }
 
 def entryWantMask(e: FdEntry): Int =
     (match e.readWaiter { Some(_) -> 1, None -> 0 }) |
@@ -194,7 +217,10 @@ def syncEntryPoller(rt: ReactorTransport, e: FdEntry): Result FdEntry IoError = 
 }
 
 def retireEntry(rt: ReactorTransport, e: FdEntry, excludeWaiterId: Int): Void = {
-    let _ = rtRemove(rt, e.src);
+    if (e.armedMask != 0) {
+        let _ = rtRemove(rt, e.src);
+        ()
+    };
     match e.readWaiter {
         Some(w) if (w.id != excludeWaiterId) -> { let _ = chanSend(w.ch, -1); () },
         _ -> (),
@@ -225,6 +251,11 @@ def isTransientIntr(e: IoError): Bool = match e {
     _ -> false,
 }
 
+def isClosedErr(e: IoError): Bool = match e {
+    IoClosed -> true,
+    _ -> false,
+}
+
 def reactorLoop(r: IoReactor): Void = {
     let evs = pollEventsNew(256);
     let consecErrs = cell 0;
@@ -236,7 +267,7 @@ def reactorLoop(r: IoReactor): Void = {
             let now = monotonicMs();
             let keptRev: Cell (List FdEntry) = cell Nil;
             let hasMin = cell false;
-            let minRem = cell 0;
+            let minDeadline = cell 0;
             let cur = cell st.entries;
             while (match @cur { Nil -> false, Cons(_, _) -> true }) {
                 match @cur {
@@ -264,15 +295,19 @@ def reactorLoop(r: IoReactor): Void = {
                                 if (entryWantMask(e1) > 0) {
                                     match e1.readWaiter {
                                         Some(w) if (w.deadlineMs > 0) -> {
-                                            let rem = w.deadlineMs - now;
-                                            if (!@hasMin || rem < @minRem) { hasMin <- true; minRem <- rem }
+                                            if (!@hasMin || w.deadlineMs < @minDeadline) {
+                                                hasMin <- true;
+                                                minDeadline <- w.deadlineMs
+                                            }
                                         },
                                         _ -> (),
                                     };
                                     match e1.writeWaiter {
                                         Some(w) if (w.deadlineMs > 0) -> {
-                                            let rem = w.deadlineMs - now;
-                                            if (!@hasMin || rem < @minRem) { hasMin <- true; minRem <- rem }
+                                            if (!@hasMin || w.deadlineMs < @minDeadline) {
+                                                hasMin <- true;
+                                                minDeadline <- w.deadlineMs
+                                            }
                                         },
                                         _ -> (),
                                     };
@@ -284,9 +319,10 @@ def reactorLoop(r: IoReactor): Void = {
             };
             mvarPut(r.state, ReactorState { ..st, entries: listRev(@keptRev) });
 
+            // Recompute remaining wait against fresh clock right before blocking in pollWait.
             let waitTimeout = if (@hasMin) {
-                let ms = if (@minRem < 1) 1 else @minRem;
-                AfterMs(ms)
+                let rem = @minDeadline - monotonicMs();
+                AfterMs(if (rem < 1) 1 else rem)
             } else {
                 BlockForever
             };
@@ -354,7 +390,10 @@ def reactorLoop(r: IoReactor): Void = {
                     }
                 },
                 Err(err) ->
-                    if (isTransientIntr(err)) {
+                    if (isClosedErr(err) || atomicLoad(r.broken) != 0) {
+                        let _ = atomicAdd(r.broken, 1);
+                        failAllEntries(r)
+                    } else if (isTransientIntr(err)) {
                         ()
                     } else {
                         let errs = @consecErrs + 1;
@@ -370,17 +409,24 @@ def reactorLoop(r: IoReactor): Void = {
         }
     };
     failAllEntries(r);
-    if (atomicCas(r.pollerClosed, 0, 1)) {
-        rtClosePoller(r.transport)
-    }
+    closePollerOnce(r)
 }
 
-/// Start the background poll actor loop for `r` (idempotent).
-pub def reactorStart(r: IoReactor): Void =
-    if (atomicCas(r.started, 0, 1)) {
-        let act: Actor Void = actorSpawn(() -> ());
-        actorSend(act, _ -> reactorLoop(r))
+/// Start the background poll actor loop for `r` (idempotent; no-op if already closed/broken).
+pub def reactorStart(r: IoReactor): Void = {
+    let cur = mvarTake(r.actorBox);
+    match cur {
+        Some(_) -> mvarPut(r.actorBox, cur),
+        None ->
+            if (atomicLoad(r.broken) != 0) {
+                mvarPut(r.actorBox, None)
+            } else {
+                let act: Actor Void = actorSpawn(() -> ());
+                actorSend(act, _ -> reactorLoop(r));
+                mvarPut(r.actorBox, Some(act))
+            },
     }
+}
 
 /// Create a new unstarted `IoReactor` backed by a fresh OS `Poller`.
 pub def reactorNewUnstarted(): Result IoReactor String =
@@ -388,10 +434,10 @@ pub def reactorNewUnstarted(): Result IoReactor String =
         Err(e) -> Err("reactor poller init failed: " + ioErrorToString(e)),
         Ok(poller) -> Ok(IoReactor {
             transport: RealPoller { poller: poller, waker: pollerWaker(poller) },
-            started: atomicNew(0),
             broken: atomicNew(0),
             pollerClosed: atomicNew(0),
             nextKey: atomicNew(0),
+            actorBox: mvarNew(None),
             state: mvarNew(ReactorState { nextToken: 1, nextWaiterId: 1, entries: Nil }),
         }),
     }
@@ -410,10 +456,10 @@ pub def reactorNewWithFaults(plan: ReactorFaultPlan): Result IoReactor String =
         Ok(poller) -> {
             let r = IoReactor {
                 transport: FaultPoller { poller: poller, waker: pollerWaker(poller), plan: plan },
-                started: atomicNew(0),
                 broken: atomicNew(0),
                 pollerClosed: atomicNew(0),
                 nextKey: atomicNew(0),
+                actorBox: mvarNew(None),
                 state: mvarNew(ReactorState { nextToken: 1, nextWaiterId: 1, entries: Nil }),
             };
             reactorStart(r);
@@ -421,9 +467,12 @@ pub def reactorNewWithFaults(plan: ReactorFaultPlan): Result IoReactor String =
         },
     }
 
-/// Allocate a unique monotonic key for a socket/transport on `r`.
-pub def reactorAllocKey(r: IoReactor): Int =
-    atomicAdd(r.nextKey, 1) + 1
+/// Bind a `PollSource` to a unique monotonic `ReactorHandle` on `r`.
+pub def reactorBind(r: IoReactor, src: PollSource): ReactorHandle =
+    ReactorHandle {
+        key: atomicAdd(r.nextKey, 1) + 1,
+        src: src,
+    }
 
 /// Return `true` if `r` has entered its terminal broken/closed state.
 pub def reactorIsBroken(r: IoReactor): Bool =
@@ -444,13 +493,21 @@ pub def reactorEntryCount(r: IoReactor): Int = {
     @n
 }
 
-/// Shut down `r`, wake all parked waiters with `-1`, and release its OS `Poller`.
+/// Shut down `r` cleanly and idempotently:
+/// 1. Marks `r` broken and wakes all parked waiters with `-1`.
+/// 2. Closes the OS `Poller` directly (`pollerClose` unconditionally wakes `BlockForever`
+///    with `Err(IoClosed)` even if `wake` fails, ensuring zero leaked kqueue/epoll fds).
+/// 3. Stops and joins the dedicated `Actor` OS thread (zero leaked threads).
 pub def reactorClose(r: IoReactor): Void = {
     let _ = atomicAdd(r.broken, 1);
     failAllEntries(r);
     let _ = rtWake(r.transport);
-    if (atomicLoad(r.started) == 0 && atomicCas(r.pollerClosed, 0, 1)) {
-        rtClosePoller(r.transport)
+    closePollerOnce(r);
+    let actOpt = mvarTake(r.actorBox);
+    mvarPut(r.actorBox, None);
+    match actOpt {
+        Some(act) -> actorStop(act),
+        None -> (),
     }
 }
 
@@ -492,14 +549,14 @@ def rollbackWaiter(r: IoReactor, key: Int, waiterId: Int): Bool = {
     @removed
 }
 
-/// Park the calling Fiber (or OS thread) until `src` is ready (`1`), `deadlineMs` expires (`-6`),
-/// or `cancelFlag` / poller failure / reactor close cancels it (`-1`).
+/// Park the calling Fiber (or OS thread) until `handle`'s source is ready (`1`), `deadlineMs`
+/// expires (`-6`), or `cancelFlag` / poller failure / reactor close cancels it (`-1`).
 /// Checks `cancelFlag` and `r.broken` while holding `r.state`, commits only after `pollerRegister` /
-/// `pollerModify` succeeds, and rolls back if `wake` fails.
+/// `pollerModify` succeeds, NEVER calls `pollerRemove` when a new `pollerRegister` fails (preserving
+/// any existing owner of the same underlying source), and rolls back if `wake` fails.
 pub def reactorWait(
     r: IoReactor,
-    key: Int,
-    src: PollSource,
+    handle: ReactorHandle,
     isWrite: Bool,
     deadlineMs: Int,
     cancelFlag: AtomicInt,
@@ -509,6 +566,8 @@ pub def reactorWait(
     } else if (deadlineMs > 0 && monotonicMs() >= deadlineMs) {
         -6
     } else {
+        let key = handle.key;
+        let src = handle.src;
         let ch: Chan Int = chanNew(1);
         let st = mvarTake(r.state);
         if (atomicLoad(r.broken) != 0 || atomicLoad(cancelFlag) != 0) {
@@ -538,8 +597,8 @@ pub def reactorWait(
                             match syncEntryPoller(r.transport, cand) {
                                 Ok(eArmed) -> nextRev <- Cons(eArmed, @nextRev),
                                 Err(_) -> {
-                                    // PAL may have retired existing kernel registration on failed modify;
-                                    // retire entry and wake sibling waiter immediately!
+                                    // Entry owned this registration (`armedMask != 0`) and PAL may have
+                                    // retired it on failed modify; retire and wake sibling waiter immediately!
                                     retireEntry(r.transport, cand, wid);
                                     regFailed <- true
                                 },
@@ -563,7 +622,8 @@ pub def reactorWait(
                 match syncEntryPoller(r.transport, candNew) {
                     Ok(eArmed) -> nextRev <- Cons(eArmed, @nextRev),
                     Err(_) -> {
-                        let _ = rtRemove(r.transport, src);
+                        // Never call `rtRemove` here: `candNew` never acquired ownership of `src`,
+                        // so removing `src` would destroy another handle's live kernel registration!
                         regFailed <- true
                     },
                 }
@@ -596,9 +656,10 @@ pub def reactorWait(
         }
     }
 
-/// Deregister `key` from `r` and wake any parked read/write waiters with `-1`.
+/// Deregister `handle` from `r` and wake any parked read/write waiters with `-1`.
 /// MUST be called after setting `cancelFlag` and before closing the underlying socket.
-pub def reactorCancelKey(r: IoReactor, key: Int): Void = {
+pub def reactorCancel(r: IoReactor, handle: ReactorHandle): Void = {
+    let key = handle.key;
     let st = mvarTake(r.state);
     let nextRev: Cell (List FdEntry) = cell Nil;
     let cur = cell st.entries;

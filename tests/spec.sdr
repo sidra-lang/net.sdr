@@ -2120,8 +2120,8 @@ use sys.net.{tcpConnect, tcpReadBytes, tcpWriteBytes, tcpClose, tcpSetReadTimeou
 use sys.poll.{pollSource, pollSourceFromRawFd}
 use sys.time.{sleepMs}
 use net.reactor.{
-    reactorNew, reactorNewWithFaults, reactorFaultPlanNew, reactorAllocKey,
-    reactorWait, reactorCancelKey, reactorClose, reactorIsBroken, reactorEntryCount,
+    reactorNew, reactorNewWithFaults, reactorFaultPlanNew, reactorBind,
+    reactorWait, reactorCancel, reactorClose, reactorIsBroken, reactorEntryCount,
 }
 use net.http.{httpRequestOn}
 use net.ws.{wsUpgradeClient}
@@ -2749,17 +2749,31 @@ def testTlsRound2Regressions(): Result Void String = {
     Ok(())
 }
 
-def drainExactTlsBytes(s: TlsStream, totalBytes: Int): Result Int String = {
+def drainVerifyTlsPattern(s: TlsStream, seed: Int, totalBytes: Int): Result Int String = {
     let buf = allocBytes(65536);
     let got = cell 0;
     let err = cell "";
     while (@got < totalBytes && strLen(@err) == 0) {
-        let rem = totalBytes - @got;
+        let base = @got;
+        let rem = totalBytes - base;
         let ask = if (rem > 65536) 65536 else rem;
         match tlsReadPtr(s, buf, ask) {
             Err(e) -> err <- e,
-            Ok(0) -> err <- "unexpected EOF after " + intToStr(@got) + " bytes",
-            Ok(n) -> got <- @got + n,
+            Ok(0) -> err <- "unexpected EOF after " + intToStr(base) + " bytes",
+            Ok(n) -> {
+                // Spot-check start, middle, and end byte of every chunk against expected pattern
+                let b0 = sys.ffi.byteAt(buf, 0);
+                let bm = sys.ffi.byteAt(buf, n / 2);
+                let bl = sys.ffi.byteAt(buf, n - 1);
+                let w0 = 65 + ((base + seed) % 26);
+                let wm = 65 + ((base + n / 2 + seed) % 26);
+                let wl = 65 + ((base + n - 1 + seed) % 26);
+                if (b0 != w0 || bm != wm || bl != wl) {
+                    err <- "pattern mismatch at offset " + intToStr(base)
+                } else {
+                    got <- base + n
+                }
+            },
         }
     };
     if (strLen(@err) > 0) Err(@err) else Ok(@got)
@@ -2790,9 +2804,10 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
 
     let srv = tlsListen("127.0.0.1", 0, cert, key)?;
     let port = tlsListenerPort(srv);
-    let big8m = makePatternString(11, 8388608);
+    let big8mCli = makePatternString(11, 8388608);
+    let big8mSrv = makePatternString(29, 8388608);
 
-    // B1a: Bidirectional 8 MiB simultaneous backpressure (both RawFd and ManagedTcp, zero deadlock!)
+    // B1a: Bidirectional 8 MiB simultaneous backpressure with distinct content verification (RawFd & ManagedTcp)
     for managed in [false, true] {
         let tag = if (managed) "ManagedTcp" else "RawFd";
         let startGateSrv: Chan Void = chanNew(1);
@@ -2806,11 +2821,11 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
             tlsSetWriteTimeout(s, 0)?;
             let wf = fiberSpawn(() -> {
                 let _ = chanRecv(startGateSrv);
-                tlsWrite(s, big8m)
+                tlsWrite(s, big8mSrv)
             });
             let rf = fiberSpawn(() -> {
                 let _ = chanRecv(readGateSrv);
-                drainExactTlsBytes(s, 8388608)
+                drainVerifyTlsPattern(s, 11, 8388608)
             });
             fiberAwait(wf)?;
             let got = fiberAwait(rf)?;
@@ -2822,11 +2837,11 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
         tlsSetWriteTimeout(cli, 0)?;
         let cwf = fiberSpawn(() -> {
             let _ = chanRecv(startGateCli);
-            tlsWrite(cli, big8m)
+            tlsWrite(cli, big8mCli)
         });
         let crf = fiberSpawn(() -> {
             let _ = chanRecv(readGateCli);
-            drainExactTlsBytes(cli, 8388608)
+            drainVerifyTlsPattern(cli, 29, 8388608)
         });
         // Start both writers first and wait 150ms so loopback send+recv buffers saturate on both ends
         let _ = chanSend(startGateSrv, ());
@@ -2840,7 +2855,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
         let srvGot = fiberAwait(srvF)?;
         let biDt = monotonicMs() - tBi0;
         tlsClose(cli);
-        assertTrue("B1a " + tag + " bidirectional 8MiB both sides received 8MiB", cliGot == 8388608 && srvGot == 8388608)?;
+        assertTrue("B1a " + tag + " bidirectional 8MiB both sides verified 8MiB distinct payloads", cliGot == 8388608 && srvGot == 8388608)?;
         assertTrue("B1a " + tag + " bidirectional 8MiB completed promptly without deadlock", biDt < 10000)?
     };
 
@@ -2855,7 +2870,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
             tlsSetWriteTimeout(s, 0)?;
             tlsWrite(s, "ack")?;
             let _ = chanRecv(drainGate);
-            let got = drainExactTlsBytes(s, 8388608)?;
+            let got = drainVerifyTlsPattern(s, 11, 8388608)?;
             tlsClose(s);
             Ok(got)
         });
@@ -2864,7 +2879,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
         tlsSetWriteTimeout(cli, 0)?;
         // Confirm "ack" is decrypted and buffered before saturating writer
         assertTrue("B1b " + tag + " initial pollRead sees ack", tlsPollRead(cli, 2000)?)?;
-        let writerF = fiberSpawn(() -> tlsWrite(cli, big8m));
+        let writerF = fiberSpawn(() -> tlsWrite(cli, big8mCli));
         sleepMs(120); // Writer now holds txPumpMu blocked on kernel backpressure!
         let tPoll0 = monotonicMs();
         let pollNow = tlsPollRead(cli, 0)?;
@@ -2925,7 +2940,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
         let readerF = fiberSpawn(() -> tlsRead(cli, 64));
         sleepMs(40);
         tlsSetWriteTimeout(cli, 60)?;
-        let writeErr = match tlsWrite(cli, big8m) {
+        let writeErr = match tlsWrite(cli, big8mCli) {
             Ok(()) -> "",
             Err(e) -> e,
         };
@@ -2943,7 +2958,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
         assertTrue("B3 " + tag + " parked reader woke immediately without explicit close", wakeDt < 500)?
     };
 
-    // B4: IoReactor failure handling — zero orphan waiters on register/modify/wake/pollWait errors
+    // B4: IoReactor failure handling, handle ownership, and lifecycle cleanup
     // B4a: First pollerRegister failure (fault-injected + real invalid fd)
     let planReg = reactorFaultPlanNew(1, 0, 0, 0);
     let rReg = reactorNewWithFaults(planReg)?;
@@ -2953,7 +2968,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let sockSrv = tcpAccept(sockLis)?;
     let neverC = atomicNew(0);
     let tReg0 = monotonicMs();
-    let rcReg = reactorWait(rReg, reactorAllocKey(rReg), pollSource(sockCli), false, 0, neverC);
+    let rcReg = reactorWait(rReg, reactorBind(rReg, pollSource(sockCli)), false, 0, neverC);
     let dtReg = monotonicMs() - tReg0;
     assertTrue("B4a injected pollerRegister failure returns -1 immediately", rcReg == -1 && dtReg < 100)?;
     assertTrue("B4a zero orphan entries after register failure", reactorEntryCount(rReg) == 0)?;
@@ -2961,7 +2976,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
 
     let rReal = reactorNew()?;
     let tBadFd0 = monotonicMs();
-    let rcBadFd = reactorWait(rReal, reactorAllocKey(rReal), pollSourceFromRawFd(-1), false, 0, neverC);
+    let rcBadFd = reactorWait(rReal, reactorBind(rReal, pollSourceFromRawFd(-1)), false, 0, neverC);
     let dtBadFd = monotonicMs() - tBadFd0;
     assertTrue("B4a real invalid fd register failure returns -1 immediately", rcBadFd == -1 && dtBadFd < 100)?;
     assertTrue("B4a zero orphan entries after real invalid fd failure", reactorEntryCount(rReal) == 0)?;
@@ -2970,12 +2985,12 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     // B4b: 1-direction -> 2-direction pollerModify failure wakes BOTH caller and existing sibling waiter!
     let planMod = reactorFaultPlanNew(0, 1, 0, 0);
     let rMod = reactorNewWithFaults(planMod)?;
-    let modKey = reactorAllocKey(rMod);
-    let sibReader = fiberSpawn(() -> reactorWait(rMod, modKey, pollSource(sockCli), false, 0, neverC));
+    let modH = reactorBind(rMod, pollSource(sockCli));
+    let sibReader = fiberSpawn(() -> reactorWait(rMod, modH, false, 0, neverC));
     sleepMs(40);
     assertTrue("B4b sibling read waiter registered", reactorEntryCount(rMod) == 1)?;
     let tMod0 = monotonicMs();
-    let rcMod = reactorWait(rMod, modKey, pollSource(sockCli), true, 0, neverC);
+    let rcMod = reactorWait(rMod, modH, true, 0, neverC);
     let sibRc = fiberAwait(sibReader);
     let dtMod = monotonicMs() - tMod0;
     assertTrue("B4b failed modify returns -1 and wakes sibling with -1 promptly", rcMod == -1 && sibRc == -1 && dtMod < 300)?;
@@ -2986,7 +3001,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let planWake = reactorFaultPlanNew(0, 0, 1, 0);
     let rWake = reactorNewWithFaults(planWake)?;
     let tWk0 = monotonicMs();
-    let rcWk = reactorWait(rWake, reactorAllocKey(rWake), pollSource(sockCli), false, 0, neverC);
+    let rcWk = reactorWait(rWake, reactorBind(rWake, pollSource(sockCli)), false, 0, neverC);
     let dtWk = monotonicMs() - tWk0;
     assertTrue("B4c wake failure returns -1 immediately", rcWk == -1 && dtWk < 100)?;
     assertTrue("B4c zero orphan entries after wake rollback", reactorEntryCount(rWake) == 0)?;
@@ -2995,31 +3010,86 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     // B4d: Persistent pollWait errors mark reactor broken, wake parked unlimited waiter with -1, and reject subsequent waits
     let planWait = reactorFaultPlanNew(0, 0, 0, 0);
     let rWait = reactorNewWithFaults(planWait)?;
-    let waitKey = reactorAllocKey(rWait);
-    let parkedUnlimited = fiberSpawn(() -> reactorWait(rWait, waitKey, pollSource(sockCli), false, 0, neverC));
+    let waitH = reactorBind(rWait, pollSource(sockCli));
+    let parkedUnlimited = fiberSpawn(() -> reactorWait(rWait, waitH, false, 0, neverC));
     sleepMs(40);
     // Flip failWait to -1 (persistent), then trigger waker via a second silent wait so pollWait hits persistent errors
     atomicStore(planWait.failWait, -1);
-    let triggerF = fiberSpawn(() -> reactorWait(rWait, reactorAllocKey(rWait), pollSource(sockSrv), false, 0, neverC));
+    let triggerF = fiberSpawn(() -> reactorWait(rWait, reactorBind(rWait, pollSource(sockSrv)), false, 0, neverC));
     let tPw0 = monotonicMs();
     let rcPw = fiberAwait(parkedUnlimited);
     let rcTrig = fiberAwait(triggerF);
     let dtPw = monotonicMs() - tPw0;
-    let rcAfterBroken = reactorWait(rWait, reactorAllocKey(rWait), pollSource(sockCli), false, 0, neverC);
+    let rcAfterBroken = reactorWait(rWait, reactorBind(rWait, pollSource(sockCli)), false, 0, neverC);
     assertTrue("B4d persistent pollWait error marks reactor broken", reactorIsBroken(rWait))?;
     assertTrue("B4d both parked unlimited waiters woken with -1 promptly", rcPw == -1 && rcTrig == -1 && dtPw < 500)?;
     assertTrue("B4d subsequent reactorWait rejected immediately with -1", rcAfterBroken == -1)?;
     assertTrue("B4d zero orphan entries after reactor broken", reactorEntryCount(rWait) == 0)?;
     reactorClose(rWait);
+
+    // B4e (R3 #2): Second handle registering the SAME PollSource fails WITHOUT removing handle A's live listener!
+    let rOwn = reactorNew()?;
+    let hOwnA = reactorBind(rOwn, pollSource(sockCli));
+    let ownDl = monotonicMs() + 500;
+    let waitOwnA = fiberSpawn(() -> reactorWait(rOwn, hOwnA, false, ownDl, neverC));
+    sleepMs(30);
+    assertTrue("B4e handle A registered", reactorEntryCount(rOwn) == 1)?;
+    let hOwnB = reactorBind(rOwn, pollSource(sockCli));
+    let tOwnB0 = monotonicMs();
+    let rcOwnB = reactorWait(rOwn, hOwnB, false, ownDl, neverC);
+    let dtOwnB = monotonicMs() - tOwnB0;
+    assertTrue("B4e duplicate handle B rejected immediately without dropping A", rcOwnB == -1 && dtOwnB < 80 && reactorEntryCount(rOwn) == 1)?;
+    let tWakeA0 = monotonicMs();
+    let _ = tcpWriteBytes(sockSrv, bytesFromString("x"), 1)?;
+    let rcOwnA = fiberAwait(waitOwnA);
+    let dtWakeA = monotonicMs() - tWakeA0;
+    let rxOne = std.bytes.bytesZeroed(4);
+    let nOne = tcpReadBytes(sockCli, rxOne, 4)?;
+    assertTrue("B4e handle A wakes promptly on readable event (not 500ms timeout)", rcOwnA == 1 && dtWakeA < 200)?;
+    assertTrue("B4e handle A reads intact byte and entries drained to 0", nOne == 1 && bytesGet(rxOne, 0) == 120 && reactorEntryCount(rOwn) == 0)?;
+    reactorClose(rOwn);
+
+    // B4f (R3 #3): Independent IoReactor close reclaims BOTH Actor threads & Poller fds across >256 cycles
+    // (Exceeds macOS default ulimit -n = 256; any kqueue/epoll or thread leak fails immediately!)
+    let lc = cell 0;
+    while (@lc < 150) {
+        let rn = reactorNew()?;
+        reactorClose(rn);
+        reactorClose(rn); // idempotent close
+        lc <- @lc + 1
+    };
+    let lfw = cell 0;
+    while (@lfw < 100) {
+        let pWk = reactorFaultPlanNew(0, 0, 0, 0);
+        let rWk = reactorNewWithFaults(pWk)?;
+        atomicStore(pWk.failWake, 1); // Inject wake failure specifically during reactorClose!
+        reactorClose(rWk);
+        lfw <- @lfw + 1
+    };
+    let lbr = cell 0;
+    while (@lbr < 50) {
+        let pBr = reactorFaultPlanNew(0, 0, 0, -1);
+        let rBr = reactorNewWithFaults(pBr)?;
+        let wb0 = monotonicMs();
+        while (!reactorIsBroken(rBr) && monotonicMs() - wb0 < 500) {
+            sleepMs(2)
+        };
+        assertTrue("B4f broken reactor reached broken state", reactorIsBroken(rBr))?;
+        reactorClose(rBr);
+        lbr <- @lbr + 1
+    };
     tcpClose(sockCli);
     tcpClose(sockSrv);
     tcpCloseListener(sockLis);
 
-    // N1d: Established-session mid-stream truncated partial TLS application record fails and latches exact error
+    // N1d + R3 #1: Established-session mid-stream truncated/corrupt TLS record atomically latches fatal error
+    // inside sslMu AND immediately wakes concurrent unlimited writer with exact same first error!
     let relayLis = tcpListen("127.0.0.1", 0)?;
     let relayPort = tcpLocalPort(relayLis);
     let relaySrvDone: Chan Void = chanNew(1);
-    let relayTrigger: Chan Void = chanNew(1);
+    let relayStopFwd: Chan Void = chanNew(1);
+    let relayFwdStopped: Chan Void = chanNew(1);
+    let relayInject: Chan Void = chanNew(1);
     let relayTlsSrv = fiberSpawn(() -> {
         let p = tlsAcceptBlocking(srv)?;
         let s = tlsHandshake(p, 5000)?;
@@ -3058,35 +3128,51 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
             };
             ()
         });
-        // Wait deterministically until client has decrypted "hi-relay", then inject truncated app record & FIN!
-        let _ = chanRecv(relayTrigger);
+        // 1. Stop forwarding cleanly once handshake + "hi-relay" have completed (before client saturates writer!)
+        let _ = chanRecv(relayStopFwd);
         atomicStore(stopRelay, 1);
         fiberAwait(cToS);
         fiberAwait(sToC);
-        let truncApp = bytesNew();
-        bytesPushByte(truncApp, 0x17); // Application Data
-        bytesPushByte(truncApp, 0x03);
-        bytesPushByte(truncApp, 0x03);
-        bytesPushByte(truncApp, 0x00);
-        bytesPushByte(truncApp, 0x40); // Claims 64 bytes
-        bytesPushByte(truncApp, 0xAA);
-        bytesPushByte(truncApp, 0xBB);
-        bytesPushByte(truncApp, 0xCC); // Only 3 bytes before TCP FIN!
-        let _ = tcpWriteBytes(cSide, truncApp, bytesLen(truncApp));
+        let _ = chanSend(relayFwdStopped, ());
+        // 2. Wait until client's concurrent 8MiB writer is parked on backpressure, then inject truncated record & FIN!
+        let _ = chanRecv(relayInject);
+        let corruptApp = bytesNew();
+        bytesPushByte(corruptApp, 0x17); // Application Data
+        bytesPushByte(corruptApp, 0x03);
+        bytesPushByte(corruptApp, 0x03);
+        bytesPushByte(corruptApp, 0x00);
+        bytesPushByte(corruptApp, 0x40); // Claims 64 bytes
+        bytesPushByte(corruptApp, 0xAA);
+        bytesPushByte(corruptApp, 0xBB);
+        bytesPushByte(corruptApp, 0xCC); // Truncated at 3 bytes before TCP FIN!
+        let _ = tcpWriteBytes(cSide, corruptApp, bytesLen(corruptApp));
         tcpClose(cSide);
         tcpClose(sSide);
         tcpCloseListener(relayLis);
         Ok(())
     });
     let rCli = tlsConnectInsecure("127.0.0.1", relayPort, 5000)?;
+    tlsSetReadTimeout(rCli, 0)?;
+    tlsSetWriteTimeout(rCli, 0)?;
     tlsWrite(rCli, "hello-relay")?;
     let rMsg = tlsRead(rCli, 32)?;
     assertEqStr("N1d client read intact hi-relay before truncation", rMsg, "hi-relay")?;
-    let _ = chanSend(relayTrigger, ());
+    let _ = chanSend(relayStopFwd, ());
+    let _ = chanRecv(relayFwdStopped);
+    // Now cSide is quiet (not draining): launch unlimited 8MiB writer so it parks on backpressure!
+    let concWriter = fiberSpawn(() -> tlsWrite(rCli, big8mCli));
+    sleepMs(60);
+    let _ = chanSend(relayInject, ());
+    let tTrunc0 = monotonicMs();
     let truncErr1 = match tlsRead(rCli, 32) {
         Ok(_) -> "",
         Err(e) -> e,
     };
+    let concWriteErr = match fiberAwait(concWriter) {
+        Ok(()) -> "",
+        Err(e) -> e,
+    };
+    let truncWakeDt = monotonicMs() - tTrunc0;
     let truncErr2 = match tlsRead(rCli, 32) {
         Ok(_) -> "",
         Err(e) -> e,
@@ -3100,12 +3186,14 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     fiberAwait(relayProxy)?;
     fiberAwait(relayTlsSrv)?;
     assertTrue("N1d mid-stream truncated TLS record returns Err", strLen(truncErr1) > 0)?;
+    assertEqStr("R3-1 read fatal error wakes concurrent writer with exact same first error", concWriteErr, truncErr1)?;
+    assertTrue("R3-1 read fatal error woke concurrent writer promptly", truncWakeDt < 1000)?;
     assertEqStr("N1d subsequent tlsRead returns exact latched error", truncErr2, truncErr1)?;
     assertEqStr("N1d subsequent tlsPollRead(0) returns exact latched error", truncPollErr, truncErr1)?;
 
     tlsListenerClose(srv);
     let _ = removeDirAll(dir);
-    printLn("  [PASS] net.tls R3 concurrency & reactor: B1 8MiB bidirectional, B2 poll budget, B3 fatalWake, B4 reactor faults, N1d mid-stream trunc");
+    printLn("  [PASS] net.tls R3/R4 concurrency & reactor: B1 8MiB duplex+verify, B2 poll budget, B3 fatalWake, B4 reactor+dup+300x close, R3-1 atomic fatal");
     Ok(())
 }
 

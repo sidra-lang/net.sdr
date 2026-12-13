@@ -61,6 +61,7 @@ typedef struct {
     int is_server;
     int handshake_done;
     int eof_in;        // 1 once BIO_shutdown_wr(net_bio) has been signaled
+    int fatal_seen;    // 1 once any fatal OpenSSL/BIO error occurred (guards against post-fatal SSL I/O)
     uint8_t tx_buf[SDR_TLS_TX_BUF_SIZE];
     int32_t tx_off;
     int32_t tx_len;
@@ -651,7 +652,7 @@ void sdr_tls_bio_eof_in(int64_t sess_handle)
 int32_t sdr_tls_handshake_step(int64_t sess_handle)
 {
     sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
-    if (!s || !s->ssl) return SDR_TLS_ERR;
+    if (!s || !s->ssl || s->fatal_seen) return SDR_TLS_ERR;
     s->last_err[0] = '\0';
     ERR_clear_error();
     int rc = SSL_do_handshake(s->ssl);
@@ -663,6 +664,7 @@ int32_t sdr_tls_handshake_step(int64_t sess_handle)
     int err = SSL_get_error(s->ssl, rc);
     if (err == SSL_ERROR_WANT_READ) {
         if (s->eof_in) {
+            s->fatal_seen = 1;
             sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS handshake");
             ERR_clear_error();
             return SDR_TLS_ERR;
@@ -674,6 +676,7 @@ int32_t sdr_tls_handshake_step(int64_t sess_handle)
         ERR_clear_error();
         return SDR_TLS_WANT_WRITE;
     }
+    s->fatal_seen = 1;
     if (s->eof_in && ERR_peek_error() == 0) {
         sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS handshake");
         ERR_clear_error();
@@ -696,6 +699,7 @@ static int32_t sdr_tls_classify_read_err(sdr_tls_session_t *s, int n, const char
                 ERR_clear_error();
                 return SDR_TLS_EOF;
             }
+            s->fatal_seen = 1;
             sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF on TLS stream (missing close_notify)");
             ERR_clear_error();
             return SDR_TLS_ERR;
@@ -712,10 +716,12 @@ static int32_t sdr_tls_classify_read_err(sdr_tls_session_t *s, int n, const char
             ERR_clear_error();
             return SDR_TLS_EOF;
         }
+        s->fatal_seen = 1;
         sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF on TLS stream (missing close_notify)");
         ERR_clear_error();
         return SDR_TLS_ERR;
     }
+    s->fatal_seen = 1;
     sdr_tls_fmt_ssl_err(s->last_err, (int32_t)sizeof(s->last_err), prefix);
     return SDR_TLS_ERR;
 }
@@ -723,8 +729,8 @@ static int32_t sdr_tls_classify_read_err(sdr_tls_session_t *s, int n, const char
 int32_t sdr_tls_read_step(int64_t sess_handle, void *buf, int32_t cap)
 {
     sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
-    if (!s || !s->ssl || !buf || cap <= 0) {
-        if (s) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+    if (!s || !s->ssl || s->fatal_seen || !buf || cap <= 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
         return SDR_TLS_ERR;
     }
     s->last_err[0] = '\0';
@@ -740,8 +746,8 @@ int32_t sdr_tls_read_step(int64_t sess_handle, void *buf, int32_t cap)
 int32_t sdr_tls_peek_step(int64_t sess_handle, void *buf, int32_t cap)
 {
     sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
-    if (!s || !s->ssl || !buf || cap <= 0) {
-        if (s) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+    if (!s || !s->ssl || s->fatal_seen || !buf || cap <= 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
         return SDR_TLS_ERR;
     }
     s->last_err[0] = '\0';
@@ -757,8 +763,8 @@ int32_t sdr_tls_peek_step(int64_t sess_handle, void *buf, int32_t cap)
 int32_t sdr_tls_write_step(int64_t sess_handle, const void *buf, int32_t len)
 {
     sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
-    if (!s || !s->ssl || (buf == NULL && len > 0) || len < 0) {
-        if (s) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+    if (!s || !s->ssl || s->fatal_seen || (buf == NULL && len > 0) || len < 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
         return SDR_TLS_ERR;
     }
     if (len == 0) return 0;
@@ -776,6 +782,7 @@ int32_t sdr_tls_write_step(int64_t sess_handle, const void *buf, int32_t len)
     }
     if (err == SSL_ERROR_WANT_READ) {
         if (s->eof_in) {
+            s->fatal_seen = 1;
             sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS write");
             ERR_clear_error();
             return SDR_TLS_ERR;
@@ -783,6 +790,7 @@ int32_t sdr_tls_write_step(int64_t sess_handle, const void *buf, int32_t len)
         ERR_clear_error();
         return SDR_TLS_WANT_READ;
     }
+    s->fatal_seen = 1;
     sdr_tls_fmt_ssl_err(s->last_err, (int32_t)sizeof(s->last_err), "TLS write failed");
     return SDR_TLS_ERR;
 }
