@@ -2968,7 +2968,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let sockSrv = tcpAccept(sockLis)?;
     let neverC = atomicNew(0);
     let tReg0 = monotonicMs();
-    let rcReg = reactorWait(rReg, reactorBind(rReg, pollSource(sockCli)), false, 0, neverC);
+    let rcReg = reactorWait(reactorBind(rReg, pollSource(sockCli)), false, 0, neverC);
     let dtReg = monotonicMs() - tReg0;
     assertTrue("B4a injected pollerRegister failure returns -1 immediately", rcReg == -1 && dtReg < 100)?;
     assertTrue("B4a zero orphan entries after register failure", reactorEntryCount(rReg) == 0)?;
@@ -2976,7 +2976,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
 
     let rReal = reactorNew()?;
     let tBadFd0 = monotonicMs();
-    let rcBadFd = reactorWait(rReal, reactorBind(rReal, pollSourceFromRawFd(-1)), false, 0, neverC);
+    let rcBadFd = reactorWait(reactorBind(rReal, pollSourceFromRawFd(-1)), false, 0, neverC);
     let dtBadFd = monotonicMs() - tBadFd0;
     assertTrue("B4a real invalid fd register failure returns -1 immediately", rcBadFd == -1 && dtBadFd < 100)?;
     assertTrue("B4a zero orphan entries after real invalid fd failure", reactorEntryCount(rReal) == 0)?;
@@ -2986,11 +2986,11 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let planMod = reactorFaultPlanNew(0, 1, 0, 0);
     let rMod = reactorNewWithFaults(planMod)?;
     let modH = reactorBind(rMod, pollSource(sockCli));
-    let sibReader = fiberSpawn(() -> reactorWait(rMod, modH, false, 0, neverC));
+    let sibReader = fiberSpawn(() -> reactorWait(modH, false, 0, neverC));
     sleepMs(40);
     assertTrue("B4b sibling read waiter registered", reactorEntryCount(rMod) == 1)?;
     let tMod0 = monotonicMs();
-    let rcMod = reactorWait(rMod, modH, true, 0, neverC);
+    let rcMod = reactorWait(modH, true, 0, neverC);
     let sibRc = fiberAwait(sibReader);
     let dtMod = monotonicMs() - tMod0;
     assertTrue("B4b failed modify returns -1 and wakes sibling with -1 promptly", rcMod == -1 && sibRc == -1 && dtMod < 300)?;
@@ -3001,7 +3001,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let planWake = reactorFaultPlanNew(0, 0, 1, 0);
     let rWake = reactorNewWithFaults(planWake)?;
     let tWk0 = monotonicMs();
-    let rcWk = reactorWait(rWake, reactorBind(rWake, pollSource(sockCli)), false, 0, neverC);
+    let rcWk = reactorWait(reactorBind(rWake, pollSource(sockCli)), false, 0, neverC);
     let dtWk = monotonicMs() - tWk0;
     assertTrue("B4c wake failure returns -1 immediately", rcWk == -1 && dtWk < 100)?;
     assertTrue("B4c zero orphan entries after wake rollback", reactorEntryCount(rWake) == 0)?;
@@ -3011,16 +3011,16 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let planWait = reactorFaultPlanNew(0, 0, 0, 0);
     let rWait = reactorNewWithFaults(planWait)?;
     let waitH = reactorBind(rWait, pollSource(sockCli));
-    let parkedUnlimited = fiberSpawn(() -> reactorWait(rWait, waitH, false, 0, neverC));
+    let parkedUnlimited = fiberSpawn(() -> reactorWait(waitH, false, 0, neverC));
     sleepMs(40);
     // Flip failWait to -1 (persistent), then trigger waker via a second silent wait so pollWait hits persistent errors
     atomicStore(planWait.failWait, -1);
-    let triggerF = fiberSpawn(() -> reactorWait(rWait, reactorBind(rWait, pollSource(sockSrv)), false, 0, neverC));
+    let triggerF = fiberSpawn(() -> reactorWait(reactorBind(rWait, pollSource(sockSrv)), false, 0, neverC));
     let tPw0 = monotonicMs();
     let rcPw = fiberAwait(parkedUnlimited);
     let rcTrig = fiberAwait(triggerF);
     let dtPw = monotonicMs() - tPw0;
-    let rcAfterBroken = reactorWait(rWait, reactorBind(rWait, pollSource(sockCli)), false, 0, neverC);
+    let rcAfterBroken = reactorWait(reactorBind(rWait, pollSource(sockCli)), false, 0, neverC);
     assertTrue("B4d persistent pollWait error marks reactor broken", reactorIsBroken(rWait))?;
     assertTrue("B4d both parked unlimited waiters woken with -1 promptly", rcPw == -1 && rcTrig == -1 && dtPw < 500)?;
     assertTrue("B4d subsequent reactorWait rejected immediately with -1", rcAfterBroken == -1)?;
@@ -3031,12 +3031,12 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     let rOwn = reactorNew()?;
     let hOwnA = reactorBind(rOwn, pollSource(sockCli));
     let ownDl = monotonicMs() + 500;
-    let waitOwnA = fiberSpawn(() -> reactorWait(rOwn, hOwnA, false, ownDl, neverC));
+    let waitOwnA = fiberSpawn(() -> reactorWait(hOwnA, false, ownDl, neverC));
     sleepMs(30);
     assertTrue("B4e handle A registered", reactorEntryCount(rOwn) == 1)?;
     let hOwnB = reactorBind(rOwn, pollSource(sockCli));
     let tOwnB0 = monotonicMs();
-    let rcOwnB = reactorWait(rOwn, hOwnB, false, ownDl, neverC);
+    let rcOwnB = reactorWait(hOwnB, false, ownDl, neverC);
     let dtOwnB = monotonicMs() - tOwnB0;
     assertTrue("B4e duplicate handle B rejected immediately without dropping A", rcOwnB == -1 && dtOwnB < 80 && reactorEntryCount(rOwn) == 1)?;
     let tWakeA0 = monotonicMs();
@@ -3048,6 +3048,52 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     assertTrue("B4e handle A wakes promptly on readable event (not 500ms timeout)", rcOwnA == 1 && dtWakeA < 200)?;
     assertTrue("B4e handle A reads intact byte and entries drained to 0", nOne == 1 && bytesGet(rxOne, 0) == 120 && reactorEntryCount(rOwn) == 0)?;
     reactorClose(rOwn);
+
+    // B4g (R4): Two independent IoReactors both issue key=1 handles; each handle routes strictly
+    // to its own reactor and late cleanup on a replaced/closed reactor never touches the live reactor!
+    let rIsoA = reactorNew()?;
+    let rIsoB = reactorNew()?;
+    let sockCliY = tcpConnect("127.0.0.1", sockPort)?;
+    let sockSrvY = tcpAccept(sockLis)?;
+    let hIsoX = reactorBind(rIsoA, pollSource(sockCli));   // key 1 on A
+    let hIsoY = reactorBind(rIsoB, pollSource(sockCliY));  // key 1 on B
+    let isoDl1 = monotonicMs() + 1000;
+    let waitX = fiberSpawn(() -> reactorWait(hIsoX, false, isoDl1, neverC));
+    let waitY = fiberSpawn(() -> reactorWait(hIsoY, false, isoDl1, neverC));
+    sleepMs(30);
+    assertTrue("B4g both independent reactors registered their key=1 handle", reactorEntryCount(rIsoA) == 1 && reactorEntryCount(rIsoB) == 1)?;
+    let _ = tcpWriteBytes(sockSrv, bytesFromString("X"), 1)?;
+    let _ = tcpWriteBytes(sockSrvY, bytesFromString("Y"), 1)?;
+    let rcIsoX = fiberAwait(waitX);
+    let rcIsoY = fiberAwait(waitY);
+    let rxIsoX = std.bytes.bytesZeroed(4);
+    let rxIsoY = std.bytes.bytesZeroed(4);
+    let nIsoX = tcpReadBytes(sockCli, rxIsoX, 4)?;
+    let nIsoY = tcpReadBytes(sockCliY, rxIsoY, 4)?;
+    assertTrue("B4g each handle woke on its own socket and drained to 0",
+        rcIsoX == 1 && rcIsoY == 1
+        && nIsoX == 1 && bytesGet(rxIsoX, 0) == 88
+        && nIsoY == 1 && bytesGet(rxIsoY, 0) == 89
+        && reactorEntryCount(rIsoA) == 0 && reactorEntryCount(rIsoB) == 0)?;
+    // Late cleanup of old handle hIsoX after reactor A closes must NOT disturb live waiter on reactor B!
+    let waitY2 = fiberSpawn(() -> reactorWait(hIsoY, false, monotonicMs() + 1000, neverC));
+    sleepMs(30);
+    reactorClose(rIsoA);
+    reactorCancel(hIsoX);
+    let rcOldAfterClose = reactorWait(hIsoX, false, monotonicMs() + 500, neverC);
+    assertTrue("B4g late cancel/wait on closed reactor A leaves reactor B untouched",
+        rcOldAfterClose == -1 && reactorEntryCount(rIsoB) == 1)?;
+    let tIsoZ0 = monotonicMs();
+    let _ = tcpWriteBytes(sockSrvY, bytesFromString("Z"), 1)?;
+    let rcIsoY2 = fiberAwait(waitY2);
+    let dtIsoZ = monotonicMs() - tIsoZ0;
+    let rxIsoZ = std.bytes.bytesZeroed(4);
+    let nIsoZ = tcpReadBytes(sockCliY, rxIsoZ, 4)?;
+    assertTrue("B4g reactor B waiter woke promptly on Z and drained cleanly",
+        rcIsoY2 == 1 && dtIsoZ < 200 && nIsoZ == 1 && bytesGet(rxIsoZ, 0) == 90 && reactorEntryCount(rIsoB) == 0)?;
+    reactorClose(rIsoB);
+    tcpClose(sockCliY);
+    tcpClose(sockSrvY);
 
     // B4f (R3 #3): Independent IoReactor close reclaims BOTH Actor threads & Poller fds across >256 cycles
     // (Exceeds macOS default ulimit -n = 256; any kqueue/epoll or thread leak fails immediately!)

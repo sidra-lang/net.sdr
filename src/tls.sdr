@@ -112,51 +112,51 @@ def getTlsReactor(): Result IoReactor String =
 // ---- Transport Abstraction (`RawFd` & `ManagedTcp`, both driven uniformly by `IoReactor`) ----
 
 data TlsTransport {
-    RawFd { fd: Int, reactor: IoReactor, handle: ReactorHandle, cancelled: AtomicInt },
-    ManagedTcp { tcp: TcpStream, reactor: IoReactor, handle: ReactorHandle, cancelled: AtomicInt },
+    RawFd { fd: Int, handle: ReactorHandle, cancelled: AtomicInt },
+    ManagedTcp { tcp: TcpStream, handle: ReactorHandle, cancelled: AtomicInt },
 }
 
 def transportCancelFlag(tr: TlsTransport): AtomicInt = match tr {
-    RawFd { fd: _, reactor: _, handle: _, cancelled } -> cancelled,
-    ManagedTcp { tcp: _, reactor: _, handle: _, cancelled } -> cancelled,
+    RawFd { fd: _, handle: _, cancelled } -> cancelled,
+    ManagedTcp { tcp: _, handle: _, cancelled } -> cancelled,
 }
 
 /// Wake all Fibers parked on `tr`'s reactor entry and prevent future parking without closing the fd.
 def transportCancelWaiters(tr: TlsTransport): Void = match tr {
-    RawFd { fd: _, reactor, handle, cancelled } -> {
+    RawFd { fd: _, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
-        reactorCancel(reactor, handle)
+        reactorCancel(handle)
     },
-    ManagedTcp { tcp: _, reactor, handle, cancelled } -> {
+    ManagedTcp { tcp: _, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
-        reactorCancel(reactor, handle)
+        reactorCancel(handle)
     },
 }
 
 def transportShutdown(tr: TlsTransport): Result Void String = match tr {
-    RawFd { fd, reactor, handle, cancelled } -> {
+    RawFd { fd, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
         c_tls_sock_shutdown(intToI32(fd));
-        reactorCancel(reactor, handle);
+        reactorCancel(handle);
         Ok(())
     },
-    ManagedTcp { tcp, reactor, handle, cancelled } -> {
+    ManagedTcp { tcp, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
         let r = tcpShutdown(tcp, ShutdownBoth);
-        reactorCancel(reactor, handle);
+        reactorCancel(handle);
         r
     },
 }
 
 def transportClose(tr: TlsTransport): Void = match tr {
-    RawFd { fd, reactor, handle, cancelled } -> {
+    RawFd { fd, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
-        reactorCancel(reactor, handle);
+        reactorCancel(handle);
         c_tls_sock_close(intToI32(fd))
     },
-    ManagedTcp { tcp, reactor, handle, cancelled } -> {
+    ManagedTcp { tcp, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
-        reactorCancel(reactor, handle);
+        reactorCancel(handle);
         tcpClose(tcp)
     },
 }
@@ -188,7 +188,7 @@ def transportReadChunk(
     idleMs: Int,
     nonBlocking: Bool,
 ): Result Int String = match tr {
-    RawFd { fd, reactor, handle, cancelled } -> {
+    RawFd { fd, handle, cancelled } -> {
         let dl = effectiveDeadline(absDeadlineMs, idleMs);
         let done = cell false;
         let out = cell 0;
@@ -207,7 +207,7 @@ def transportReadChunk(
                         out <- -2;
                         done <- true
                     } else {
-                        let wrc = reactorWait(reactor, handle, false, dl, cancelled);
+                        let wrc = reactorWait(handle, false, dl, cancelled);
                         if (wrc == -6) {
                             err <- "TLS read timed out";
                             done <- true
@@ -224,7 +224,7 @@ def transportReadChunk(
         };
         if (strLen(@err) > 0) Err(@err) else Ok(@out)
     },
-    ManagedTcp { tcp, reactor, handle, cancelled } -> {
+    ManagedTcp { tcp, handle, cancelled } -> {
         let dl = effectiveDeadline(absDeadlineMs, idleMs);
         let done = cell false;
         let out = cell 0;
@@ -242,7 +242,7 @@ def transportReadChunk(
                             out <- -2;
                             done <- true
                         } else {
-                            let wrc = reactorWait(reactor, handle, false, dl, cancelled);
+                            let wrc = reactorWait(handle, false, dl, cancelled);
                             if (wrc == -6) {
                                 err <- "TLS read timed out";
                                 done <- true
@@ -270,7 +270,7 @@ def transportWritePartial(
     idleMs: Int,
     nonBlocking: Bool,
 ): Result Int String = match tr {
-    RawFd { fd, reactor, handle, cancelled } -> {
+    RawFd { fd, handle, cancelled } -> {
         let dl = effectiveDeadline(absDeadlineMs, idleMs);
         let done = cell false;
         let out = cell 0;
@@ -291,7 +291,7 @@ def transportWritePartial(
                         out <- 0;
                         done <- true
                     } else {
-                        let wrc = reactorWait(reactor, handle, true, dl, cancelled);
+                        let wrc = reactorWait(handle, true, dl, cancelled);
                         if (wrc == -6) {
                             err <- "TLS write timed out";
                             done <- true
@@ -308,7 +308,7 @@ def transportWritePartial(
         };
         if (strLen(@err) > 0) Err(@err) else Ok(@out)
     },
-    ManagedTcp { tcp, reactor, handle, cancelled } -> {
+    ManagedTcp { tcp, handle, cancelled } -> {
         let dl = effectiveDeadline(absDeadlineMs, idleMs);
         let done = cell false;
         let out = cell 0;
@@ -327,7 +327,7 @@ def transportWritePartial(
                             out <- 0;
                             done <- true
                         } else {
-                            let wrc = reactorWait(reactor, handle, true, dl, cancelled);
+                            let wrc = reactorWait(handle, true, dl, cancelled);
                             if (wrc == -6) {
                                 err <- "TLS write timed out";
                                 done <- true
@@ -939,12 +939,12 @@ def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTranspor
                 } else {
                     let dialHandle = reactorBind(reactor, pollSourceFromRawFd(fd));
                     let neverCancel = atomicNew(0);
-                    let wrc = reactorWait(reactor, dialHandle, true, absDeadlineMs, neverCancel);
+                    let wrc = reactorWait(dialHandle, true, absDeadlineMs, neverCancel);
                     if (wrc > 0 && c_tls_sock_take_error(intToI32(fd)) == 0i32) {
                         connectedFd <- fd;
                         stop <- true
                     } else {
-                        reactorCancel(reactor, dialHandle);
+                        reactorCancel(dialHandle);
                         c_tls_sock_close(intToI32(fd));
                         if (wrc == -6) {
                             lastErr <- "TCP connect timed out to " + host;
@@ -959,7 +959,6 @@ def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTranspor
             let cfd = @connectedFd;
             Ok(RawFd {
                 fd: cfd,
-                reactor: reactor,
                 handle: reactorBind(reactor, pollSourceFromRawFd(cfd)),
                 cancelled: atomicNew(0),
             })
@@ -996,7 +995,6 @@ pub def tlsConnectStream(tcp: TcpStream, host: String, verify: Bool, timeoutMs: 
         } else {
             let tr = ManagedTcp {
                 tcp: tcp,
-                reactor: reactor,
                 handle: reactorBind(reactor, pollSource(tcp)),
                 cancelled: atomicNew(0),
             };
@@ -1708,7 +1706,7 @@ pub def tlsListenerPort(srv: TlsListener): Int =
 
 pub def tlsListenerClose(srv: TlsListener): Void =
     if (atomicAdd(srv.closed, 1) == 0) {
-        reactorCancel(srv.reactor, srv.handle);
+        reactorCancel(srv.handle);
         while (atomicLoad(srv.acceptInFlight) > 0) {
             let _ = chanRecv(srv.drainChan);
             ()
@@ -1783,7 +1781,7 @@ pub def tlsAccept(srv: TlsListener, ms: Int): Result (Option TlsPending) String 
                                         };
                                         done <- true
                                     } else if (cfd == -2) {
-                                        let wrc = reactorWait(srv.reactor, srv.handle, false, absDl, srv.closed);
+                                        let wrc = reactorWait(srv.handle, false, absDl, srv.closed);
                                         if (wrc == -6) {
                                             out <- Ok(None);
                                             done <- true
@@ -1827,7 +1825,7 @@ pub def tlsAcceptBlocking(srv: TlsListener): Result TlsPending String =
                     out <- makePendingFromFd(srv, cfd);
                     done <- true
                 } else if (cfd == -2) {
-                    let wrc = reactorWait(srv.reactor, srv.handle, false, 0, srv.closed);
+                    let wrc = reactorWait(srv.handle, false, 0, srv.closed);
                     if (wrc < 0) {
                         out <- Err("TLS accept failed");
                         done <- true
@@ -1886,7 +1884,6 @@ pub def tlsHandshake(pending: TlsPending, ms: Int): Result TlsStream String = {
                         } else {
                             let tr = RawFd {
                                 fd: st.fd,
-                                reactor: reactor,
                                 handle: reactorBind(reactor, pollSourceFromRawFd(st.fd)),
                                 cancelled: atomicNew(0),
                             };

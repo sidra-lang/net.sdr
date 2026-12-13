@@ -1,8 +1,10 @@
 /// Shared `sys.poll` readiness reactor (`net.reactor`) for non-blocking sockets.
 ///
 /// Design invariants:
-/// - Typed `ReactorHandle` binds each monotonic key immutably to its `PollSource`
-///   (`pub opaque data`), making same-key different-source mismatches unrepresentable.
+/// - Typed `ReactorHandle` binds its owning `IoReactor`, monotonic key, and `PollSource`
+///   immutably (`pub opaque data`); `reactorWait` and `reactorCancel` derive the owning
+///   reactor directly from the handle, making cross-reactor handle misuse and
+///   same-key/different-source mismatches unrepresentable at compile time.
 /// - Explicit poller error handling:
 ///   - A brand-new `pollerRegister` failure (`armedMask == 0`) NEVER calls `pollerRemove`,
 ///     so a duplicate-source registration attempt cannot disturb another handle's live
@@ -134,10 +136,12 @@ def rtClosePoller(rt: ReactorTransport): Void =
         FaultPoller { poller, waker: _, plan: _ } -> pollerClose(poller),
     }
 
-/// Immutable `(key, PollSource)` binding owned by one transport on an `IoReactor` (`Send`).
-/// Encapsulating `src` prevents mismatched same-key/different-source calls by construction.
+/// Immutable `(IoReactor, key, PollSource)` binding owned by one transport (`Send`).
+/// Encapsulating both the owning `IoReactor` and `PollSource` makes cross-reactor
+/// handle misuse and same-key/different-source mismatches unrepresentable at compile time.
 pub opaque data ReactorHandle {
     ReactorHandle {
+        reactor: IoReactor,
         key: Int,
         src: PollSource,
     }
@@ -319,92 +323,100 @@ def reactorLoop(r: IoReactor): Void = {
             };
             mvarPut(r.state, ReactorState { ..st, entries: listRev(@keptRev) });
 
-            // Recompute remaining wait against fresh clock right before blocking in pollWait.
-            let waitTimeout = if (@hasMin) {
-                let rem = @minDeadline - monotonicMs();
-                AfterMs(if (rem < 1) 1 else rem)
+            // Recompute remaining wait against fresh clock right before blocking in pollWait;
+            // if the earliest deadline already elapsed during the scan, resweep immediately.
+            let shouldWait = if (@hasMin) {
+                @minDeadline - monotonicMs() > 0
             } else {
-                BlockForever
+                true
             };
-            match rtWait(r.transport, evs, waitTimeout) {
-                Ok(cnt) -> {
-                    consecErrs <- 0;
-                    if (cnt > 0 && atomicLoad(r.broken) == 0) {
-                        // Single-pass O(events + entries) batch dispatch
-                        let hitMap: Map Int Int = mapNew();
-                        let idx = cell 0;
-                        while (@idx < cnt) {
-                            let ev = pollEventAt(evs, @idx);
-                            let tok = pollTokenValue(ev.token);
-                            let rdBit = if (ev.readable || ev.readClosed || ev.error) 1 else 0;
-                            let wrBit = if (ev.writable || ev.writeClosed || ev.error) 2 else 0;
-                            let bits = rdBit | wrBit;
-                            if (bits != 0) {
-                                let prev = match mapGet(hitMap, tok) {
-                                    Some(m) -> m,
-                                    None -> 0,
+            if (shouldWait) {
+                let waitTimeout = if (@hasMin) {
+                    let rem = @minDeadline - monotonicMs();
+                    AfterMs(if (rem < 1) 1 else rem)
+                } else {
+                    BlockForever
+                };
+                match rtWait(r.transport, evs, waitTimeout) {
+                    Ok(cnt) -> {
+                        consecErrs <- 0;
+                        if (cnt > 0 && atomicLoad(r.broken) == 0) {
+                            // Single-pass O(events + entries) batch dispatch
+                            let hitMap: Map Int Int = mapNew();
+                            let idx = cell 0;
+                            while (@idx < cnt) {
+                                let ev = pollEventAt(evs, @idx);
+                                let tok = pollTokenValue(ev.token);
+                                let rdBit = if (ev.readable || ev.readClosed || ev.error) 1 else 0;
+                                let wrBit = if (ev.writable || ev.writeClosed || ev.error) 2 else 0;
+                                let bits = rdBit | wrBit;
+                                if (bits != 0) {
+                                    let prev = match mapGet(hitMap, tok) {
+                                        Some(m) -> m,
+                                        None -> 0,
+                                    };
+                                    mapInsert(hitMap, tok, prev | bits)
                                 };
-                                mapInsert(hitMap, tok, prev | bits)
+                                idx <- @idx + 1
                             };
-                            idx <- @idx + 1
-                        };
-                        let st2 = mvarTake(r.state);
-                        let nextRev: Cell (List FdEntry) = cell Nil;
-                        let it = cell st2.entries;
-                        while (match @it { Nil -> false, Cons(_, _) -> true }) {
-                            match @it {
-                                Nil -> (),
-                                Cons(e, rest) -> {
-                                    it <- rest;
-                                    match mapGet(hitMap, e.token) {
-                                        None -> nextRev <- Cons(e, @nextRev),
-                                        Some(mask) -> {
-                                            let rdHit = (mask & 1) != 0;
-                                            let wrHit = (mask & 2) != 0;
-                                            let rw = if (rdHit) {
-                                                match e.readWaiter {
-                                                    Some(w) -> { let _ = chanSend(w.ch, 1); None },
-                                                    None -> None,
+                            let st2 = mvarTake(r.state);
+                            let nextRev: Cell (List FdEntry) = cell Nil;
+                            let it = cell st2.entries;
+                            while (match @it { Nil -> false, Cons(_, _) -> true }) {
+                                match @it {
+                                    Nil -> (),
+                                    Cons(e, rest) -> {
+                                        it <- rest;
+                                        match mapGet(hitMap, e.token) {
+                                            None -> nextRev <- Cons(e, @nextRev),
+                                            Some(mask) -> {
+                                                let rdHit = (mask & 1) != 0;
+                                                let wrHit = (mask & 2) != 0;
+                                                let rw = if (rdHit) {
+                                                    match e.readWaiter {
+                                                        Some(w) -> { let _ = chanSend(w.ch, 1); None },
+                                                        None -> None,
+                                                    }
+                                                } else e.readWaiter;
+                                                let ww = if (wrHit) {
+                                                    match e.writeWaiter {
+                                                        Some(w) -> { let _ = chanSend(w.ch, 1); None },
+                                                        None -> None,
+                                                    }
+                                                } else e.writeWaiter;
+                                                let cand2 = FdEntry { ..e, readWaiter: rw, writeWaiter: ww };
+                                                match syncEntryPoller(r.transport, cand2) {
+                                                    Err(_) -> retireEntry(r.transport, cand2, -1),
+                                                    Ok(e2) ->
+                                                        if (entryWantMask(e2) > 0) {
+                                                            nextRev <- Cons(e2, @nextRev)
+                                                        },
                                                 }
-                                            } else e.readWaiter;
-                                            let ww = if (wrHit) {
-                                                match e.writeWaiter {
-                                                    Some(w) -> { let _ = chanSend(w.ch, 1); None },
-                                                    None -> None,
-                                                }
-                                            } else e.writeWaiter;
-                                            let cand2 = FdEntry { ..e, readWaiter: rw, writeWaiter: ww };
-                                            match syncEntryPoller(r.transport, cand2) {
-                                                Err(_) -> retireEntry(r.transport, cand2, -1),
-                                                Ok(e2) ->
-                                                    if (entryWantMask(e2) > 0) {
-                                                        nextRev <- Cons(e2, @nextRev)
-                                                    },
-                                            }
-                                        },
-                                    }
-                                },
-                            }
-                        };
-                        mvarPut(r.state, ReactorState { ..st2, entries: listRev(@nextRev) })
-                    }
-                },
-                Err(err) ->
-                    if (isClosedErr(err) || atomicLoad(r.broken) != 0) {
-                        let _ = atomicAdd(r.broken, 1);
-                        failAllEntries(r)
-                    } else if (isTransientIntr(err)) {
-                        ()
-                    } else {
-                        let errs = @consecErrs + 1;
-                        consecErrs <- errs;
-                        if (errs >= 3) {
-                            let _ = atomicAdd(r.broken, 1);
-                            failAllEntries(r)
-                        } else {
-                            sleepMs(1)
+                                            },
+                                        }
+                                    },
+                                }
+                            };
+                            mvarPut(r.state, ReactorState { ..st2, entries: listRev(@nextRev) })
                         }
                     },
+                    Err(err) ->
+                        if (isClosedErr(err) || atomicLoad(r.broken) != 0) {
+                            let _ = atomicAdd(r.broken, 1);
+                            failAllEntries(r)
+                        } else if (isTransientIntr(err)) {
+                            ()
+                        } else {
+                            let errs = @consecErrs + 1;
+                            consecErrs <- errs;
+                            if (errs >= 3) {
+                                let _ = atomicAdd(r.broken, 1);
+                                failAllEntries(r)
+                            } else {
+                                sleepMs(1)
+                            }
+                        },
+                }
             }
         }
     };
@@ -467,9 +479,10 @@ pub def reactorNewWithFaults(plan: ReactorFaultPlan): Result IoReactor String =
         },
     }
 
-/// Bind a `PollSource` to a unique monotonic `ReactorHandle` on `r`.
+/// Bind a `PollSource` to a unique monotonic `ReactorHandle` owned by `r`.
 pub def reactorBind(r: IoReactor, src: PollSource): ReactorHandle =
     ReactorHandle {
+        reactor: r,
         key: atomicAdd(r.nextKey, 1) + 1,
         src: src,
     }
@@ -549,18 +562,19 @@ def rollbackWaiter(r: IoReactor, key: Int, waiterId: Int): Bool = {
     @removed
 }
 
-/// Park the calling Fiber (or OS thread) until `handle`'s source is ready (`1`), `deadlineMs`
-/// expires (`-6`), or `cancelFlag` / poller failure / reactor close cancels it (`-1`).
-/// Checks `cancelFlag` and `r.broken` while holding `r.state`, commits only after `pollerRegister` /
+/// Park the calling Fiber (or OS thread) on `handle`'s owning `IoReactor` until its source is
+/// ready (`1`), `deadlineMs` expires (`-6`), or `cancelFlag` / poller failure / reactor close
+/// cancels it (`-1`).
+/// Checks `cancelFlag` and `broken` while holding reactor state, commits only after `pollerRegister` /
 /// `pollerModify` succeeds, NEVER calls `pollerRemove` when a new `pollerRegister` fails (preserving
 /// any existing owner of the same underlying source), and rolls back if `wake` fails.
 pub def reactorWait(
-    r: IoReactor,
     handle: ReactorHandle,
     isWrite: Bool,
     deadlineMs: Int,
     cancelFlag: AtomicInt,
-): Int =
+): Int = {
+    let r = handle.reactor;
     if (atomicLoad(r.broken) != 0 || atomicLoad(cancelFlag) != 0) {
         -1
     } else if (deadlineMs > 0 && monotonicMs() >= deadlineMs) {
@@ -655,10 +669,13 @@ pub def reactorWait(
             }
         }
     }
+}
 
-/// Deregister `handle` from `r` and wake any parked read/write waiters with `-1`.
+/// Deregister `handle` from its owning `IoReactor` and wake any parked read/write waiters with `-1`.
+/// Safe to call late after the owning reactor has closed (no-op on closed/broken reactors).
 /// MUST be called after setting `cancelFlag` and before closing the underlying socket.
-pub def reactorCancel(r: IoReactor, handle: ReactorHandle): Void = {
+pub def reactorCancel(handle: ReactorHandle): Void = {
+    let r = handle.reactor;
     let key = handle.key;
     let st = mvarTake(r.state);
     let nextRev: Cell (List FdEntry) = cell Nil;
