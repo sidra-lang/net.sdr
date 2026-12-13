@@ -14,6 +14,9 @@
 // - Exact outbound ciphertext staging (`tx_buf[tx_off..tx_len]`): bytes drained from
 //   `net_bio` are never discarded before the transport accepts them.
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
@@ -43,7 +46,7 @@
 #include <openssl/x509v3.h>
 
 #define SDR_TLS_BIO_BUF_SIZE 65536
-#define SDR_TLS_TX_BUF_SIZE  16384
+#define SDR_TLS_TX_BUF_SIZE  32768
 
 #define SDR_TLS_OK          1
 #define SDR_TLS_EOF         0
@@ -154,12 +157,28 @@ static int sdr_tls_reject_password(char *buf, int size, int rwflag, void *arg)
     return 0;
 }
 
+static int sdr_tls_create_nb_socket(int family, int socktype, int protocol)
+{
+    int type = socktype;
+#ifdef SOCK_NONBLOCK
+    type |= SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
+#endif
+    return socket(family, type, protocol);
+}
+
 static int sdr_tls_configure_nb_fd(int fd, int set_nodelay)
 {
+#ifndef SOCK_CLOEXEC
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return -1;
+#endif
+#ifndef SOCK_NONBLOCK
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+#endif
     int one = 1;
     if (set_nodelay) {
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -206,7 +225,7 @@ int32_t sdr_tls_sock_listen(const char *host, int32_t port, int32_t backlog, cha
         return -1;
     }
 
-    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    int fd = sdr_tls_create_nb_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (fd < 0) {
         int e = errno;
         freeaddrinfo(ai);
@@ -255,7 +274,11 @@ int32_t sdr_tls_sock_try_accept(int32_t listen_fd)
 {
     if (listen_fd < 0) return -1;
     for (;;) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+        int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
         int fd = accept(listen_fd, NULL, NULL);
+#endif
         if (fd >= 0) {
             if (sdr_tls_configure_nb_fd(fd, 1) != 0) {
                 close(fd);
@@ -318,7 +341,7 @@ int32_t sdr_tls_sock_connect_iter_next(int64_t iter_handle, int32_t *out_in_prog
         struct addrinfo *p = it->cur;
         it->cur = p->ai_next;
 
-        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int fd = sdr_tls_create_nb_socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) {
             it->last_errno = errno;
             continue;
@@ -524,7 +547,12 @@ int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_b
             }
         }
     } else {
-        SSL_set_tlsext_host_name(ssl, clean);
+        if (SSL_set_tlsext_host_name(ssl, clean) != 1) {
+            sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_set_tlsext_host_name failed");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            return 0;
+        }
         if (verify != 0) {
             if (SSL_set1_host(ssl, clean) != 1) {
                 sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_set1_host failed");
@@ -773,6 +801,14 @@ int32_t sdr_tls_shutdown_step(int64_t sess_handle)
     int rc = SSL_shutdown(s->ssl);
     ERR_clear_error();
     return (int32_t)rc;
+}
+
+int32_t sdr_tls_ssl_pending(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl) return 0;
+    int n = SSL_pending(s->ssl);
+    return n > 0 ? (int32_t)n : 0;
 }
 
 int32_t sdr_tls_tx_has_pending(int64_t sess_handle)
