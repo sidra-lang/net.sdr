@@ -29,12 +29,16 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use net.stream.{ByteStream, streamReadPtr, streamPeekPtr, streamWrite}
 use net.udp.{
     udpBind, udpBindReuse, udpBindDualStack, udpLocalPort, udpIsCloseOnExec, udpSendTo,
-    udpRecvTimeout, udpClose, udpPrimaryIpv4, udpPrimaryIpv6, parseIpv6, formatIpv6, isIpv6Addr,
-    isCellularInterfaceName, isAllowedHostInterface, udpResolveHost
+    udpRecvTimeout, udpClose, udpPrimaryIpv4, udpPrimaryIpv6, udpV6Hosts, udpOutboundIpv6,
+    parseIpv6, formatIpv6, isIpv6Addr, isCellularInterfaceName, isAllowedHostInterface,
+    udpResolveHost, darwinIpv6FlagsUsable, darwinIpv6FlagsTemporary, linuxIpv6FlagsUsable,
+    linuxIpv6FlagsTemporary, parseLinuxIfInet6Flags, rankIpv6HostCandidates,
+    udpSynthesizeNat64, translateNat64RecvIp
 }
 use net.quic.{
     QuicServer, QuicConn, QuicStream, quicServerBind, quicServerLocalPort, quicServerFingerprint,
-    quicServerPunch, quicConnChannelBinding, quicServerGatherSrflx, quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
+    quicServerPunch, quicConnChannelBinding, quicServerGatherSrflx, quicServerGatherSrflxMulti,
+    quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
     quicConnAcceptStream, quicConnPeerFingerprint, quicConnIsClosed, quicConnClose,
     quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
 }
@@ -44,7 +48,7 @@ use net.dtls.{
     dtlsClose, dtlsFeed, dtlsIsReady, dtlsIsAuthenticated, dtlsRead, dtlsWrite, dtlsDrain,
     dtlsDrainChecked, dtlsPeerFingerprint
 }
-use net.ice.{IceCandidate, iceGatherSrflx,
+use net.ice.{IceCandidate, iceGatherSrflx, iceGatherSrflxMulti, stunHasDistinctMappings,
     crc32Ieee, sha1Bytes, hmacSha1, stunRandomTxId, stunBuildDiscoveryRequest, stunBuildBindingSuccessResponse,
     stunBuildIceCheckRequest, stunParsePacket, stunVerifyIncomingRequest,
     stunVerifyIncomingResponse, parseWebRtcOffer, buildWebRtcAnswer
@@ -3243,6 +3247,146 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
     Ok(())
 }
 
+def spawnMockStunResponder(mappedIp: String, mappedPort: Int, delayMs: Int, maxReplies: Int): Result (Int, AtomicInt) String = {
+    let sock = udpBind("127.0.0.1", 0)?;
+    let port = udpLocalPort(sock);
+    let stop = atomicNew(0);
+    let _ = spawn(() -> {
+        let count = cell 0;
+        let deadline = monotonicMs() + 4000;
+        while (atomicLoad(stop) == 0 && @count < maxReplies && monotonicMs() < deadline) {
+            match udpRecvTimeout(sock, 512, 30) {
+                Ok(Some(dg)) -> match stunParsePacket(dg.payload) {
+                    Some(pkt) if (pkt.msgType == 1) -> {
+                        if (delayMs > 0) sleepMs(delayMs);
+                        let resp = stunBuildBindingSuccessResponse(pkt.txId, mappedIp, mappedPort, "");
+                        let _ = udpSendTo(sock, dg.ip, dg.port, resp);
+                        count <- @count + 1
+                    },
+                    _ -> (),
+                },
+                _ -> (),
+            }
+        };
+        udpClose(sock)
+    });
+    Ok((port, stop))
+}
+
+def testP2pIpv6Nat64MultiStun(): Result Void String = {
+    // 1. Multi-STUN gathering collects distinct mappings (split-proxy / Symmetric NAT) & deduplicates
+    let (pA, stopA) = spawnMockStunResponder("203.0.113.10", 3626, 0, 4)?;
+    let (pB, stopB) = spawnMockStunResponder("203.0.113.10", 3648, 35, 4)?;
+    let (pC, stopC) = spawnMockStunResponder("203.0.113.10", 3626, 15, 4)?;
+    let stuns = vecNew();
+    vecPush(stuns, "stun:127.0.0.1:" + intToStr(pA));
+    vecPush(stuns, "stun:127.0.0.1:" + intToStr(pB));
+    vecPush(stuns, "stun:127.0.0.1:" + intToStr(pC));
+
+    let cliSock = udpBindDualStack(0)?;
+    let t0 = monotonicMs();
+    let multiIce = iceGatherSrflxMulti(cliSock, stuns, 1000);
+    let dtIce = monotonicMs() - t0;
+    udpClose(cliSock);
+    assertTrue("iceGatherSrflxMulti detects distinct mappings", stunHasDistinctMappings(multiIce))?;
+    assertTrue("iceGatherSrflxMulti collected 2 deduplicated mappings", match multiIce {
+        Cons(("203.0.113.10", 3626), Cons(("203.0.113.10", 3648), Nil)) -> true,
+        Cons(("203.0.113.10", 3648), Cons(("203.0.113.10", 3626), Nil)) -> true,
+        _ -> false,
+    })?;
+    assertTrue("iceGatherSrflxMulti finishes promptly once all servers reply", dtIce < 600)?;
+
+    let qSrv = quicServerBind("::", 0, "loom-quic/1")?;
+    let t1 = monotonicMs();
+    let multiQuic = quicServerGatherSrflxMulti(qSrv, stuns, 1000);
+    let dtQuic = monotonicMs() - t1;
+    quicServerClose(qSrv);
+    assertTrue("quicServerGatherSrflxMulti detects distinct mappings", stunHasDistinctMappings(multiQuic))?;
+    assertTrue("quicServerGatherSrflxMulti collected 2 deduplicated mappings", match multiQuic {
+        Cons(("203.0.113.10", 3626), Cons(("203.0.113.10", 3648), Nil)) -> true,
+        Cons(("203.0.113.10", 3648), Cons(("203.0.113.10", 3626), Nil)) -> true,
+        _ -> false,
+    })?;
+    assertTrue("quicServerGatherSrflxMulti finishes promptly", dtQuic < 600)?;
+
+    // Single STUN server exits immediately without waiting full 180ms grace window
+    let singleStun = vecNew();
+    vecPush(singleStun, "stun:127.0.0.1:" + intToStr(pA));
+    let cliSingle = udpBindDualStack(0)?;
+    let tSingle = monotonicMs();
+    let singleRes = iceGatherSrflxMulti(cliSingle, singleStun, 1000);
+    let dtSingle = monotonicMs() - tSingle;
+    udpClose(cliSingle);
+    assertTrue("single STUN returns 1 mapping", match singleRes { Cons(("203.0.113.10", 3626), Nil) -> true, _ -> false })?;
+    assertTrue("single STUN is not distinct multi-mapping", !stunHasDistinctMappings(singleRes))?;
+    assertTrue("single STUN exits fast", dtSingle < 140)?;
+
+    atomicStore(stopA, 1);
+    atomicStore(stopB, 1);
+    atomicStore(stopC, 1);
+
+    // 2. IPv6 IN6_IFF_DEPRECATED / IFA_F_DEPRECATED filtering & RFC 6724 ranking
+    assertTrue("Darwin permanent 0x440 usable", darwinIpv6FlagsUsable(0x440) && !darwinIpv6FlagsTemporary(0x440))?;
+    assertTrue("Darwin active temp 0xc0 usable & temp", darwinIpv6FlagsUsable(0xc0) && darwinIpv6FlagsTemporary(0xc0))?;
+    assertTrue("Darwin deprecated temp 0xd0 rejected", !darwinIpv6FlagsUsable(0xd0))?;
+    assertTrue("Darwin tentative/dup/detached/anycast rejected",
+        !darwinIpv6FlagsUsable(0x01) && !darwinIpv6FlagsUsable(0x02) && !darwinIpv6FlagsUsable(0x04) && !darwinIpv6FlagsUsable(0x08))?;
+    assertTrue("Linux permanent 0x00 usable", linuxIpv6FlagsUsable(0x00) && !linuxIpv6FlagsTemporary(0x00))?;
+    assertTrue("Linux active temp 0x01 usable & temp", linuxIpv6FlagsUsable(0x01) && linuxIpv6FlagsTemporary(0x01))?;
+    assertTrue("Linux deprecated 0x20/0x21 rejected", !linuxIpv6FlagsUsable(0x20) && !linuxIpv6FlagsUsable(0x21))?;
+    assertTrue("Linux tentative/dadfailed rejected", !linuxIpv6FlagsUsable(0x40) && !linuxIpv6FlagsUsable(0x08))?;
+
+    let sampleProc = "240e031451b05d0100d0be0d9982b61b 02 40 00 80 eth0\n240e031451b05d0195a4eb0bb91b9de1 02 40 00 21 eth0\n240e031451b05d01b0b5c9404b4a2c8e 02 40 00 01 eth0\n";
+    let parsedProc = parseLinuxIfInet6Flags(sampleProc);
+    assertTrue("parseLinuxIfInet6Flags extracts 3 entries", match parsedProc {
+        Cons(("240e:314:51b0:5d01:d0:be0d:9982:b61b", 128),
+            Cons(("240e:314:51b0:5d01:95a4:eb0b:b91b:9de1", 33),
+                Cons(("240e:314:51b0:5d01:b0b5:c940:4b4a:2c8e", 1), Nil))) -> true,
+        _ -> false,
+    })?;
+
+    let rankedWithPref = rankIpv6HostCandidates(
+        [("240e::perm", false), ("240e::temp1", true), ("240e::temp2", true)],
+        "240e::temp2"
+    );
+    assertTrue("rankIpv6HostCandidates puts RFC 6724 outbound source first", match rankedWithPref {
+        Cons("240e::temp2", Cons("240e::temp1", Cons("240e::perm", Nil))) -> true,
+        _ -> false,
+    })?;
+    let rankedNoPref = rankIpv6HostCandidates(
+        [("240e::perm", false), ("240e::temp1", true), ("240e::temp2", true)],
+        ""
+    );
+    assertTrue("rankIpv6HostCandidates prefers newest active temp when no route", match rankedNoPref {
+        Cons("240e::temp2", Cons("240e::temp1", Cons("240e::perm", Nil))) -> true,
+        _ -> false,
+    })?;
+
+    // Live check: if this host has an active outbound global IPv6, udpPrimaryIpv6() matches it
+    let liveOut6 = udpOutboundIpv6();
+    let livePrim6 = udpPrimaryIpv6();
+    if (strLen(liveOut6) > 0 && strLen(livePrim6) > 0) {
+        assertEqStr("live udpPrimaryIpv6 aligns with kernel RFC 6724 outbound IPv6", livePrim6, liveOut6)?
+    };
+
+    // 3. NAT64 synthesis & reverse receive translation
+    assertEqStr("translateNat64RecvIp maps synthesized IPv6 back to original IPv4",
+        translateNat64RecvIp([("64:ff9b::2465:4f38", "36.101.79.56")], "64:ff9b::2465:4f38"),
+        "36.101.79.56")?;
+    assertEqStr("translateNat64RecvIp passes through unrelated IPv6",
+        translateNat64RecvIp([("64:ff9b::2465:4f38", "36.101.79.56")], "240e::1"),
+        "240e::1")?;
+    assertTrue("udpSynthesizeNat64 skips loopback", match udpSynthesizeNat64("127.0.0.1") { None -> true, Some(_) -> false })?;
+    assertTrue("udpSynthesizeNat64 rejects invalid ip", match udpSynthesizeNat64("not-an-ip") { None -> true, Some(_) -> false })?;
+    match udpSynthesizeNat64("1.1.1.1") {
+        None -> (),
+        Some(v6) -> assertTrue("udpSynthesizeNat64 never returns ::ffff: mapped v4", isIpv6Addr(v6) && !strStartsWith(v6, "::ffff:"))?,
+    };
+
+    printLn("  [PASS] net.p2p: multi-STUN dedup, IPv6 deprecated filter + RFC 6724 ranking, NAT64 synthesis");
+    Ok(())
+}
+
 def runAllTests(): Result Void String = {
     testLoopbackWs()?;
     testHttpHelpers()?;
@@ -3255,6 +3399,7 @@ def runAllTests(): Result Void String = {
     testWebRtcRemoteShutdownDrain()?;
     testWebRtcShutdownProgressAndStall()?;
     testQuicStunDemuxAndMultiStream()?;
+    testP2pIpv6Nat64MultiStun()?;
     testTlsListener()?;
     testFiberConcurrentTlsHttpWs()?;
     testTlsRound2Regressions()?;

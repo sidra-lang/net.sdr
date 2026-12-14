@@ -7,6 +7,7 @@ use std.bytes.{
     bytesPushSlice, bytesPushBytes, bytesFromString, bytesSlice, bytesToString
 }
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.list.{listLen, listRev}
 use std.conc.{spawn, chanNew, chanSend, chanTryRecv, chanClose}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
 use sys.time.{monotonicMs}
@@ -1161,18 +1162,33 @@ def endpointInList(eps: Vec (String, Int), ip: String, port: Int): Bool = {
     @found
 }
 
-/// Gather a server-reflexive (`srflx`) public IP:port via validated STUN responses under a single shared deadline.
-/// Resolves all configured STUN hostnames in parallel and dispatches probes immediately as each resolves.
-pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
+def vecEndpointsToList(eps: Vec (String, Int)): List (String, Int) = {
+    let out = cell Nil;
+    let i = cell 0;
+    let n = vecLen(eps);
+    while (@i < n) {
+        let ep = vecGetOr(eps, @i, ("", 0));
+        out <- Cons(ep, @out);
+        i <- @i + 1
+    };
+    listRev(@out)
+}
+
+/// Return `true` when multiple distinct `(ip, port)` reflexive mappings were observed on the
+/// same local UDP socket (indicating Symmetric NAT or split-routing UDP proxy port divergence).
+pub def stunHasDistinctMappings(mappings: List (String, Int)): Bool =
+    listLen(mappings) >= 2
+
+def iceGatherSrflxCore(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int, maxMappings: Int, graceMs: Int): List (String, Int) = {
     let n = vecLen(stunServers);
-    if (n == 0) {
-        None
+    if (n == 0 || maxMappings <= 0) {
+        Nil
     } else {
         let budget = if (timeoutMs <= 0) 1200 else timeoutMs;
         let started = monotonicMs();
         let deadline = started + budget;
         match stunRandomTxId() {
-            Err(_) -> None,
+            Err(_) -> Nil,
             Ok(txId) -> {
                 let req = stunBuildDiscoveryRequest(txId);
                 let resolvedCh = chanNew(if (n < 4) 4 else n);
@@ -1200,12 +1216,15 @@ pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int)
                 };
                 if (@pendingRes == 0) {
                     chanClose(resolvedCh);
-                    None
+                    Nil
                 } else {
                     let queried: Vec (String, Int) = vecNew();
-                    let found = cell None;
+                    let responded: Vec (String, Int) = vecNew();
+                    let mappings: Vec (String, Int) = vecNew();
+                    let firstRespAt = cell 0;
                     let retried = cell false;
-                    while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
+                    let done = cell false;
+                    while (!@done && monotonicMs() < deadline) {
                         let drained = cell true;
                         while (@drained) {
                             match chanTryRecv(resolvedCh) {
@@ -1221,40 +1240,77 @@ pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int)
                                 None -> drained <- false,
                             }
                         };
-                        if (@pendingRes <= 0 && vecLen(queried) == 0) break;
-                        let now = monotonicMs();
-                        if (!@retried && now - started >= 350 && vecLen(queried) > 0) {
-                            retried <- true;
-                            let qi = cell 0;
-                            while (@qi < vecLen(queried)) {
-                                let (qip, qport) = vecGetOr(queried, @qi, ("", 0));
-                                if (strLen(qip) > 0 && qport > 0) {
-                                    let _ = udpSendTo(sock, qip, qport, req);
-                                    ()
+                        if (@pendingRes <= 0 && vecLen(queried) == 0) {
+                            done <- true
+                        } else if (vecLen(mappings) >= maxMappings) {
+                            done <- true
+                        } else {
+                            let now = monotonicMs();
+                            let effDeadline = if (@firstRespAt > 0) {
+                                let g = @firstRespAt + (if (graceMs < 0) 0 else graceMs);
+                                if (g < deadline) g else deadline
+                            } else deadline;
+                            if (@firstRespAt > 0 && (graceMs <= 0 || now >= effDeadline || (@pendingRes <= 0 && vecLen(responded) >= vecLen(queried)))) {
+                                done <- true
+                            } else {
+                                if (!@retried && now - started >= 350 && vecLen(queried) > 0) {
+                                    retried <- true;
+                                    let qi = cell 0;
+                                    while (@qi < vecLen(queried)) {
+                                        let (qip, qport) = vecGetOr(queried, @qi, ("", 0));
+                                        if (strLen(qip) > 0 && qport > 0 && !endpointInList(responded, qip, qport)) {
+                                            let _ = udpSendTo(sock, qip, qport, req);
+                                            ()
+                                        };
+                                        qi <- @qi + 1
+                                    }
                                 };
-                                qi <- @qi + 1
+                                let rem = effDeadline - now;
+                                if (rem <= 0) {
+                                    done <- true
+                                } else {
+                                    let slice = if (rem > 25) 25 else rem;
+                                    match udpRecvTimeout(sock, 1500, slice) {
+                                        Ok(Some(dg)) if (!dg.truncated && endpointInList(queried, dg.ip, dg.port)) ->
+                                            match stunParsePacket(dg.payload) {
+                                                Some(sp) if (sp.msgType == 0x0101
+                                                    && bytesEqConstTime(sp.txId, txId)
+                                                    && strLen(sp.mappedIp) > 0
+                                                    && sp.mappedPort > 0) -> {
+                                                    if (!endpointInList(responded, dg.ip, dg.port)) {
+                                                        vecPush(responded, (dg.ip, dg.port))
+                                                    };
+                                                    if (!endpointInList(mappings, sp.mappedIp, sp.mappedPort)) {
+                                                        vecPush(mappings, (sp.mappedIp, sp.mappedPort))
+                                                    };
+                                                    if (@firstRespAt == 0) firstRespAt <- monotonicMs()
+                                                },
+                                                _ -> (),
+                                            },
+                                        _ -> (),
+                                    }
+                                }
                             }
-                        };
-                        let rem = deadline - now;
-                        if (rem <= 0) break;
-                        let slice = if (rem > 25) 25 else rem;
-                        match udpRecvTimeout(sock, 1500, slice) {
-                            Ok(Some(dg)) if (!dg.truncated && endpointInList(queried, dg.ip, dg.port)) ->
-                                match stunParsePacket(dg.payload) {
-                                    Some(sp) if (sp.msgType == 0x0101
-                                        && bytesEqConstTime(sp.txId, txId)
-                                        && strLen(sp.mappedIp) > 0
-                                        && sp.mappedPort > 0) ->
-                                        found <- Some((sp.mappedIp, sp.mappedPort)),
-                                    _ -> (),
-                                },
-                            _ -> (),
                         }
                     };
                     chanClose(resolvedCh);
-                    @found
+                    vecEndpointsToList(mappings)
                 }
             },
         }
     }
 }
+
+/// Gather up to 3 deduplicated server-reflexive (`srflx`) public `(ip, port)` mappings in arrival
+/// order over a short post-first-response collection window (`180ms`), tolerating split-routing
+/// UDP proxies and exposing Symmetric NAT divergence.
+pub def iceGatherSrflxMulti(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): List (String, Int) =
+    iceGatherSrflxCore(sock, stunServers, timeoutMs, 3, 180)
+
+/// Gather a server-reflexive (`srflx`) public IP:port via validated STUN responses under a single shared deadline.
+/// Resolves all configured STUN hostnames in parallel and dispatches probes immediately as each resolves.
+pub def iceGatherSrflx(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int): Option (String, Int) =
+    match iceGatherSrflxCore(sock, stunServers, timeoutMs, 1, 0) {
+        Cons(first, _) -> Some(first),
+        Nil -> None,
+    }

@@ -62,7 +62,9 @@ def lastQuicErr(fallback: String): String = {
 data StunWaiter {
     txIdHex: String,
     endpoints: MVar (List (String, Int)),
-    result: MVar (Option (String, Int)),
+    responded: MVar (List (String, Int)),
+    results: MVar (List (String, Int)),
+    maxMappings: Int,
 }
 
 data EndpointCore {
@@ -150,9 +152,16 @@ def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
                 let wOpt = mvarTake(core.stunWaiter);
                 match wOpt {
                     Some(w) if (w.txIdHex == gotHex && listAny(mvarRead(w.endpoints), ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
-                        mvarPut(core.stunWaiter, None);
-                        let _ = mvarTake(w.result);
-                        mvarPut(w.result, Some((pkt.mappedIp, pkt.mappedPort)))
+                        let curResp = mvarTake(w.responded);
+                        let nextResp = if (listAny(curResp, ((ip, port)) -> ip == dgram.ip && port == dgram.port)) curResp
+                            else Cons((dgram.ip, dgram.port), curResp);
+                        mvarPut(w.responded, nextResp);
+                        let curRes = mvarTake(w.results);
+                        let nextRes = if (listAny(curRes, ((ip, port)) -> ip == pkt.mappedIp && port == pkt.mappedPort)) curRes
+                            else Cons((pkt.mappedIp, pkt.mappedPort), curRes);
+                        mvarPut(w.results, nextRes);
+                        let keepWaiter = listLen(nextRes) < w.maxMappings;
+                        mvarPut(core.stunWaiter, if (keepWaiter) Some(w) else None)
                     },
                     other -> mvarPut(core.stunWaiter, other),
                 }
@@ -207,78 +216,109 @@ def pumpEndpointLoop(core: EndpointCore): Void = {
     c_quic_ep_close(core.epHandle)
 }
 
-use std.list.listAny
+use std.list.{listAny, listLen, listRev}
 
-def gatherSrflxOnCore(core: EndpointCore, stunServers: Vec String, timeoutMs: Int): Option (String, Int) = {
+def gatherSrflxOnCoreMulti(core: EndpointCore, stunServers: Vec String, timeoutMs: Int, maxMappings: Int, graceMs: Int): List (String, Int) = {
     let n = vecLen(stunServers);
-    if (n == 0) {
-        None
+    if (n == 0 || maxMappings <= 0) {
+        Nil
     } else {
         let budget = if (timeoutMs < 100) 100 else timeoutMs;
         let started = monotonicMs();
         let deadline = started + budget;
-        let txId = match stunRandomTxId() { Ok(id) -> Some(id), _ -> None }?;
-        let req = stunBuildDiscoveryRequest(txId);
-        let resBox: MVar (Option (String, Int)) = mvarNew(None);
-        let epsBox: MVar (List (String, Int)) = mvarNew(Nil);
-        let id = bytesToHex(txId);
-        let prior = mvarTake(core.stunWaiter);
-        if (match prior { Some(_) -> true, None -> false }) {
-            mvarPut(core.stunWaiter, prior);
-            None
-        } else {
-            mvarPut(core.stunWaiter, Some(StunWaiter { txIdHex: id, result: resBox, endpoints: epsBox }));
-            let resolvedCh = chanNew(if (n < 4) 4 else n);
-            let pendingRes = cell 0;
-            let index = cell 0;
-            while (@index < n) {
-                let spec = vecGetOr(stunServers, @index, "");
-                index <- @index + 1;
-                match parseStunHostPort(spec) {
-                    Some((host, port)) -> {
-                        pendingRes <- @pendingRes + 1;
-                        let dnsBudget = if (budget > 700) 700 else budget;
-                        let _ = spawn(() -> {
-                            let res = match resolveStunHost(host, dnsBudget) {
-                                Ok(ip) -> Some((ip, port)),
-                                Err(_) -> None,
+        match stunRandomTxId() {
+            Err(_) -> Nil,
+            Ok(txId) -> {
+                let req = stunBuildDiscoveryRequest(txId);
+                let resBox: MVar (List (String, Int)) = mvarNew(Nil);
+                let respBox: MVar (List (String, Int)) = mvarNew(Nil);
+                let epsBox: MVar (List (String, Int)) = mvarNew(Nil);
+                let id = bytesToHex(txId);
+                let prior = mvarTake(core.stunWaiter);
+                if (match prior { Some(_) -> true, None -> false }) {
+                    mvarPut(core.stunWaiter, prior);
+                    Nil
+                } else {
+                    mvarPut(core.stunWaiter, Some(StunWaiter {
+                        txIdHex: id,
+                        endpoints: epsBox,
+                        responded: respBox,
+                        results: resBox,
+                        maxMappings: maxMappings,
+                    }));
+                    let resolvedCh = chanNew(if (n < 4) 4 else n);
+                    let pendingRes = cell 0;
+                    let index = cell 0;
+                    while (@index < n) {
+                        let spec = vecGetOr(stunServers, @index, "");
+                        index <- @index + 1;
+                        match parseStunHostPort(spec) {
+                            Some((host, port)) -> {
+                                pendingRes <- @pendingRes + 1;
+                                let dnsBudget = if (budget > 700) 700 else budget;
+                                let _ = spawn(() -> {
+                                    let res = match resolveStunHost(host, dnsBudget) {
+                                        Ok(ip) -> Some((ip, port)),
+                                        Err(_) -> None,
+                                    };
+                                    let _ = chanSend(resolvedCh, res);
+                                    ()
+                                });
+                                ()
+                            },
+                            None -> (),
+                        }
+                    };
+                    let firstRespAt = cell 0;
+                    let retried = cell false;
+                    let done = cell false;
+                    while (!@done && monotonicMs() < deadline) {
+                        let drained = cell true;
+                        while (@drained) {
+                            match chanTryRecv(resolvedCh) {
+                                Some(Some((ip, port))) -> {
+                                    pendingRes <- @pendingRes - 1;
+                                    let curEps = mvarTake(epsBox);
+                                    let exists = listAny(curEps, ((eip, ep)) -> eip == ip && ep == port);
+                                    mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
+                                    if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () }
+                                },
+                                Some(None) -> pendingRes <- @pendingRes - 1,
+                                None -> drained <- false,
+                            }
+                        };
+                        let epsNow = mvarRead(epsBox);
+                        let resNow = mvarRead(resBox);
+                        let respNow = mvarRead(respBox);
+                        if (@firstRespAt == 0 && match resNow { Cons(_, _) -> true, Nil -> false }) {
+                            firstRespAt <- monotonicMs()
+                        };
+                        let now = monotonicMs();
+                        if (@pendingRes <= 0 && match epsNow { Nil -> true, _ -> false }) {
+                            done <- true
+                        } else if (listLen(resNow) >= maxMappings) {
+                            done <- true
+                        } else if (@firstRespAt > 0 && (graceMs <= 0 || now >= @firstRespAt + graceMs || (@pendingRes <= 0 && listLen(respNow) >= listLen(epsNow)))) {
+                            done <- true
+                        } else {
+                            if (!@retried && now - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
+                                retried <- true;
+                                for (ip, port) in epsNow {
+                                    if (!listAny(respNow, ((rip, rport)) -> rip == ip && rport == port)) {
+                                        let _ = udpSendTo(core.sock, ip, port, req);
+                                        ()
+                                    }
+                                }
                             };
-                            let _ = chanSend(resolvedCh, res);
-                            ()
-                        });
-                        ()
-                    },
-                    None -> (),
+                            sleepMs(10)
+                        }
+                    };
+                    chanClose(resolvedCh);
+                    let current = mvarTake(core.stunWaiter);
+                    mvarPut(core.stunWaiter, match current { Some(w) if (w.txIdHex == id) -> None, _ -> current });
+                    listRev(mvarRead(resBox))
                 }
-            };
-            let retried = cell false;
-            while (monotonicMs() < deadline && match mvarRead(resBox) { None -> true, _ -> false }) {
-                let drained = cell true;
-                while (@drained) {
-                    match chanTryRecv(resolvedCh) {
-                        Some(Some((ip, port))) -> {
-                            pendingRes <- @pendingRes - 1;
-                            let curEps = mvarTake(epsBox);
-                            let exists = listAny(curEps, ((eip, ep)) -> eip == ip && ep == port);
-                            mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
-                            if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () }
-                        },
-                        Some(None) -> pendingRes <- @pendingRes - 1,
-                        None -> drained <- false,
-                    }
-                };
-                let epsNow = mvarRead(epsBox);
-                if (@pendingRes <= 0 && match epsNow { Nil -> true, _ -> false }) break;
-                if (!@retried && monotonicMs() - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
-                    retried <- true;
-                    for (ip, port) in epsNow { let _ = udpSendTo(core.sock, ip, port, req); () }
-                };
-                sleepMs(10)
-            };
-            chanClose(resolvedCh);
-            let current = mvarTake(core.stunWaiter);
-            mvarPut(core.stunWaiter, match current { Some(w) if (w.txIdHex == id) -> None, _ -> current });
-            mvarRead(resBox)
+            },
         }
     }
 }
@@ -332,9 +372,17 @@ pub def quicServerLocalPort(srv: QuicServer): Int = srv.localPort
 /// Return the server's ephemeral certificate SHA-256 fingerprint (`AA:BB:...`) for out-of-band pinning.
 pub def quicServerFingerprint(srv: QuicServer): String = srv.fingerprint
 
+/// Discover up to 3 deduplicated reflexive public `(ip, port)` mappings via STUN on the exact
+/// same live UDP socket over a short post-first-response window (`180ms`).
+pub def quicServerGatherSrflxMulti(srv: QuicServer, stunServers: Vec String, timeoutMs: Int): List (String, Int) =
+    gatherSrflxOnCoreMulti(srv.core, stunServers, timeoutMs, 3, 180)
+
 /// Discover this QUIC server's reflexive public `(ip, port)` via STUN on the exact same live UDP socket.
 pub def quicServerGatherSrflx(srv: QuicServer, stunServers: Vec String, timeoutMs: Int): Option (String, Int) =
-    gatherSrflxOnCore(srv.core, stunServers, timeoutMs)
+    match gatherSrflxOnCoreMulti(srv.core, stunServers, timeoutMs, 1, 0) {
+        Cons(first, _) -> Some(first),
+        Nil -> None,
+    }
 
 /// Send STUN Binding Request hole-punch packets from the server's live UDP socket toward a remote client `ip:port`.
 pub def quicServerPunch(srv: QuicServer, remoteIp: String, remotePort: Int, burstCount: Int): Result Void String = {
@@ -468,7 +516,7 @@ pub def quicConnect(
     let sock = if (isIpv6Addr(remoteIp)) {
         udpBind("::", 0)?
     } else {
-        udpBind("0.0.0.0", 0)?
+        udpBindDualStack(0)?
     };
     match quicConnectOnSocket(sock, remoteIp, remotePort, alpn, expectedFingerprint, timeoutMs) {
         Ok(c) -> Ok(c),
