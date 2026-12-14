@@ -1,101 +1,311 @@
+// Pure non-blocking OpenSSL 3 TLS 1.2/1.3 state machine over `BIO_new_bio_pair`
+// plus non-blocking dual-stack (IPv4/IPv6) POSIX socket helpers for Sidra `net.tls`.
+//
+// Design invariants:
+// - Zero blocking syscalls (`poll()`, blocking `connect`/`accept`/`read`/`write`):
+//   every socket is `O_NONBLOCK | FD_CLOEXEC`; readiness waits run in pure Sidra
+//   via `sys.poll` (`TlsReactor`) or `sys.net` (for caller-supplied `TcpStream`),
+//   so M:N Fiber OS worker threads never block on network waits.
+//   (Note: `getaddrinfo` DNS resolution and PEM file loading remain synchronous.)
+// - Zero `_Thread_local` error buffers: setup calls write errors to a caller-supplied
+//   buffer, active sessions store errors in `sdr_tls_session_t->last_err`, and every
+//   fallible OpenSSL call clears the thread-local error queue before returning.
+// - Zero fixed global connection slot limits: sessions are heap-allocated.
+// - Exact outbound ciphertext staging (`tx_buf[tx_off..tx_len]`): bytes drained from
+//   `net_bio` are never discarded before the transport accepts them.
+
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#define SDR_TLS_BIO_BUF_SIZE 65536
+#define SDR_TLS_TX_BUF_SIZE  32768
+
+#define SDR_TLS_OK          1
+#define SDR_TLS_EOF         0
+#define SDR_TLS_ERR        -1
+#define SDR_TLS_WANT_READ  -2
+#define SDR_TLS_WANT_WRITE -3
+
 typedef struct {
-    int fd;
     SSL_CTX *ctx;
     SSL *ssl;
-} sdr_tls_conn_t;
+    BIO *net_bio;      // external end of BIO_new_bio_pair; internal end owned by ssl
+    int is_server;
+    int handshake_done;
+    int eof_in;        // 1 once BIO_shutdown_wr(net_bio) has been signaled
+    int fatal_seen;    // 1 once any fatal OpenSSL/BIO error occurred (guards against post-fatal SSL I/O)
+    uint8_t tx_buf[SDR_TLS_TX_BUF_SIZE];
+    int32_t tx_off;
+    int32_t tx_len;
+    char last_err[512];
+} sdr_tls_session_t;
 
-#define SDR_TLS_MAX_CONNS 1024
+typedef struct {
+    struct addrinfo *res;
+    struct addrinfo *cur;
+    int last_errno;
+} sdr_tls_connect_iter_t;
 
-static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
-static sdr_tls_conn_t *g_tls_slots[SDR_TLS_MAX_CONNS];
-static _Thread_local char g_tls_err[512];
+// ---- Singleton GC handle storage for Sidra `TlsReactor` ----
 
-static void sdr_tls_set_err(const char *msg)
+static pthread_mutex_t g_tls_reactor_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_tls_reactor_handle = 0;
+
+int64_t sdr_tls_reactor_get(void)
 {
-    if (msg == NULL) {
-        g_tls_err[0] = '\0';
+    pthread_mutex_lock(&g_tls_reactor_mu);
+    int64_t h = g_tls_reactor_handle;
+    pthread_mutex_unlock(&g_tls_reactor_mu);
+    return h;
+}
+
+int64_t sdr_tls_reactor_cas(int64_t new_handle)
+{
+    pthread_mutex_lock(&g_tls_reactor_mu);
+    if (g_tls_reactor_handle == 0) {
+        g_tls_reactor_handle = new_handle;
+    }
+    int64_t cur = g_tls_reactor_handle;
+    pthread_mutex_unlock(&g_tls_reactor_mu);
+    return cur;
+}
+
+// ---- Error & Host Helpers ----
+
+static void sdr_tls_copy_str(char *dst, int32_t cap, const char *src)
+{
+    if (dst == NULL || cap <= 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
         return;
     }
-    snprintf(g_tls_err, sizeof(g_tls_err), "%s", msg);
+    snprintf(dst, (size_t)cap, "%s", src);
 }
 
-static void sdr_tls_set_ssl_err(const char *prefix)
+static void sdr_tls_fmt_ssl_err(char *dst, int32_t cap, const char *prefix)
 {
     unsigned long code = ERR_get_error();
-    if (code != 0) {
-        char buf[256];
-        ERR_error_string_n(code, buf, sizeof(buf));
-        snprintf(g_tls_err, sizeof(g_tls_err), "%s: %s", prefix, buf);
-    } else {
-        snprintf(g_tls_err, sizeof(g_tls_err), "%s", prefix);
-    }
-}
-
-const char *sdr_tls_last_error(void)
-{
-    return g_tls_err;
-}
-
-static int64_t sdr_tls_alloc_slot(sdr_tls_conn_t *c)
-{
-    pthread_mutex_lock(&g_tls_mu);
-    for (int i = 1; i < SDR_TLS_MAX_CONNS; i++) {
-        if (g_tls_slots[i] == NULL) {
-            g_tls_slots[i] = c;
-            pthread_mutex_unlock(&g_tls_mu);
-            return (int64_t)i;
+    if (dst != NULL && cap > 0) {
+        if (code != 0) {
+            char buf[256];
+            ERR_error_string_n(code, buf, sizeof(buf));
+            snprintf(dst, (size_t)cap, "%s: %s", prefix, buf);
+        } else {
+            snprintf(dst, (size_t)cap, "%s", prefix);
         }
     }
-    pthread_mutex_unlock(&g_tls_mu);
+    ERR_clear_error();
+}
+
+// Strip optional `[...]` brackets from IPv6 literals like `[::1]`.
+static int sdr_tls_clean_host(const char *host, char *out, size_t cap)
+{
+    if (!host || !*host || cap < 2) return 0;
+    size_t len = strlen(host);
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        host += 1;
+        len -= 2;
+    }
+    if (len == 0 || len >= cap) return 0;
+    memcpy(out, host, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int sdr_tls_is_ip_literal(const char *host)
+{
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, host, &a4) == 1) return 1;
+    if (inet_pton(AF_INET6, host, &a6) == 1) return 1;
+    return 0;
+}
+
+static int sdr_tls_reject_password(char *buf, int size, int rwflag, void *arg)
+{
+    (void)buf;
+    (void)size;
+    (void)rwflag;
+    (void)arg;
+    return 0;
+}
+
+static int sdr_tls_create_nb_socket(int family, int socktype, int protocol)
+{
+    int type = socktype;
+#ifdef SOCK_NONBLOCK
+    type |= SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
+#endif
+    return socket(family, type, protocol);
+}
+
+static int sdr_tls_configure_nb_fd(int fd, int set_nodelay)
+{
+#ifndef SOCK_CLOEXEC
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return -1;
+#endif
+#ifndef SOCK_NONBLOCK
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+#endif
+    int one = 1;
+    if (set_nodelay) {
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    return 0;
+}
+
+// ---- Non-Blocking Dual-Stack POSIX Socket Primitives ----
+
+int32_t sdr_tls_sock_listen(const char *host, int32_t port, int32_t backlog, char *err_buf, int32_t err_cap)
+{
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    if (!host || port < 0 || port > 65535) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid listen host or port");
+        return -1;
+    }
+    char clean[256];
+    const char *bind_host = host;
+    if (host[0] == '\0') {
+        bind_host = "0.0.0.0";
+    } else if (sdr_tls_clean_host(host, clean, sizeof(clean))) {
+        bind_host = clean;
+    } else {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid listen host");
+        return -1;
+    }
+
+    char service[16];
+    snprintf(service, sizeof(service), "%d", port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+
+    struct addrinfo *ai = NULL;
+    int rc = getaddrinfo(bind_host, service, &hints, &ai);
+    if (rc != 0 || !ai) {
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "invalid bind address %s: %s", bind_host, gai_strerror(rc));
+        return -1;
+    }
+
+    int fd = sdr_tls_create_nb_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) {
+        int e = errno;
+        freeaddrinfo(ai);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "socket failed (errno=%d)", e);
+        return -1;
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (sdr_tls_configure_nb_fd(fd, 0) != 0) {
+        int e = errno;
+        close(fd);
+        freeaddrinfo(ai);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "fcntl failed (errno=%d)", e);
+        return -1;
+    }
+    int q = backlog > 0 ? backlog : 128;
+    if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || listen(fd, q) != 0) {
+        int e = errno;
+        close(fd);
+        freeaddrinfo(ai);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "bind/listen failed on %s:%d (errno=%d)", bind_host, port, e);
+        return -1;
+    }
+    freeaddrinfo(ai);
+    return (int32_t)fd;
+}
+
+int32_t sdr_tls_sock_local_port(int32_t fd)
+{
+    if (fd < 0) return -1;
+    struct sockaddr_storage addr;
+    socklen_t n = sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (getsockname(fd, (struct sockaddr *)&addr, &n) != 0) return -1;
+    if (addr.ss_family == AF_INET6) {
+        return (int32_t)ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
+    }
+    if (addr.ss_family == AF_INET) {
+        return (int32_t)ntohs(((struct sockaddr_in *)&addr)->sin_port);
+    }
     return -1;
 }
 
-static sdr_tls_conn_t *sdr_tls_get_slot(int64_t handle)
+int32_t sdr_tls_sock_try_accept(int32_t listen_fd)
 {
-    if (handle <= 0 || handle >= SDR_TLS_MAX_CONNS) return NULL;
-    pthread_mutex_lock(&g_tls_mu);
-    sdr_tls_conn_t *c = g_tls_slots[handle];
-    pthread_mutex_unlock(&g_tls_mu);
-    return c;
+    if (listen_fd < 0) return -1;
+    for (;;) {
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+        int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+        int fd = accept(listen_fd, NULL, NULL);
+#endif
+        if (fd >= 0) {
+            if (sdr_tls_configure_nb_fd(fd, 1) != 0) {
+                close(fd);
+                return -1;
+            }
+            return (int32_t)fd;
+        }
+        int e = errno;
+        if (e == EINTR) continue;
+        if (e == EAGAIN || e == EWOULDBLOCK) return -2;
+        return -1;
+    }
 }
 
-static sdr_tls_conn_t *sdr_tls_take_slot(int64_t handle)
+int64_t sdr_tls_sock_connect_iter_open(const char *host, int32_t port, char *err_buf, int32_t err_cap)
 {
-    if (handle <= 0 || handle >= SDR_TLS_MAX_CONNS) return NULL;
-    pthread_mutex_lock(&g_tls_mu);
-    sdr_tls_conn_t *c = g_tls_slots[handle];
-    g_tls_slots[handle] = NULL;
-    pthread_mutex_unlock(&g_tls_mu);
-    return c;
-}
-
-static int sdr_tls_tcp_dial(const char *host, int32_t port, int32_t timeout_ms)
-{
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    if (!host || !*host || port <= 0 || port > 65535) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid host or port");
+        return 0;
+    }
+    char clean[256];
+    if (!sdr_tls_clean_host(host, clean, sizeof(clean))) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid host");
+        return 0;
+    }
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
 
@@ -105,69 +315,216 @@ static int sdr_tls_tcp_dial(const char *host, int32_t port, int32_t timeout_ms)
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
-    int rc = getaddrinfo(host, port_str, &hints, &res);
-    if (rc != 0 || res == NULL) {
-        snprintf(g_tls_err, sizeof(g_tls_err), "DNS lookup failed for %s: %s", host, gai_strerror(rc));
-        return -1;
+    int rc = getaddrinfo(clean, port_str, &hints, &res);
+    if (rc != 0 || !res) {
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "DNS lookup failed for %s: %s", clean, gai_strerror(rc));
+        return 0;
     }
-
-    int fd = -1;
-    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-        if (fd < 0) continue;
-
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-        if (timeout_ms > 0) {
-            struct timeval tv;
-            tv.tv_sec = timeout_ms / 1000;
-            tv.tv_usec = (timeout_ms % 1000) * 1000;
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        }
-
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
-            break;
-        }
-        close(fd);
-        fd = -1;
+    sdr_tls_connect_iter_t *it = (sdr_tls_connect_iter_t *)calloc(1, sizeof(*it));
+    if (!it) {
+        freeaddrinfo(res);
+        sdr_tls_copy_str(err_buf, err_cap, "out of memory");
+        return 0;
     }
-    freeaddrinfo(res);
-    if (fd < 0) {
-        snprintf(g_tls_err, sizeof(g_tls_err), "TCP connect failed to %s:%d (errno=%d)", host, port, errno);
-    }
-    return fd;
+    it->res = res;
+    it->cur = res;
+    return (int64_t)(intptr_t)it;
 }
 
-int64_t sdr_tls_connect_ex(const char *host, int32_t port, int32_t verify, int32_t timeout_ms)
+int32_t sdr_tls_sock_connect_iter_next(int64_t iter_handle, int32_t *out_in_progress, char *err_buf, int32_t err_cap)
 {
-    if (host == NULL || host[0] == '\0' || port <= 0 || port > 65535) {
-        sdr_tls_set_err("invalid host or port");
-        return -1;
-    }
-    g_tls_err[0] = '\0';
+    if (out_in_progress) *out_in_progress = 0;
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    sdr_tls_connect_iter_t *it = (sdr_tls_connect_iter_t *)(intptr_t)iter_handle;
+    if (!it) return -1;
 
-    int fd = sdr_tls_tcp_dial(host, port, timeout_ms);
-    if (fd < 0) return -1;
+    while (it->cur != NULL) {
+        struct addrinfo *p = it->cur;
+        it->cur = p->ai_next;
 
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (ctx == NULL) {
-        sdr_tls_set_ssl_err("SSL_CTX_new failed");
+        int fd = sdr_tls_create_nb_socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) {
+            it->last_errno = errno;
+            continue;
+        }
+        if (sdr_tls_configure_nb_fd(fd, 1) != 0) {
+            it->last_errno = errno;
+            close(fd);
+            continue;
+        }
+        int rc = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (rc == 0) {
+            if (out_in_progress) *out_in_progress = 0;
+            return (int32_t)fd;
+        }
+        int e = errno;
+        if (e == EINPROGRESS || e == EALREADY || e == EWOULDBLOCK) {
+            if (out_in_progress) *out_in_progress = 1;
+            return (int32_t)fd;
+        }
+        it->last_errno = e;
         close(fd);
-        return -1;
     }
 
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    if (it->last_errno != 0) {
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "TCP connect failed (errno=%d)", it->last_errno);
+    } else {
+        sdr_tls_copy_str(err_buf, err_cap, "TCP connect failed");
+    }
+    return -1;
+}
 
+void sdr_tls_sock_connect_iter_close(int64_t iter_handle)
+{
+    sdr_tls_connect_iter_t *it = (sdr_tls_connect_iter_t *)(intptr_t)iter_handle;
+    if (!it) return;
+    if (it->res) freeaddrinfo(it->res);
+    free(it);
+}
+
+int32_t sdr_tls_sock_take_error(int32_t fd)
+{
+    if (fd < 0) return EINVAL;
+    int so_err = 0;
+    socklen_t len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) {
+        int e = errno;
+        return e != 0 ? (int32_t)e : EIO;
+    }
+    return (int32_t)so_err;
+}
+
+int32_t sdr_tls_sock_try_read(int32_t fd, void *buf, int32_t cap)
+{
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    for (;;) {
+        ssize_t n = recv(fd, buf, (size_t)cap, 0);
+        if (n >= 0) return (int32_t)n;
+        int e = errno;
+        if (e == EINTR) continue;
+        if (e == EAGAIN || e == EWOULDBLOCK) return -2;
+        return -1;
+    }
+}
+
+int32_t sdr_tls_sock_try_write(int32_t fd, const void *buf, int32_t len)
+{
+    if (fd < 0 || (!buf && len > 0) || len < 0) return -1;
+    if (len == 0) return 0;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    for (;;) {
+        ssize_t n = send(fd, buf, (size_t)len, flags);
+        if (n > 0) return (int32_t)n;
+        if (n == 0) return -1;
+        int e = errno;
+        if (e == EINTR) continue;
+        if (e == EAGAIN || e == EWOULDBLOCK) return -2;
+        return -1;
+    }
+}
+
+void sdr_tls_sock_shutdown(int32_t fd)
+{
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
+    }
+}
+
+void sdr_tls_sock_close(int32_t fd)
+{
+    if (fd >= 0) {
+        (void)close(fd);
+    }
+}
+
+// ---- Non-Blocking OpenSSL BIO_pair State Machine ----
+
+static int sdr_tls_attach_bio_pair(SSL *ssl, BIO **out_net_bio, char *err_buf, int32_t err_cap)
+{
+    BIO *int_bio = NULL;
+    BIO *ext_bio = NULL;
+    if (BIO_new_bio_pair(&int_bio, SDR_TLS_BIO_BUF_SIZE, &ext_bio, SDR_TLS_BIO_BUF_SIZE) != 1) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "BIO_new_bio_pair failed");
+        return 0;
+    }
+    SSL_set_bio(ssl, int_bio, int_bio);
+    SSL_set_mode(ssl,
+        SSL_MODE_ENABLE_PARTIAL_WRITE |
+        SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+        SSL_MODE_AUTO_RETRY);
+    *out_net_bio = ext_bio;
+    return 1;
+}
+
+int64_t sdr_tls_server_ctx_new(const char *chain, const char *key, char *err_buf, int32_t err_cap)
+{
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    if (!chain || !*chain || !key || !*key) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid TLS certificate chain or key path");
+        return 0;
+    }
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_new failed");
+        return 0;
+    }
+    SSL_CTX_set_default_passwd_cb(ctx, sdr_tls_reject_password);
+    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) ||
+        !SSL_CTX_set_max_early_data(ctx, 0) ||
+        SSL_CTX_use_certificate_chain_file(ctx, chain) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(ctx) != 1) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "TLS server context setup failed");
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    ERR_clear_error();
+    return (int64_t)(intptr_t)ctx;
+}
+
+int32_t sdr_tls_ctx_up_ref(int64_t ctx_handle)
+{
+    SSL_CTX *ctx = (SSL_CTX *)(intptr_t)ctx_handle;
+    if (!ctx) return 0;
+    return SSL_CTX_up_ref(ctx) == 1 ? 1 : 0;
+}
+
+void sdr_tls_ctx_free(int64_t ctx_handle)
+{
+    SSL_CTX *ctx = (SSL_CTX *)(intptr_t)ctx_handle;
+    if (ctx) {
+        SSL_CTX_free(ctx);
+    }
+}
+
+int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_buf, int32_t err_cap)
+{
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    char clean[256];
+    if (!sdr_tls_clean_host(host, clean, sizeof(clean))) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid TLS host");
+        return 0;
+    }
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_new failed");
+        return 0;
+    }
+    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_min_proto_version failed");
+        SSL_CTX_free(ctx);
+        return 0;
+    }
     if (verify != 0) {
         if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            sdr_tls_set_ssl_err("SSL_CTX_set_default_verify_paths failed");
+            sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths failed");
             SSL_CTX_free(ctx);
-            close(fd);
-            return -1;
+            return 0;
         }
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
@@ -175,287 +532,370 @@ int64_t sdr_tls_connect_ex(const char *host, int32_t port, int32_t verify, int32
     }
 
     SSL *ssl = SSL_new(ctx);
-    if (ssl == NULL) {
-        sdr_tls_set_ssl_err("SSL_new failed");
-        SSL_CTX_free(ctx);
-        close(fd);
-        return -1;
-    }
-
-    SSL_set_tlsext_host_name(ssl, host);
-    if (verify != 0) {
-        SSL_set1_host(ssl, host);
-    }
-    SSL_set_fd(ssl, fd);
-
-    if (SSL_connect(ssl) != 1) {
-        sdr_tls_set_ssl_err("TLS handshake failed");
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        close(fd);
-        return -1;
-    }
-
-    sdr_tls_conn_t *c = (sdr_tls_conn_t *)malloc(sizeof(sdr_tls_conn_t));
-    if (c == NULL) {
-        sdr_tls_set_err("out of memory");
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        close(fd);
-        return -1;
-    }
-    c->fd = fd;
-    c->ctx = ctx;
-    c->ssl = ssl;
-
-    int64_t handle = sdr_tls_alloc_slot(c);
-    if (handle < 0) {
-        sdr_tls_set_err("too many open TLS connections");
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        close(fd);
-        free(c);
-        return -1;
-    }
-    return handle;
-}
-
-int32_t sdr_tls_poll_read(int64_t handle, int32_t timeout_ms)
-{
-    sdr_tls_conn_t *c = sdr_tls_get_slot(handle);
-    if (c == NULL || timeout_ms < 0) return -1;
-    if (SSL_pending(c->ssl) > 0) return 1;
-    struct pollfd fd = { .fd = c->fd, .events = POLLIN };
-    int n = poll(&fd, 1, timeout_ms);
-    return n < 0 && errno == EINTR ? 0 : n;
-}
-
-int32_t sdr_tls_read(int64_t handle, void *buf, int32_t cap)
-{
-    sdr_tls_conn_t *c = sdr_tls_get_slot(handle);
-    if (c == NULL || buf == NULL || cap <= 0) {
-        sdr_tls_set_err("invalid TLS handle or buffer");
-        return -1;
-    }
-    for (;;) {
-        int n = SSL_read(c->ssl, buf, cap);
-        if (n > 0) return n;
-        int err = SSL_get_error(c->ssl, n);
-        if (err == SSL_ERROR_ZERO_RETURN) return 0;
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                sdr_tls_set_err("TLS I/O timeout");
-                return -1;
-            }
-            continue;
-        }
-        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-        if (err == SSL_ERROR_SYSCALL && n == 0) return 0;
-        sdr_tls_set_ssl_err("TLS read failed");
-        return -1;
-    }
-}
-
-int32_t sdr_tls_peek(int64_t handle, void *buf, int32_t cap)
-{
-    sdr_tls_conn_t *c = sdr_tls_get_slot(handle);
-    if (c == NULL || buf == NULL || cap <= 0) {
-        sdr_tls_set_err("invalid TLS handle or buffer");
-        return -1;
-    }
-    for (;;) {
-        int n = SSL_peek(c->ssl, buf, cap);
-        if (n > 0) return n;
-        int err = SSL_get_error(c->ssl, n);
-        if (err == SSL_ERROR_ZERO_RETURN) return 0;
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                sdr_tls_set_err("TLS I/O timeout");
-                return -1;
-            }
-            continue;
-        }
-        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-        if (err == SSL_ERROR_SYSCALL && n == 0) return 0;
-        sdr_tls_set_ssl_err("TLS peek failed");
-        return -1;
-    }
-}
-
-int32_t sdr_tls_write(int64_t handle, const void *buf, int32_t len)
-{
-    sdr_tls_conn_t *c = sdr_tls_get_slot(handle);
-    if (c == NULL || (buf == NULL && len > 0) || len < 0) {
-        sdr_tls_set_err("invalid TLS handle or buffer");
-        return -1;
-    }
-    int32_t total = 0;
-    const uint8_t *p = (const uint8_t *)buf;
-    while (total < len) {
-        int n = SSL_write(c->ssl, p + total, len - total);
-        if (n > 0) {
-            total += n;
-            continue;
-        }
-        int err = SSL_get_error(c->ssl, n);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                sdr_tls_set_err("TLS I/O timeout");
-                return -1;
-            }
-            continue;
-        }
-        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
-        sdr_tls_set_ssl_err("TLS write failed");
-        return -1;
-    }
-    return total;
-}
-
-int32_t sdr_tls_write_str(int64_t handle, const char *s, int32_t len)
-{
-    return sdr_tls_write(handle, (const void *)s, len);
-}
-
-int32_t sdr_tls_close(int64_t handle)
-{
-    sdr_tls_conn_t *c = sdr_tls_take_slot(handle);
-    if (c == NULL) return 0;
-    SSL_shutdown(c->ssl);
-    SSL_free(c->ssl);
-    SSL_CTX_free(c->ctx);
-    close(c->fd);
-    free(c);
-    return 0;
-}
-
-#include <fcntl.h>
-
-typedef struct {
-    int fd;
-    SSL_CTX *ctx;
-} sdr_tls_listener_t;
-
-// Listener handles are owned by a Sidra MVar. Accept only transfers a socket
-// and an independent SSL_CTX reference. Handshakes run outside the listener lock.
-static int reject_password(char *buf, int size, int rwflag, void *arg)
-{
-    (void)buf; (void)size; (void)rwflag; (void)arg;
-    return 0;
-}
-
-int64_t sdr_tls_listen(const char *host, int32_t port, const char *chain, const char *key)
-{
-    if (!host || !*host || !chain || !key || port < 0 || port > 65535) return 0;
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    if (!ctx) return 0;
-    SSL_CTX_set_default_passwd_cb(ctx, reject_password);
-    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) ||
-        !SSL_CTX_set_max_early_data(ctx, 0) ||
-        SSL_CTX_use_certificate_chain_file(ctx, chain) != 1 ||
-        SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1 ||
-        SSL_CTX_check_private_key(ctx) != 1) {
+    if (!ssl) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_new failed");
         SSL_CTX_free(ctx);
         return 0;
     }
-    struct addrinfo hints = {0}, *ai = NULL;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    char service[16];
-    snprintf(service, sizeof(service), "%d", port);
-    if (getaddrinfo(host, service, &hints, &ai) != 0 || !ai) {
-        SSL_CTX_free(ctx);
-        return 0;
-    }
-    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    int one = 1;
-    int ok = fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 &&
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
-        bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 64) == 0 &&
-        fcntl(fd, F_SETFL, O_NONBLOCK) == 0;
-    freeaddrinfo(ai);
-    sdr_tls_listener_t *l = ok ? malloc(sizeof(*l)) : NULL;
-    if (!l) {
-        if (fd >= 0) close(fd);
-        SSL_CTX_free(ctx);
-        return 0;
-    }
-    l->ctx = ctx;
-    l->fd = fd;
-    return (intptr_t)l;
-}
-
-void sdr_tls_listener_close(int64_t handle)
-{
-    sdr_tls_listener_t *l = (void *)(intptr_t)handle;
-    if (l) {
-        SSL_CTX_free(l->ctx);
-        close(l->fd);
-        free(l);
-    }
-}
-
-int32_t sdr_tls_listener_port(int64_t handle)
-{
-    sdr_tls_listener_t *l = (void *)(intptr_t)handle;
-    struct sockaddr_storage addr;
-    socklen_t n = sizeof(addr);
-    if (!l || getsockname(l->fd, (struct sockaddr *)&addr, &n)) return -1;
-    return addr.ss_family == AF_INET6
-        ? ntohs(((struct sockaddr_in6 *)&addr)->sin6_port)
-        : ntohs(((struct sockaddr_in *)&addr)->sin_port);
-}
-
-int64_t sdr_tls_accept(int64_t handle, int32_t ms)
-{
-    sdr_tls_listener_t *l = (void *)(intptr_t)handle;
-    if (!l || ms < 0) return -1;
-    struct pollfd p = { .fd = l->fd, .events = POLLIN };
-    int n = poll(&p, 1, ms);
-    if (n <= 0) return n < 0 && errno == EINTR ? 0 : n;
-    int fd = accept(l->fd, NULL, NULL);
-    if (fd < 0) return errno == EAGAIN || errno == EINTR ? 0 : -1;
-    sdr_tls_listener_t *peer = malloc(sizeof(*peer));
-    if (!peer || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || SSL_CTX_up_ref(l->ctx) != 1) {
-        free(peer);
-        close(fd);
-        return -1;
-    }
-    peer->fd = fd;
-    peer->ctx = l->ctx;
-    return (intptr_t)peer;
-}
-
-int64_t sdr_tls_handshake(int64_t handle, int32_t ms)
-{
-    sdr_tls_listener_t *peer = (void *)(intptr_t)handle;
-    if (!peer) return -1;
-    int fd = peer->fd, one = 1;
-    struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    sdr_tls_conn_t *c = calloc(1, sizeof(*c));
-    if (c && ms > 0 && fcntl(fd, F_SETFL, 0) == 0 &&
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0) {
-        c->fd = fd;
-        c->ctx = peer->ctx;
-        c->ssl = SSL_new(c->ctx);
-        if (c->ssl && SSL_set_fd(c->ssl, fd) && SSL_accept(c->ssl) == 1) {
-            int64_t slot = sdr_tls_alloc_slot(c);
-            if (slot > 0) {
-                free(peer);
-                return slot;
+    if (sdr_tls_is_ip_literal(clean)) {
+        if (verify != 0) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+            if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, clean) != 1) {
+                sdr_tls_fmt_ssl_err(err_buf, err_cap, "X509_VERIFY_PARAM_set1_ip_asc failed");
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return 0;
             }
         }
-        SSL_free(c->ssl);
+    } else {
+        if (SSL_set_tlsext_host_name(ssl, clean) != 1) {
+            sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_set_tlsext_host_name failed");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            return 0;
+        }
+        if (verify != 0) {
+            if (SSL_set1_host(ssl, clean) != 1) {
+                sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_set1_host failed");
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return 0;
+            }
+        }
     }
-    free(c);
-    sdr_tls_listener_close(handle);
-    return -1;
+
+    BIO *net_bio = NULL;
+    if (!sdr_tls_attach_bio_pair(ssl, &net_bio, err_buf, err_cap)) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    SSL_set_connect_state(ssl);
+
+    sdr_tls_session_t *s = (sdr_tls_session_t *)calloc(1, sizeof(sdr_tls_session_t));
+    if (!s) {
+        sdr_tls_copy_str(err_buf, err_cap, "out of memory");
+        BIO_free(net_bio);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    s->ctx = ctx;
+    s->ssl = ssl;
+    s->net_bio = net_bio;
+    s->is_server = 0;
+    ERR_clear_error();
+    return (int64_t)(intptr_t)s;
+}
+
+// Consumes one `SSL_CTX` reference owned by the caller (frees it on failure too).
+int64_t sdr_tls_server_session_new(int64_t ctx_handle, char *err_buf, int32_t err_cap)
+{
+    sdr_tls_copy_str(err_buf, err_cap, "");
+    SSL_CTX *ctx = (SSL_CTX *)(intptr_t)ctx_handle;
+    if (!ctx) {
+        sdr_tls_copy_str(err_buf, err_cap, "invalid TLS server context");
+        return 0;
+    }
+    ERR_clear_error();
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_new failed");
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+
+    BIO *net_bio = NULL;
+    if (!sdr_tls_attach_bio_pair(ssl, &net_bio, err_buf, err_cap)) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    SSL_set_accept_state(ssl);
+
+    sdr_tls_session_t *s = (sdr_tls_session_t *)calloc(1, sizeof(sdr_tls_session_t));
+    if (!s) {
+        sdr_tls_copy_str(err_buf, err_cap, "out of memory");
+        BIO_free(net_bio);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    s->ctx = ctx;
+    s->ssl = ssl;
+    s->net_bio = net_bio;
+    s->is_server = 1;
+    ERR_clear_error();
+    return (int64_t)(intptr_t)s;
+}
+
+void sdr_tls_session_free(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s) return;
+    if (s->ssl) SSL_free(s->ssl);
+    if (s->net_bio) BIO_free(s->net_bio);
+    if (s->ctx) SSL_CTX_free(s->ctx);
+    free(s);
+}
+
+void sdr_tls_bio_eof_in(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->net_bio) return;
+    if (!s->eof_in) {
+        s->eof_in = 1;
+        (void)BIO_shutdown_wr(s->net_bio);
+    }
+}
+
+int32_t sdr_tls_handshake_step(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl || s->fatal_seen) return SDR_TLS_ERR;
+    s->last_err[0] = '\0';
+    ERR_clear_error();
+    int rc = SSL_do_handshake(s->ssl);
+    if (rc == 1) {
+        s->handshake_done = 1;
+        ERR_clear_error();
+        return SDR_TLS_OK;
+    }
+    int err = SSL_get_error(s->ssl, rc);
+    if (err == SSL_ERROR_WANT_READ) {
+        if (s->eof_in) {
+            s->fatal_seen = 1;
+            sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS handshake");
+            ERR_clear_error();
+            return SDR_TLS_ERR;
+        }
+        ERR_clear_error();
+        return SDR_TLS_WANT_READ;
+    }
+    if (err == SSL_ERROR_WANT_WRITE) {
+        ERR_clear_error();
+        return SDR_TLS_WANT_WRITE;
+    }
+    s->fatal_seen = 1;
+    if (s->eof_in && ERR_peek_error() == 0) {
+        sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS handshake");
+        ERR_clear_error();
+    } else {
+        sdr_tls_fmt_ssl_err(s->last_err, (int32_t)sizeof(s->last_err), "TLS handshake failed");
+    }
+    return SDR_TLS_ERR;
+}
+
+static int32_t sdr_tls_classify_read_err(sdr_tls_session_t *s, int n, const char *prefix)
+{
+    int err = SSL_get_error(s->ssl, n);
+    if (err == SSL_ERROR_ZERO_RETURN) {
+        ERR_clear_error();
+        return SDR_TLS_EOF;
+    }
+    if (err == SSL_ERROR_WANT_READ) {
+        if (s->eof_in) {
+            if ((SSL_get_shutdown(s->ssl) & SSL_RECEIVED_SHUTDOWN) != 0) {
+                ERR_clear_error();
+                return SDR_TLS_EOF;
+            }
+            s->fatal_seen = 1;
+            sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF on TLS stream (missing close_notify)");
+            ERR_clear_error();
+            return SDR_TLS_ERR;
+        }
+        ERR_clear_error();
+        return SDR_TLS_WANT_READ;
+    }
+    if (err == SSL_ERROR_WANT_WRITE) {
+        ERR_clear_error();
+        return SDR_TLS_WANT_WRITE;
+    }
+    if (s->eof_in && ERR_peek_error() == 0) {
+        if ((SSL_get_shutdown(s->ssl) & SSL_RECEIVED_SHUTDOWN) != 0) {
+            ERR_clear_error();
+            return SDR_TLS_EOF;
+        }
+        s->fatal_seen = 1;
+        sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF on TLS stream (missing close_notify)");
+        ERR_clear_error();
+        return SDR_TLS_ERR;
+    }
+    s->fatal_seen = 1;
+    sdr_tls_fmt_ssl_err(s->last_err, (int32_t)sizeof(s->last_err), prefix);
+    return SDR_TLS_ERR;
+}
+
+int32_t sdr_tls_read_step(int64_t sess_handle, void *buf, int32_t cap)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl || s->fatal_seen || !buf || cap <= 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+        return SDR_TLS_ERR;
+    }
+    s->last_err[0] = '\0';
+    ERR_clear_error();
+    int n = SSL_read(s->ssl, buf, cap);
+    if (n > 0) {
+        ERR_clear_error();
+        return (int32_t)n;
+    }
+    return sdr_tls_classify_read_err(s, n, "TLS read failed");
+}
+
+int32_t sdr_tls_peek_step(int64_t sess_handle, void *buf, int32_t cap)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl || s->fatal_seen || !buf || cap <= 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+        return SDR_TLS_ERR;
+    }
+    s->last_err[0] = '\0';
+    ERR_clear_error();
+    int n = SSL_peek(s->ssl, buf, cap);
+    if (n > 0) {
+        ERR_clear_error();
+        return (int32_t)n;
+    }
+    return sdr_tls_classify_read_err(s, n, "TLS peek failed");
+}
+
+int32_t sdr_tls_write_step(int64_t sess_handle, const void *buf, int32_t len)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl || s->fatal_seen || (buf == NULL && len > 0) || len < 0) {
+        if (s && !s->fatal_seen) sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "invalid TLS handle or buffer");
+        return SDR_TLS_ERR;
+    }
+    if (len == 0) return 0;
+    s->last_err[0] = '\0';
+    ERR_clear_error();
+    int n = SSL_write(s->ssl, buf, len);
+    if (n > 0) {
+        ERR_clear_error();
+        return (int32_t)n;
+    }
+    int err = SSL_get_error(s->ssl, n);
+    if (err == SSL_ERROR_WANT_WRITE) {
+        ERR_clear_error();
+        return SDR_TLS_WANT_WRITE;
+    }
+    if (err == SSL_ERROR_WANT_READ) {
+        if (s->eof_in) {
+            s->fatal_seen = 1;
+            sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "unexpected EOF during TLS write");
+            ERR_clear_error();
+            return SDR_TLS_ERR;
+        }
+        ERR_clear_error();
+        return SDR_TLS_WANT_READ;
+    }
+    s->fatal_seen = 1;
+    sdr_tls_fmt_ssl_err(s->last_err, (int32_t)sizeof(s->last_err), "TLS write failed");
+    return SDR_TLS_ERR;
+}
+
+int32_t sdr_tls_write_str_step(int64_t sess_handle, const char *str, int64_t off, int32_t len)
+{
+    if (!str || off < 0 || len < 0) return SDR_TLS_ERR;
+    return sdr_tls_write_step(sess_handle, (const void *)(str + off), len);
+}
+
+int32_t sdr_tls_shutdown_step(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl) return 0;
+    ERR_clear_error();
+    int rc = SSL_shutdown(s->ssl);
+    ERR_clear_error();
+    return (int32_t)rc;
+}
+
+int32_t sdr_tls_ssl_pending(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->ssl) return 0;
+    int n = SSL_pending(s->ssl);
+    return n > 0 ? (int32_t)n : 0;
+}
+
+int32_t sdr_tls_tx_has_pending(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->net_bio) return 0;
+    if (s->tx_len > s->tx_off) return 1;
+    return BIO_ctrl_pending(s->net_bio) > 0 ? 1 : 0;
+}
+
+// Stage outbound ciphertext into `s->tx_buf` and copy up to `cap` bytes into `dst`
+// WITHOUT discarding them until `sdr_tls_tx_consume` advances `tx_off`.
+// Returns >0 bytes copied, 0 if empty, or -1 if BIO_read failed while pending > 0.
+int32_t sdr_tls_tx_peek(int64_t sess_handle, void *dst, int32_t cap)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->net_bio || !dst || cap <= 0) return -1;
+    if (s->tx_off >= s->tx_len) {
+        s->tx_off = 0;
+        s->tx_len = 0;
+        size_t pending = BIO_ctrl_pending(s->net_bio);
+        if (pending == 0) return 0;
+        int to_read = pending < (size_t)SDR_TLS_TX_BUF_SIZE ? (int)pending : SDR_TLS_TX_BUF_SIZE;
+        int n = BIO_read(s->net_bio, s->tx_buf, to_read);
+        if (n <= 0) {
+            sdr_tls_copy_str(s->last_err, (int32_t)sizeof(s->last_err), "TLS BIO drain returned zero while pending > 0");
+            return -1;
+        }
+        s->tx_len = (int32_t)n;
+        s->tx_off = 0;
+    }
+    int32_t avail = s->tx_len - s->tx_off;
+    int32_t take = avail < cap ? avail : cap;
+    memcpy(dst, s->tx_buf + s->tx_off, (size_t)take);
+    return take;
+}
+
+void sdr_tls_tx_consume(int64_t sess_handle, int32_t count)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || count <= 0) return;
+    int32_t avail = s->tx_len - s->tx_off;
+    if (count >= avail) {
+        s->tx_off = 0;
+        s->tx_len = 0;
+    } else {
+        s->tx_off += count;
+    }
+}
+
+int32_t sdr_tls_bio_write_space(int64_t sess_handle)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->net_bio) return 0;
+    size_t n = BIO_ctrl_get_write_guarantee(s->net_bio);
+    return n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)n;
+}
+
+int32_t sdr_tls_bio_feed_in(int64_t sess_handle, const void *buf, int32_t len)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!s || !s->net_bio || (buf == NULL && len > 0) || len < 0) return -1;
+    if (len == 0) return 0;
+    int n = BIO_write(s->net_bio, buf, len);
+    return n < 0 ? -1 : (int32_t)n;
+}
+
+int32_t sdr_tls_session_error(int64_t sess_handle, char *dst, int32_t cap)
+{
+    sdr_tls_session_t *s = (sdr_tls_session_t *)(intptr_t)sess_handle;
+    if (!dst || cap <= 0) return 0;
+    if (!s || s->last_err[0] == '\0') {
+        dst[0] = '\0';
+        return 0;
+    }
+    int n = snprintf(dst, (size_t)cap, "%s", s->last_err);
+    if (n < 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    return n >= cap ? (cap - 1) : (int32_t)n;
 }
