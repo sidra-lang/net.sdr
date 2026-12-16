@@ -396,10 +396,10 @@ pub def webrtcAcceptOfferWithClose(
     srv: WebRtcServer,
     offerSdp: String,
     cfg: WebRtcConfig,
-    onOpen: (DataChannel) -> Void,
-    onMessage: (DataChannel, String) -> Void,
-    onChannelClose: (DataChannel) -> Void,
-    onPeerClose: (String) -> Void,
+    onOpen: (DataChannel) ->[Send] Void,
+    onMessage: (DataChannel, String) ->[Send] Void,
+    onChannelClose: (DataChannel) ->[Send] Void,
+    onPeerClose: (String) ->[Send] Void,
 ): Result WebRtcAnswer String =
     acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, false, false)
 
@@ -408,10 +408,10 @@ pub def webrtcAcceptDirectOffer(
     srv: WebRtcServer,
     offerSdp: String,
     cfg: WebRtcConfig,
-    onOpen: (DataChannel) -> Void,
-    onMessage: (DataChannel, String) -> Void,
-    onChannelClose: (DataChannel) -> Void,
-    onPeerClose: (String) -> Void,
+    onOpen: (DataChannel) ->[Send] Void,
+    onMessage: (DataChannel, String) ->[Send] Void,
+    onChannelClose: (DataChannel) ->[Send] Void,
+    onPeerClose: (String) ->[Send] Void,
 ): Result WebRtcAnswer String =
     acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true, true)
 
@@ -422,10 +422,10 @@ pub def webrtcAcceptDirectOfferWithIpv6(
     offerSdp: String,
     cfg: WebRtcConfig,
     ipv6: Bool,
-    onOpen: (DataChannel) -> Void,
-    onMessage: (DataChannel, String) -> Void,
-    onChannelClose: (DataChannel) -> Void,
-    onPeerClose: (String) -> Void,
+    onOpen: (DataChannel) ->[Send] Void,
+    onMessage: (DataChannel, String) ->[Send] Void,
+    onChannelClose: (DataChannel) ->[Send] Void,
+    onPeerClose: (String) ->[Send] Void,
 ): Result WebRtcAnswer String =
     acceptOffer(srv, offerSdp, cfg, onOpen, onMessage, onChannelClose, onPeerClose, true, ipv6)
 
@@ -433,10 +433,10 @@ def acceptOffer(
     srv: WebRtcServer,
     offerSdp: String,
     cfg: WebRtcConfig,
-    onOpen: (DataChannel) -> Void,
-    onMessage: (DataChannel, String) -> Void,
-    onChannelClose: (DataChannel) -> Void,
-    onPeerClose: (String) -> Void,
+    onOpen: (DataChannel) ->[Send] Void,
+    onMessage: (DataChannel, String) ->[Send] Void,
+    onChannelClose: (DataChannel) ->[Send] Void,
+    onPeerClose: (String) ->[Send] Void,
     direct: Bool,
     ipv6: Bool,
 ): Result WebRtcAnswer String = {
@@ -1124,8 +1124,8 @@ pub def webrtcAcceptOffer(
     srv: WebRtcServer,
     offerSdp: String,
     cfg: WebRtcConfig,
-    onOpen: (DataChannel) -> Void,
-    onMessage: (DataChannel, String) -> Void,
-    onClose: (String) -> Void,
+    onOpen: (DataChannel) ->[Send] Void,
+    onMessage: (DataChannel, String) ->[Send] Void,
+    onClose: (String) ->[Send] Void,
 ): Result WebRtcAnswer String =
     webrtcAcceptOfferWithClose(srv, offerSdp, cfg, onOpen, onMessage, (_dc: DataChannel) -> (), onClose)
