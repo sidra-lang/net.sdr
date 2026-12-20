@@ -368,7 +368,7 @@ pub verified def parseHeadersList(lines: List String): List HttpHeader = {
     cellGet(out)
 }
 
-def readHttpHeaderBlock(stream): forall s. (ByteStream s) => s -> Result String String = {
+def (ByteStream s) => readHttpHeaderBlock(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 4096;
     let chunk = ptrAllocBytes(chunkCap);
@@ -415,7 +415,7 @@ def readHttpHeaderBlock(stream): forall s. (ByteStream s) => s -> Result String 
     else Ok(bufToString(out))
 }
 
-def readExactToString(stream, len): forall s. (ByteStream s) => (s, Int) -> Result String String =
+def (ByteStream s) => readExactToString(stream: s, len: Int): Result String String =
     if (len <= 0) Ok("")
     else {
         let buf = ptrAllocBytes(len);
@@ -423,7 +423,7 @@ def readExactToString(stream, len): forall s. (ByteStream s) => (s, Int) -> Resu
         Ok(ptrSliceToString(buf, len))
     }
 
-def readUntilEof(stream): forall s. (ByteStream s) => s -> Result String String = {
+def (ByteStream s) => readUntilEof(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 16384;
     let chunk = ptrAllocBytes(chunkCap);
@@ -660,7 +660,7 @@ pub verified def buildHttpRequest(
     bufToString(req)
 }
 
-pub def httpRequestOn(stream, method, host, port, defaultPort, path, headers, body): forall s. (ByteStream s) => (s, String, String, Int, Int, String, List HttpHeader, String) -> Result HttpResponse String = {
+pub def (ByteStream s) => httpRequestOn(stream: s, method: String, host: String, port: Int, defaultPort: Int, path: String, headers: List HttpHeader, body: String): Result HttpResponse String = {
     let reqPayload = buildHttpRequest(method, host, port, defaultPort, path, headers, body);
 
     match streamWrite(stream, reqPayload) {
