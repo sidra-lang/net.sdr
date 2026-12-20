@@ -18,11 +18,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang, Build Tools & Z3 (Linux)
+      - name: Install Clang & Build Tools (Linux)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils pkg-config ca-certificates z3 perl make
+          sudo apt-get install -y clang xz-utils pkg-config ca-certificates perl make unzip
+
+      - name: Cache Z3 5.3.3 binary (Linux)
+        id: cache-z3
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/z3-5.3.3
+          key: z3-5.3.3-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Download Z3 5.3.3 binary (on cache miss)
+        if: steps.cache-z3.outputs.cache-hit != 'true'
+        run: |
+          Z3_VER="5.3.3"
+          Z3_DIR="z3-${Z3_VER}-x64-glibc-2.39"
+          TMP_Z3="$(mktemp -d)"
+          curl -fsSL --retry 3 \
+            "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VER}/${Z3_DIR}.zip" \
+            -o "$TMP_Z3/z3.zip"
+          unzip -q "$TMP_Z3/z3.zip" -d "$TMP_Z3"
+          mkdir -p "$HOME/.local/z3-${Z3_VER}/bin"
+          install -m 0755 "$TMP_Z3/${Z3_DIR}/bin/z3" "$HOME/.local/z3-${Z3_VER}/bin/z3"
+          rm -rf "$TMP_Z3"
+
+      - name: Configure Z3 PATH (Linux)
+        run: |
+          echo "$HOME/.local/z3-5.3.3/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/z3-5.3.3/bin/z3" --version
 
       - name: Cache OpenSSL 3.6.2 (with QUIC server/client support)
         id: cache-openssl
