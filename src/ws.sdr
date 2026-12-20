@@ -260,7 +260,7 @@ verified def asciiLower(s: String): String = {
     bufToString(out)
 }
 
-def readHttpHeaders(stream): forall s. (ByteStream s) => s -> Result String String = {
+def (ByteStream s) => readHttpHeaders(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 4096;
     let chunk = ptrAllocBytes(chunkCap);
@@ -365,7 +365,7 @@ pub verified def wsBuildUpgradeRequest(host: String, path: String, clientKey: St
     extraHeaderLines + "\r\n"
 }
 
-pub def wsAccept(stream): forall s. (ByteStream s) => s -> Result (WsConn s) String = {
+pub def (ByteStream s) => wsAccept(stream: s): Result (WsConn s) String = {
     let raw = readHttpHeaders(stream)?;
     let lines = strSplitChar(raw, '\n');
     match findHeaderValue(lines, "sec-websocket-key") {
@@ -379,7 +379,7 @@ pub def wsAccept(stream): forall s. (ByteStream s) => s -> Result (WsConn s) Str
     }
 }
 
-pub def wsUpgradeClient(stream, host, path, extraHeaderLines): forall s. (ByteStream s) => (s, String, String, String) -> Result (WsConn s) String = {
+pub def (ByteStream s) => wsUpgradeClient(stream: s, host: String, path: String, extraHeaderLines: String): Result (WsConn s) String = {
     wsUpgradeWithKey(stream, host, path, extraHeaderLines, "dGhlIHNhbXBsZSBub25jZQ==")
 }
 
@@ -411,7 +411,7 @@ pub def wsConnect(host: String, port: Int, path: String): Result (WsConn TcpStre
     wsUpgradeClient(stream, host, path, "")
 }
 
-pub def wsClose(conn): forall s. (ByteStream s) => WsConn s -> Void = match conn {
+pub def (ByteStream s) => wsClose(conn: WsConn s): Void = match conn {
     WsConn(stream) -> streamClose(stream),
 }
 
@@ -540,7 +540,7 @@ pub verified def wsUnmaskBytes(buf: MutArray Int, len: Int, m0: Int, m1: Int, m2
     }
 }
 
-pub def wsRecv(conn): forall s. (ByteStream s) => WsConn s -> Result WsMessage String =
+pub def (ByteStream s) => wsRecv(conn: WsConn s): Result WsMessage String =
     wsRecvBounded(conn, 16777216)
 
 /// Enforce an application-specific frame limit before allocating the payload.
@@ -622,7 +622,7 @@ pub def (ByteStream s) => wsRecvBounded(conn: WsConn s, limit: Int): Result WsMe
     },
 }
 
-def wsSendFrame(conn, opcode, payload, masked): forall s. (ByteStream s) => (WsConn s, Int, String, Bool) -> Result Void String =
+def (ByteStream s) => wsSendFrame(conn: WsConn s, opcode: Int, payload: String, masked: Bool): Result Void String =
     sendKeyedFrame(conn, opcode, payload, masked, 55, 250, 33, 61)
 
 /// Client text and pong frames with a fresh caller-provided random mask.
@@ -668,19 +668,19 @@ def (ByteStream s) => sendKeyedFrame(conn: WsConn s, opcode: Int, payload: Strin
     },
 }
 
-pub def wsSendText(conn, text): forall s. (ByteStream s) => (WsConn s, String) -> Result Void String =
+pub def (ByteStream s) => wsSendText(conn: WsConn s, text: String): Result Void String =
     wsSendFrame(conn, 1, text, false)
 
-pub def wsSendTextMasked(conn, text): forall s. (ByteStream s) => (WsConn s, String) -> Result Void String =
+pub def (ByteStream s) => wsSendTextMasked(conn: WsConn s, text: String): Result Void String =
     wsSendFrame(conn, 1, text, true)
 
-pub def wsSendPing(conn, payload): forall s. (ByteStream s) => (WsConn s, String) -> Result Void String =
+pub def (ByteStream s) => wsSendPing(conn: WsConn s, payload: String): Result Void String =
     wsSendFrame(conn, 9, payload, false)
 
-pub def wsSendPong(conn, payload): forall s. (ByteStream s) => (WsConn s, String) -> Result Void String =
+pub def (ByteStream s) => wsSendPong(conn: WsConn s, payload: String): Result Void String =
     wsSendFrame(conn, 10, payload, false)
 
-pub def wsSendClose(conn, code, reason): forall s. (ByteStream s) => (WsConn s, Int, String) -> Result Void String = match conn {
+pub def (ByteStream s) => wsSendClose(conn: WsConn s, code: Int, reason: String): Result Void String = match conn {
     WsConn(stream) -> {
         let rLen = strLen(reason);
         let pLen = 2 + rLen;
