@@ -4,7 +4,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, strStartsWith, strIndexOfByte}
-use std.task.{spawn, await}
+use std.conc.{spawn, await}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener}
 use sys.time.{monotonicMs}
 use sys.io.eprintLn
