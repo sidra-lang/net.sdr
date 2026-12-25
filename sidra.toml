@@ -4,7 +4,7 @@ src_dir = "src"
 tests = ["tests/spec.sdr"]
 
 [target.native]
-c_sources = ["native/sdr_tls.c", "native/sdr_quic.c"]
+c_sources = ["native/sdr_tls.c", "native/sdr_quic.c", "native/sdr_udp.c"]
 
 [[target.native.when]]
 os = "macos"
@@ -15,8 +15,13 @@ link_flags = ["-L/opt/homebrew/opt/openssl@3/lib", "-Wl,-rpath,/opt/homebrew/opt
 os = "linux"
 pkg_config = "openssl"
 
+[[target.native.when]]
+os = "windows"
+c_flags = ["-I$SIDRA_HOME/deps/openssl-win/include"]
+link_flags = ["-L$SIDRA_HOME/deps/openssl-win/lib", "-llibssl", "-llibcrypto", "-lcrypt32", "-liphlpapi", "-luser32", "-lgdi32"]
+
 [target.ios]
-c_sources = ["native/sdr_tls.c", "native/sdr_quic.c"]
+c_sources = ["native/sdr_tls.c", "native/sdr_quic.c", "native/sdr_udp.c"]
 
 [[target.ios.when]]
 sdk = "iphoneos"

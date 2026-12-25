@@ -36,7 +36,7 @@ use sys.net.{
     TcpStream, ShutdownBoth,
     tcpClose, tcpTryReadBytes, tcpTryWriteBytesAt, tcpSetNoDelay, tcpShutdown,
 }
-use sys.poll.{pollSource, pollSourceFromRawFd}
+use sys.poll.{pollSource, pollSourceFromRawSocket}
 use sys.time.{monotonicMs, sleepMs}
 use net.reactor.{
     IoReactor, ReactorHandle, reactorNewUnstarted, reactorStart, reactorClose, reactorBind,
@@ -49,17 +49,17 @@ use net.stream.ByteStream
 extern "sdr_tls_reactor_get" def c_tls_reactor_get(): GCHandle IoReactor
 extern "sdr_tls_reactor_cas" def c_tls_reactor_cas(h: GCHandle IoReactor): GCHandle IoReactor
 
-extern "sdr_tls_sock_listen" def c_tls_sock_listen(host: String, port: Int32, backlog: Int32, errBuf: ScopedPtr, errCap: Int32): Int32
-extern "sdr_tls_sock_local_port" def c_tls_sock_local_port(fd: Int32): Int32
-extern "sdr_tls_sock_try_accept" def c_tls_sock_try_accept(listenFd: Int32): Int32
+extern "sdr_tls_sock_listen" def c_tls_sock_listen(host: String, port: Int32, backlog: Int32, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_sock_local_port" def c_tls_sock_local_port(fd: Int): Int32
+extern "sdr_tls_sock_try_accept" def c_tls_sock_try_accept(listenFd: Int): Int
 extern "sdr_tls_sock_connect_iter_open" def c_tls_sock_connect_iter_open(host: String, port: Int32, errBuf: ScopedPtr, errCap: Int32): Int
-extern "sdr_tls_sock_connect_iter_next" def c_tls_sock_connect_iter_next(iter: Int, outInProg: ScopedPtr, errBuf: ScopedPtr, errCap: Int32): Int32
+extern "sdr_tls_sock_connect_iter_next" def c_tls_sock_connect_iter_next(iter: Int, outInProg: ScopedPtr, errBuf: ScopedPtr, errCap: Int32): Int
 extern "sdr_tls_sock_connect_iter_close" def c_tls_sock_connect_iter_close(iter: Int): Void
-extern "sdr_tls_sock_take_error" def c_tls_sock_take_error(fd: Int32): Int32
-extern "sdr_tls_sock_try_read" def c_tls_sock_try_read(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
-extern "sdr_tls_sock_try_write" def c_tls_sock_try_write(fd: Int32, buf: ScopedPtr, len: Int32): Int32
-extern "sdr_tls_sock_shutdown" def c_tls_sock_shutdown(fd: Int32): Void
-extern "sdr_tls_sock_close" def c_tls_sock_close(fd: Int32): Void
+extern "sdr_tls_sock_take_error" def c_tls_sock_take_error(fd: Int): Int32
+extern "sdr_tls_sock_try_read" def c_tls_sock_try_read(fd: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_sock_try_write" def c_tls_sock_try_write(fd: Int, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_tls_sock_shutdown" def c_tls_sock_shutdown(fd: Int): Void
+extern "sdr_tls_sock_close" def c_tls_sock_close(fd: Int): Void
 
 extern "sdr_tls_server_ctx_new" def c_tls_server_ctx_new(chain: String, key: String, errBuf: ScopedPtr, errCap: Int32): Int
 extern "sdr_tls_ctx_up_ref" def c_tls_ctx_up_ref(ctx: Int): Int32
@@ -136,7 +136,7 @@ def transportCancelWaiters(tr: TlsTransport): Void = match tr {
 def transportShutdown(tr: TlsTransport): Result Void String = match tr {
     RawFd { fd, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
-        c_tls_sock_shutdown(intToI32(fd));
+        c_tls_sock_shutdown(fd);
         reactorCancel(handle);
         Ok(())
     },
@@ -152,7 +152,7 @@ def transportClose(tr: TlsTransport): Void = match tr {
     RawFd { fd, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
         reactorCancel(handle);
-        c_tls_sock_close(intToI32(fd))
+        c_tls_sock_close(fd)
     },
     ManagedTcp { tcp, handle, cancelled } -> {
         let _ = atomicAdd(cancelled, 1);
@@ -198,7 +198,7 @@ def transportReadChunk(
                 err <- "TLS transport closed";
                 done <- true
             } else {
-                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_sock_try_read(intToI32(fd), p, intToI32(cap))));
+                let n = i32ToInt(bytesWithPtr(buf, (p, _) -> c_tls_sock_try_read(fd, p, intToI32(cap))));
                 if (n >= 0) {
                     out <- n;
                     done <- true
@@ -281,7 +281,7 @@ def transportWritePartial(
                 done <- true
             } else {
                 let n = i32ToInt(bytesWithPtr(buf, (p, _) ->
-                    c_tls_sock_try_write(intToI32(fd), offset(p, off), intToI32(len))
+                    c_tls_sock_try_write(fd, offset(p, off), intToI32(len))
                 ));
                 if (n > 0) {
                     out <- n;
@@ -922,9 +922,9 @@ def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTranspor
                 stop <- true
             } else {
                 let (fd, inProg) = withStack(4, (pProg) -> {
-                    let rawFd = i32ToInt(bytesWithPtr(errBuf, (pErr, _) ->
+                    let rawFd = bytesWithPtr(errBuf, (pErr, _) ->
                         c_tls_sock_connect_iter_next(iter, pProg, pErr, 512i32)
-                    ));
+                    );
                     let prog = if (rawFd >= 0) readI32Le(pProg, 0) else 0;
                     (rawFd, prog)
                 });
@@ -937,15 +937,15 @@ def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTranspor
                     connectedFd <- fd;
                     stop <- true
                 } else {
-                    let dialHandle = reactorBind(reactor, pollSourceFromRawFd(fd));
+                    let dialHandle = reactorBind(reactor, pollSourceFromRawSocket(fd));
                     let neverCancel = atomicNew(0);
                     let wrc = reactorWait(dialHandle, true, absDeadlineMs, neverCancel);
-                    if (wrc > 0 && c_tls_sock_take_error(intToI32(fd)) == 0i32) {
+                    if (wrc > 0 && c_tls_sock_take_error(fd) == 0i32) {
                         connectedFd <- fd;
                         stop <- true
                     } else {
                         reactorCancel(dialHandle);
-                        c_tls_sock_close(intToI32(fd));
+                        c_tls_sock_close(fd);
                         if (wrc == -6) {
                             lastErr <- "TCP connect timed out to " + host;
                             stop <- true
@@ -959,7 +959,7 @@ def dialRawNbFd(host: String, port: Int, absDeadlineMs: Int): Result TlsTranspor
             let cfd = @connectedFd;
             Ok(RawFd {
                 fd: cfd,
-                handle: reactorBind(reactor, pollSourceFromRawFd(cfd)),
+                handle: reactorBind(reactor, pollSourceFromRawSocket(cfd)),
                 cancelled: atomicNew(0),
             })
         } else {
@@ -1674,9 +1674,9 @@ pub def tlsListen(host: String, port: Int, chain: String, key: String): Result T
         if (ctx == 0) {
             Err(readCStringBytes(errBuf, 512, "TLS listener setup failed"))
         } else {
-            let fd = i32ToInt(bytesWithPtr(errBuf, (p, _) ->
+            let fd = bytesWithPtr(errBuf, (p, _) ->
                 c_tls_sock_listen(host, intToI32(port), 128i32, p, 512i32)
-            ));
+            );
             if (fd < 0) {
                 c_tls_ctx_free(ctx);
                 Err(readCStringBytes(errBuf, 512, "TLS listener setup failed"))
@@ -1684,7 +1684,7 @@ pub def tlsListen(host: String, port: Int, chain: String, key: String): Result T
                 Ok(TlsListener {
                     fd: fd,
                     reactor: reactor,
-                    handle: reactorBind(reactor, pollSourceFromRawFd(fd)),
+                    handle: reactorBind(reactor, pollSourceFromRawSocket(fd)),
                     closed: atomicNew(0),
                     acceptInFlight: atomicNew(0),
                     drainChan: chanNew(0),
@@ -1699,7 +1699,7 @@ pub def tlsListenerPort(srv: TlsListener): Int =
     if (!acquireListenerOp(srv)) {
         -1
     } else {
-        let p = i32ToInt(c_tls_sock_local_port(intToI32(srv.fd)));
+        let p = i32ToInt(c_tls_sock_local_port(srv.fd));
         releaseListenerOp(srv);
         p
     }
@@ -1712,7 +1712,7 @@ pub def tlsListenerClose(srv: TlsListener): Void =
             ()
         };
         chanClose(srv.drainChan);
-        c_tls_sock_close(intToI32(srv.fd));
+        c_tls_sock_close(srv.fd);
         let ctx = mvarTake(srv.ctxBox);
         mvarPut(srv.ctxBox, 0);
         if (ctx != 0) {
@@ -1724,11 +1724,11 @@ def makePendingFromFd(srv: TlsListener, clientFd: Int): Result TlsPending String
     let ctx = mvarTake(srv.ctxBox);
     if (ctx == 0 || atomicLoad(srv.closed) != 0) {
         mvarPut(srv.ctxBox, ctx);
-        c_tls_sock_close(intToI32(clientFd));
+        c_tls_sock_close(clientFd);
         Err("TLS accept failed")
     } else if (c_tls_ctx_up_ref(ctx) != 1i32) {
         mvarPut(srv.ctxBox, ctx);
-        c_tls_sock_close(intToI32(clientFd));
+        c_tls_sock_close(clientFd);
         Err("TLS accept failed")
     } else {
         mvarPut(srv.ctxBox, ctx);
@@ -1747,7 +1747,7 @@ pub def tlsAccept(srv: TlsListener, ms: Int): Result (Option TlsPending) String 
         if (!acquireListenerOp(srv)) {
             Err("TLS accept failed")
         } else {
-            let res = match i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd))) {
+            let res = match c_tls_sock_try_accept(srv.fd) {
                 cfd if (cfd >= 0) -> match makePendingFromFd(srv, cfd) {
                     Ok(p) -> Ok(Some(p)),
                     Err(e) -> Err(e),
@@ -1773,7 +1773,7 @@ pub def tlsAccept(srv: TlsListener, ms: Int): Result (Option TlsPending) String 
                                     out <- Ok(None);
                                     done <- true
                                 } else {
-                                    let cfd = i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd)));
+                                    let cfd = c_tls_sock_try_accept(srv.fd);
                                     if (cfd >= 0) {
                                         out <- match makePendingFromFd(srv, cfd) {
                                             Ok(p) -> Ok(Some(p)),
@@ -1820,7 +1820,7 @@ pub def tlsAcceptBlocking(srv: TlsListener): Result TlsPending String =
                 out <- Err("TLS accept failed");
                 done <- true
             } else {
-                let cfd = i32ToInt(c_tls_sock_try_accept(intToI32(srv.fd)));
+                let cfd = c_tls_sock_try_accept(srv.fd);
                 if (cfd >= 0) {
                     out <- makePendingFromFd(srv, cfd);
                     done <- true
@@ -1847,7 +1847,7 @@ pub def tlsDiscard(pending: TlsPending): Void = match pending {
         let st = mvarTake(box);
         mvarPut(box, TlsPendingState { fd: -1, ctx: 0, reactor: None });
         if (st.fd >= 0) {
-            c_tls_sock_close(intToI32(st.fd))
+            c_tls_sock_close(st.fd)
         };
         if (st.ctx != 0) {
             c_tls_ctx_free(st.ctx)
@@ -1865,13 +1865,13 @@ pub def tlsHandshake(pending: TlsPending, ms: Int): Result TlsStream String = {
             let st = mvarTake(box);
             mvarPut(box, TlsPendingState { fd: -1, ctx: 0, reactor: None });
             if (st.fd < 0 || st.ctx == 0 || ms <= 0 || ms > 2147483647) {
-                if (st.fd >= 0) { c_tls_sock_close(intToI32(st.fd)) };
+                if (st.fd >= 0) { c_tls_sock_close(st.fd) };
                 if (st.ctx != 0) { c_tls_ctx_free(st.ctx) };
                 Err("TLS handshake failed")
             } else {
                 match st.reactor {
                     None -> {
-                        c_tls_sock_close(intToI32(st.fd));
+                        c_tls_sock_close(st.fd);
                         c_tls_ctx_free(st.ctx);
                         Err("TLS handshake failed")
                     },
@@ -1879,12 +1879,12 @@ pub def tlsHandshake(pending: TlsPending, ms: Int): Result TlsStream String = {
                         let errBuf = bytesZeroed(512);
                         let sess = bytesWithPtr(errBuf, (p, _) -> c_tls_server_session_new(st.ctx, p, 512i32));
                         if (sess == 0) {
-                            c_tls_sock_close(intToI32(st.fd));
+                            c_tls_sock_close(st.fd);
                             Err(readCStringBytes(errBuf, 512, "TLS handshake failed"))
                         } else {
                             let tr = RawFd {
                                 fd: st.fd,
-                                handle: reactorBind(reactor, pollSourceFromRawFd(st.fd)),
+                                handle: reactorBind(reactor, pollSourceFromRawSocket(st.fd)),
                                 cancelled: atomicNew(0),
                             };
                             let stream = makeTlsStream(tr, sess, ms, ms);

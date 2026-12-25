@@ -1,19 +1,22 @@
 // Pure non-blocking OpenSSL 3 TLS 1.2/1.3 state machine over `BIO_new_bio_pair`
-// plus non-blocking dual-stack (IPv4/IPv6) POSIX socket helpers for Sidra `net.tls`.
+// plus non-blocking dual-stack (IPv4/IPv6) POSIX & WinSock2 socket helpers for Sidra `net.tls`.
 //
 // Design invariants:
 // - Zero blocking syscalls (`poll()`, blocking `connect`/`accept`/`read`/`write`):
-//   every socket is `O_NONBLOCK | FD_CLOEXEC`; readiness waits run in pure Sidra
-//   via `sys.poll` (`TlsReactor`) or `sys.net` (for caller-supplied `TcpStream`),
-//   so M:N Fiber OS worker threads never block on network waits.
+//   every socket is non-blocking and non-inheritable (`O_NONBLOCK | FD_CLOEXEC` on POSIX,
+//   `FIONBIO` + `WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT` on Windows); readiness
+//   waits run in pure Sidra via `sys.poll` (`TlsReactor`) or `sys.net` (for caller-supplied
+//   `TcpStream`), so M:N Fiber OS worker threads never block on network waits.
 //   (Note: `getaddrinfo` DNS resolution and PEM file loading remain synchronous.)
 // - Zero `_Thread_local` error buffers: setup calls write errors to a caller-supplied
 //   buffer, active sessions store errors in `sdr_tls_session_t->last_err`, and every
 //   fallible OpenSSL call clears the thread-local error queue before returning.
 // - Zero fixed global connection slot limits: sessions are heap-allocated.
+// - 64-bit socket handle ABI (`int64_t`) so Windows 64-bit `SOCKET` handles never truncate.
 // - Exact outbound ciphertext staging (`tx_buf[tx_off..tx_len]`): bytes drained from
 //   `net_bio` are never discarded before the transport accepts them.
 
+#if !defined(_WIN32)
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -23,26 +26,47 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#endif
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <wincrypt.h>
+// Avoid WinCrypt macro collisions with OpenSSL X509/PKCS7/OCSP headers.
+#undef X509_NAME
+#undef X509_EXTENSIONS
+#undef X509_CERT_PAIR
+#undef PKCS7_ISSUER_AND_SERIAL
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
 #define SDR_TLS_BIO_BUF_SIZE 65536
@@ -74,27 +98,72 @@ typedef struct {
     int last_errno;
 } sdr_tls_connect_iter_t;
 
+// ---- Platform Synchronization & WinSock2 Initialization ----
+
+#if defined(_WIN32)
+static SRWLOCK g_tls_reactor_mu = SRWLOCK_INIT;
+static INIT_ONCE g_tls_wsa_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK sdr_tls_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
+}
+
+static int sdr_tls_ensure_wsa(void)
+{
+    return InitOnceExecuteOnce(&g_tls_wsa_once, sdr_tls_wsa_init_cb, NULL, NULL) ? 1 : 0;
+}
+
+static void sdr_tls_lock_reactor(void)   { AcquireSRWLockExclusive(&g_tls_reactor_mu); }
+static void sdr_tls_unlock_reactor(void) { ReleaseSRWLockExclusive(&g_tls_reactor_mu); }
+
+static void sdr_tls_load_windows_roots(SSL_CTX *ctx)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return;
+    HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT");
+    if (!hStore) return;
+    PCCERT_CONTEXT pCtx = NULL;
+    while ((pCtx = CertEnumCertificatesInStore(hStore, pCtx)) != NULL) {
+        const unsigned char *der = pCtx->pbCertEncoded;
+        X509 *x = d2i_X509(NULL, &der, (long)pCtx->cbCertEncoded);
+        if (x) {
+            (void)X509_STORE_add_cert(store, x);
+            X509_free(x);
+        }
+    }
+    CertCloseStore(hStore, 0);
+    ERR_clear_error();
+}
+#else
+static pthread_mutex_t g_tls_reactor_mu = PTHREAD_MUTEX_INITIALIZER;
+static int sdr_tls_ensure_wsa(void)      { return 1; }
+static void sdr_tls_lock_reactor(void)   { pthread_mutex_lock(&g_tls_reactor_mu); }
+static void sdr_tls_unlock_reactor(void) { pthread_mutex_unlock(&g_tls_reactor_mu); }
+#endif
+
 // ---- Singleton GC handle storage for Sidra `TlsReactor` ----
 
-static pthread_mutex_t g_tls_reactor_mu = PTHREAD_MUTEX_INITIALIZER;
 static int64_t g_tls_reactor_handle = 0;
 
 int64_t sdr_tls_reactor_get(void)
 {
-    pthread_mutex_lock(&g_tls_reactor_mu);
+    sdr_tls_lock_reactor();
     int64_t h = g_tls_reactor_handle;
-    pthread_mutex_unlock(&g_tls_reactor_mu);
+    sdr_tls_unlock_reactor();
     return h;
 }
 
 int64_t sdr_tls_reactor_cas(int64_t new_handle)
 {
-    pthread_mutex_lock(&g_tls_reactor_mu);
+    sdr_tls_lock_reactor();
     if (g_tls_reactor_handle == 0) {
         g_tls_reactor_handle = new_handle;
     }
     int64_t cur = g_tls_reactor_handle;
-    pthread_mutex_unlock(&g_tls_reactor_mu);
+    sdr_tls_unlock_reactor();
     return cur;
 }
 
@@ -158,7 +227,49 @@ static int sdr_tls_reject_password(char *buf, int size, int rwflag, void *arg)
     return 0;
 }
 
-static int sdr_tls_create_nb_socket(int family, int socktype, int protocol)
+// ---- Platform Socket Helpers ----
+
+#if defined(_WIN32)
+
+static int64_t sdr_tls_create_nb_socket(int family, int socktype, int protocol, int *out_err)
+{
+    SOCKET s = WSASocketW(
+        family, socktype, protocol, NULL, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+    );
+    if (s == INVALID_SOCKET) {
+        if (out_err) *out_err = WSAGetLastError();
+        return -1;
+    }
+    return (int64_t)(uintptr_t)s;
+}
+
+static int sdr_tls_configure_nb_sock(int64_t fd, int set_nodelay, int *out_err)
+{
+    SOCKET s = (SOCKET)(uintptr_t)fd;
+    (void)SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    u_long nb = 1;
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        if (out_err) *out_err = WSAGetLastError();
+        return -1;
+    }
+    if (set_nodelay) {
+        int one = 1;
+        (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+    }
+    return 0;
+}
+
+static void sdr_tls_close_raw_sock(int64_t fd)
+{
+    if (fd >= 0) {
+        (void)closesocket((SOCKET)(uintptr_t)fd);
+    }
+}
+
+#else
+
+static int64_t sdr_tls_create_nb_socket(int family, int socktype, int protocol, int *out_err)
 {
     int type = socktype;
 #ifdef SOCK_NONBLOCK
@@ -167,18 +278,30 @@ static int sdr_tls_create_nb_socket(int family, int socktype, int protocol)
 #ifdef SOCK_CLOEXEC
     type |= SOCK_CLOEXEC;
 #endif
-    return socket(family, type, protocol);
+    int fd = socket(family, type, protocol);
+    if (fd < 0) {
+        if (out_err) *out_err = errno;
+        return -1;
+    }
+    return (int64_t)fd;
 }
 
-static int sdr_tls_configure_nb_fd(int fd, int set_nodelay)
+static int sdr_tls_configure_nb_sock(int64_t fd64, int set_nodelay, int *out_err)
 {
+    int fd = (int)fd64;
 #ifndef SOCK_CLOEXEC
     int flags = fcntl(fd, F_GETFD);
-    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return -1;
+    if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        if (out_err) *out_err = errno;
+        return -1;
+    }
 #endif
 #ifndef SOCK_NONBLOCK
     int fl = fcntl(fd, F_GETFL);
-    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        if (out_err) *out_err = errno;
+        return -1;
+    }
 #endif
     int one = 1;
     if (set_nodelay) {
@@ -190,11 +313,24 @@ static int sdr_tls_configure_nb_fd(int fd, int set_nodelay)
     return 0;
 }
 
-// ---- Non-Blocking Dual-Stack POSIX Socket Primitives ----
+static void sdr_tls_close_raw_sock(int64_t fd)
+{
+    if (fd >= 0) {
+        (void)close((int)fd);
+    }
+}
 
-int32_t sdr_tls_sock_listen(const char *host, int32_t port, int32_t backlog, char *err_buf, int32_t err_cap)
+#endif
+
+// ---- Non-Blocking Dual-Stack Socket Primitives (64-bit Handle ABI) ----
+
+int64_t sdr_tls_sock_listen(const char *host, int32_t port, int32_t backlog, char *err_buf, int32_t err_cap)
 {
     sdr_tls_copy_str(err_buf, err_cap, "");
+    if (!sdr_tls_ensure_wsa()) {
+        sdr_tls_copy_str(err_buf, err_cap, "WSAStartup failed");
+        return -1;
+    }
     if (!host || port < 0 || port > 65535) {
         sdr_tls_copy_str(err_buf, err_cap, "invalid listen host or port");
         return -1;
@@ -222,46 +358,70 @@ int32_t sdr_tls_sock_listen(const char *host, int32_t port, int32_t backlog, cha
     struct addrinfo *ai = NULL;
     int rc = getaddrinfo(bind_host, service, &hints, &ai);
     if (rc != 0 || !ai) {
+#if defined(_WIN32)
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "invalid bind address %s (err=%d)", bind_host, rc);
+#else
         snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "invalid bind address %s: %s", bind_host, gai_strerror(rc));
+#endif
         return -1;
     }
 
-    int fd = sdr_tls_create_nb_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    int err_code = 0;
+    int64_t fd = sdr_tls_create_nb_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol, &err_code);
     if (fd < 0) {
-        int e = errno;
         freeaddrinfo(ai);
-        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "socket failed (errno=%d)", e);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "socket failed (errno=%d)", err_code);
         return -1;
     }
 
     int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (sdr_tls_configure_nb_fd(fd, 0) != 0) {
-        int e = errno;
-        close(fd);
+#if defined(_WIN32)
+    (void)setsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof(one));
+#else
+    (void)setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#endif
+    if (sdr_tls_configure_nb_sock(fd, 0, &err_code) != 0) {
+        sdr_tls_close_raw_sock(fd);
         freeaddrinfo(ai);
-        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "fcntl failed (errno=%d)", e);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "nonblock setup failed (errno=%d)", err_code);
         return -1;
     }
     int q = backlog > 0 ? backlog : 128;
-    if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || listen(fd, q) != 0) {
-        int e = errno;
-        close(fd);
+#if defined(_WIN32)
+    if (bind((SOCKET)(uintptr_t)fd, ai->ai_addr, (int)ai->ai_addrlen) != 0 ||
+        listen((SOCKET)(uintptr_t)fd, q) != 0) {
+        err_code = WSAGetLastError();
+        sdr_tls_close_raw_sock(fd);
         freeaddrinfo(ai);
-        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "bind/listen failed on %s:%d (errno=%d)", bind_host, port, e);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "bind/listen failed on %s:%d (errno=%d)", bind_host, port, err_code);
         return -1;
     }
+#else
+    if (bind((int)fd, ai->ai_addr, ai->ai_addrlen) != 0 || listen((int)fd, q) != 0) {
+        err_code = errno;
+        sdr_tls_close_raw_sock(fd);
+        freeaddrinfo(ai);
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "bind/listen failed on %s:%d (errno=%d)", bind_host, port, err_code);
+        return -1;
+    }
+#endif
     freeaddrinfo(ai);
-    return (int32_t)fd;
+    return fd;
 }
 
-int32_t sdr_tls_sock_local_port(int32_t fd)
+int32_t sdr_tls_sock_local_port(int64_t fd)
 {
     if (fd < 0) return -1;
     struct sockaddr_storage addr;
+#if defined(_WIN32)
+    int n = (int)sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (getsockname((SOCKET)(uintptr_t)fd, (struct sockaddr *)&addr, &n) != 0) return -1;
+#else
     socklen_t n = sizeof(addr);
     memset(&addr, 0, sizeof(addr));
-    if (getsockname(fd, (struct sockaddr *)&addr, &n) != 0) return -1;
+    if (getsockname((int)fd, (struct sockaddr *)&addr, &n) != 0) return -1;
+#endif
     if (addr.ss_family == AF_INET6) {
         return (int32_t)ntohs(((struct sockaddr_in6 *)&addr)->sin6_port);
     }
@@ -271,32 +431,51 @@ int32_t sdr_tls_sock_local_port(int32_t fd)
     return -1;
 }
 
-int32_t sdr_tls_sock_try_accept(int32_t listen_fd)
+int64_t sdr_tls_sock_try_accept(int64_t listen_fd)
 {
     if (listen_fd < 0) return -1;
+#if defined(_WIN32)
+    SOCKET cfd = accept((SOCKET)(uintptr_t)listen_fd, NULL, NULL);
+    if (cfd != INVALID_SOCKET) {
+        int64_t h = (int64_t)(uintptr_t)cfd;
+        if (sdr_tls_configure_nb_sock(h, 1, NULL) != 0) {
+            sdr_tls_close_raw_sock(h);
+            return -1;
+        }
+        return h;
+    }
+    int e = WSAGetLastError();
+    if (e == WSAEWOULDBLOCK) return -2;
+    return -1;
+#else
     for (;;) {
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
-        int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int fd = accept4((int)listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #else
-        int fd = accept(listen_fd, NULL, NULL);
+        int fd = accept((int)listen_fd, NULL, NULL);
 #endif
         if (fd >= 0) {
-            if (sdr_tls_configure_nb_fd(fd, 1) != 0) {
+            if (sdr_tls_configure_nb_sock((int64_t)fd, 1, NULL) != 0) {
                 close(fd);
                 return -1;
             }
-            return (int32_t)fd;
+            return (int64_t)fd;
         }
         int e = errno;
         if (e == EINTR) continue;
         if (e == EAGAIN || e == EWOULDBLOCK) return -2;
         return -1;
     }
+#endif
 }
 
 int64_t sdr_tls_sock_connect_iter_open(const char *host, int32_t port, char *err_buf, int32_t err_cap)
 {
     sdr_tls_copy_str(err_buf, err_cap, "");
+    if (!sdr_tls_ensure_wsa()) {
+        sdr_tls_copy_str(err_buf, err_cap, "WSAStartup failed");
+        return 0;
+    }
     if (!host || !*host || port <= 0 || port > 65535) {
         sdr_tls_copy_str(err_buf, err_cap, "invalid host or port");
         return 0;
@@ -317,7 +496,11 @@ int64_t sdr_tls_sock_connect_iter_open(const char *host, int32_t port, char *err
     struct addrinfo *res = NULL;
     int rc = getaddrinfo(clean, port_str, &hints, &res);
     if (rc != 0 || !res) {
+#if defined(_WIN32)
+        snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "DNS lookup failed for %s (err=%d)", clean, rc);
+#else
         snprintf(err_buf, (size_t)(err_cap > 0 ? err_cap : 0), "DNS lookup failed for %s: %s", clean, gai_strerror(rc));
+#endif
         return 0;
     }
     sdr_tls_connect_iter_t *it = (sdr_tls_connect_iter_t *)calloc(1, sizeof(*it));
@@ -331,7 +514,7 @@ int64_t sdr_tls_sock_connect_iter_open(const char *host, int32_t port, char *err
     return (int64_t)(intptr_t)it;
 }
 
-int32_t sdr_tls_sock_connect_iter_next(int64_t iter_handle, int32_t *out_in_progress, char *err_buf, int32_t err_cap)
+int64_t sdr_tls_sock_connect_iter_next(int64_t iter_handle, int32_t *out_in_progress, char *err_buf, int32_t err_cap)
 {
     if (out_in_progress) *out_in_progress = 0;
     sdr_tls_copy_str(err_buf, err_cap, "");
@@ -342,28 +525,42 @@ int32_t sdr_tls_sock_connect_iter_next(int64_t iter_handle, int32_t *out_in_prog
         struct addrinfo *p = it->cur;
         it->cur = p->ai_next;
 
-        int fd = sdr_tls_create_nb_socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int err_code = 0;
+        int64_t fd = sdr_tls_create_nb_socket(p->ai_family, p->ai_socktype, p->ai_protocol, &err_code);
         if (fd < 0) {
-            it->last_errno = errno;
+            it->last_errno = err_code;
             continue;
         }
-        if (sdr_tls_configure_nb_fd(fd, 1) != 0) {
-            it->last_errno = errno;
-            close(fd);
+        if (sdr_tls_configure_nb_sock(fd, 1, &err_code) != 0) {
+            it->last_errno = err_code;
+            sdr_tls_close_raw_sock(fd);
             continue;
         }
-        int rc = connect(fd, p->ai_addr, p->ai_addrlen);
+#if defined(_WIN32)
+        int rc = connect((SOCKET)(uintptr_t)fd, p->ai_addr, (int)p->ai_addrlen);
         if (rc == 0) {
             if (out_in_progress) *out_in_progress = 0;
-            return (int32_t)fd;
+            return fd;
+        }
+        int e = WSAGetLastError();
+        if (e == WSAEWOULDBLOCK || e == WSAEINPROGRESS || e == WSAEALREADY) {
+            if (out_in_progress) *out_in_progress = 1;
+            return fd;
+        }
+#else
+        int rc = connect((int)fd, p->ai_addr, p->ai_addrlen);
+        if (rc == 0) {
+            if (out_in_progress) *out_in_progress = 0;
+            return fd;
         }
         int e = errno;
         if (e == EINPROGRESS || e == EALREADY || e == EWOULDBLOCK) {
             if (out_in_progress) *out_in_progress = 1;
-            return (int32_t)fd;
+            return fd;
         }
+#endif
         it->last_errno = e;
-        close(fd);
+        sdr_tls_close_raw_sock(fd);
     }
 
     if (it->last_errno != 0) {
@@ -382,41 +579,65 @@ void sdr_tls_sock_connect_iter_close(int64_t iter_handle)
     free(it);
 }
 
-int32_t sdr_tls_sock_take_error(int32_t fd)
+int32_t sdr_tls_sock_take_error(int64_t fd)
 {
     if (fd < 0) return EINVAL;
     int so_err = 0;
+#if defined(_WIN32)
+    int len = (int)sizeof(so_err);
+    if (getsockopt((SOCKET)(uintptr_t)fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &len) != 0) {
+        int e = WSAGetLastError();
+        return e != 0 ? (int32_t)e : EIO;
+    }
+#else
     socklen_t len = sizeof(so_err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) {
+    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0) {
         int e = errno;
         return e != 0 ? (int32_t)e : EIO;
     }
+#endif
     return (int32_t)so_err;
 }
 
-int32_t sdr_tls_sock_try_read(int32_t fd, void *buf, int32_t cap)
+int32_t sdr_tls_sock_try_read(int64_t fd, void *buf, int32_t cap)
 {
     if (fd < 0 || !buf || cap <= 0) return -1;
+#if defined(_WIN32)
+    int n = recv((SOCKET)(uintptr_t)fd, (char *)buf, (int)cap, 0);
+    if (n >= 0) return (int32_t)n;
+    int e = WSAGetLastError();
+    if (e == WSAEWOULDBLOCK) return -2;
+    return -1;
+#else
     for (;;) {
-        ssize_t n = recv(fd, buf, (size_t)cap, 0);
+        ssize_t n = recv((int)fd, buf, (size_t)cap, 0);
         if (n >= 0) return (int32_t)n;
         int e = errno;
         if (e == EINTR) continue;
         if (e == EAGAIN || e == EWOULDBLOCK) return -2;
         return -1;
     }
+#endif
 }
 
-int32_t sdr_tls_sock_try_write(int32_t fd, const void *buf, int32_t len)
+int32_t sdr_tls_sock_try_write(int64_t fd, const void *buf, int32_t len)
 {
     if (fd < 0 || (!buf && len > 0) || len < 0) return -1;
     if (len == 0) return 0;
+#if defined(_WIN32)
+    int n = send((SOCKET)(uintptr_t)fd, (const char *)buf, (int)len, 0);
+    if (n > 0) return (int32_t)n;
+    if (n == 0) return -1;
+    int e = WSAGetLastError();
+    if (e == WSAEWOULDBLOCK) return -2;
+    return -1;
+#else
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
     for (;;) {
-        ssize_t n = send(fd, buf, (size_t)len, flags);
+        ssize_t n = send((int)fd, buf, (size_t)len, flags);
         if (n > 0) return (int32_t)n;
         if (n == 0) return -1;
         int e = errno;
@@ -424,20 +645,23 @@ int32_t sdr_tls_sock_try_write(int32_t fd, const void *buf, int32_t len)
         if (e == EAGAIN || e == EWOULDBLOCK) return -2;
         return -1;
     }
+#endif
 }
 
-void sdr_tls_sock_shutdown(int32_t fd)
+void sdr_tls_sock_shutdown(int64_t fd)
 {
     if (fd >= 0) {
-        (void)shutdown(fd, SHUT_RDWR);
+#if defined(_WIN32)
+        (void)shutdown((SOCKET)(uintptr_t)fd, SD_BOTH);
+#else
+        (void)shutdown((int)fd, SHUT_RDWR);
+#endif
     }
 }
 
-void sdr_tls_sock_close(int32_t fd)
+void sdr_tls_sock_close(int64_t fd)
 {
-    if (fd >= 0) {
-        (void)close(fd);
-    }
+    sdr_tls_close_raw_sock(fd);
 }
 
 // ---- Non-Blocking OpenSSL BIO_pair State Machine ----
@@ -526,6 +750,9 @@ int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_b
             SSL_CTX_free(ctx);
             return 0;
         }
+#if defined(_WIN32)
+        sdr_tls_load_windows_roots(ctx);
+#endif
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
@@ -898,4 +1125,36 @@ int32_t sdr_tls_session_error(int64_t sess_handle, char *dst, int32_t cap)
         return 0;
     }
     return n >= cap ? (cap - 1) : (int32_t)n;
+}
+
+// ---- LLP64-Safe 64-Bit Wrappers for OpenSSL C `long` APIs Used by `net.dtls` ----
+
+int64_t sdr_dtls_ssl_ctx_ctrl(SSL_CTX *ctx, int32_t cmd, int64_t larg, void *parg)
+{
+    return (int64_t)SSL_CTX_ctrl(ctx, (int)cmd, (long)larg, parg);
+}
+
+int64_t sdr_dtls_ssl_ctrl(SSL *ssl, int32_t cmd, int64_t larg, void *parg)
+{
+    return (int64_t)SSL_ctrl(ssl, (int)cmd, (long)larg, parg);
+}
+
+int64_t sdr_dtls_bio_ctrl(BIO *bio, int32_t cmd, int64_t larg, void *parg)
+{
+    return (int64_t)BIO_ctrl(bio, (int)cmd, (long)larg, parg);
+}
+
+int32_t sdr_dtls_x509_set_version(X509 *x, int64_t version)
+{
+    return (int32_t)X509_set_version(x, (long)version);
+}
+
+int32_t sdr_dtls_asn1_integer_set(ASN1_INTEGER *a, int64_t v)
+{
+    return (int32_t)ASN1_INTEGER_set(a, (long)v);
+}
+
+ASN1_TIME *sdr_dtls_x509_gmtime_adj(ASN1_TIME *s, int64_t adj)
+{
+    return X509_gmtime_adj(s, (long)adj);
 }
