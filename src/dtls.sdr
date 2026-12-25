@@ -35,7 +35,7 @@ extern "SSL_set_connect_state" def c_SSL_set_connect_state(ssl: Ptr): Void
 extern "SSL_do_handshake" def c_SSL_do_handshake(ssl: Ptr): Int32
 extern "SSL_is_init_finished" def c_SSL_is_init_finished(ssl: Ptr): Int32
 extern "SSL_read" def c_SSL_read(ssl: Ptr, buf: Ptr, num: Int32): Int32
-extern "SSL_write" def c_SSL_write(ssl: Ptr, buf: ScopedPtr, num: Int32): Int32
+extern "SSL_write" def c_SSL_write(ssl: Ptr, buf: local Ptr, num: Int32): Int32
 extern "SSL_get_error" def c_SSL_get_error(ssl: Ptr, ret: Int32): Int32
 extern "SSL_shutdown" def c_SSL_shutdown(ssl: Ptr): Int32
 extern "SSL_get1_peer_certificate" def c_SSL_get1_peer_certificate(ssl: Ptr): Option Ptr
@@ -44,7 +44,7 @@ extern "BIO_s_mem" def c_BIO_s_mem(): Option Ptr
 extern "BIO_new" def c_BIO_new(method: Ptr): Option Ptr
 extern "BIO_free" def c_BIO_free(bio: Ptr): Int32
 extern "BIO_read" def c_BIO_read(bio: Ptr, buf: Ptr, len: Int32): Int32
-extern "BIO_write" def c_BIO_write(bio: Ptr, buf: ScopedPtr, len: Int32): Int32
+extern "BIO_write" def c_BIO_write(bio: Ptr, buf: local Ptr, len: Int32): Int32
 extern "sdr_dtls_bio_ctrl" def c_BIO_ctrl(bio: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
 
 extern "EVP_PKEY_CTX_new_id" def c_EVP_PKEY_CTX_new_id(id: Int32, engine: Option Ptr): Option Ptr

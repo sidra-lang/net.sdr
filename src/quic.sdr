@@ -34,7 +34,7 @@ use net.ice.{
 
 extern "sdr_quic_server_new" def c_quic_server_new(alpn: String, fpOut: Ptr, fpCap: Int32): Int64
 extern "sdr_quic_client_new" def c_quic_client_new(alpn: String, remoteIp: String, remotePort: Int32, expectedFp: String): Int64
-extern "sdr_quic_ep_feed_dgram" def c_quic_ep_feed_dgram(epH: Int64, payload: ScopedPtr, len: Int32, srcIp: String, srcPort: Int32): Int32
+extern "sdr_quic_ep_feed_dgram" def c_quic_ep_feed_dgram(epH: Int64, payload: local Ptr, len: Int32, srcIp: String, srcPort: Int32): Int32
 extern "sdr_quic_ep_drain_dgram" def c_quic_ep_drain_dgram(epH: Int64, outBuf: Ptr, outCap: Int32, dstIpOut: Ptr, dstIpCap: Int32, dstPortOut: Ptr): Int32
 extern "sdr_quic_ep_tick" def c_quic_ep_tick(epH: Int64): Int32
 extern "sdr_quic_client_step_connect" def c_quic_client_step_connect(epH: Int64): Int32

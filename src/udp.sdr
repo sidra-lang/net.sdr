@@ -25,7 +25,7 @@ extern "sdr_udp_local_port" def c_udp_local_port(sock: Int): Int32
 extern "sdr_udp_is_cloexec" def c_udp_is_cloexec(sock: Int): Int32
 extern "sdr_udp_close" def c_udp_close(sock: Int): Void
 extern "sdr_udp_send_to" def c_udp_send_to(
-    sock: Int, buf: ScopedPtr, len: Int, isV6: Int32, addrBytes: Ptr, port: Int32
+    sock: Int, buf: local Ptr, len: Int, isV6: Int32, addrBytes: Ptr, port: Int32
 ): Int
 extern "sdr_udp_send_to" def c_udp_send_to_ptr(
     sock: Int, buf: Ptr, len: Int, isV6: Int32, addrBytes: Ptr, port: Int32
