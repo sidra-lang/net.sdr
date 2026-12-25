@@ -199,11 +199,11 @@ jobs:
               --openssldir="$PREFIX_WIN/ssl"
             if command -v jom >/dev/null 2>&1 || choco install -y jom --no-progress >/dev/null 2>&1; then
               export PATH="/c/ProgramData/chocolatey/bin:$PATH"
-              jom /NOLOGO -j4 build_libs build_programs
+              MSYS_NO_PATHCONV=1 jom -j4 build_libs build_programs
             else
-              nmake /NOLOGO build_libs build_programs
+              MSYS_NO_PATHCONV=1 nmake build_libs build_programs
             fi
-            nmake /NOLOGO install_sw
+            MSYS_NO_PATHCONV=1 nmake install_sw
           )
           rm -rf "$SRC"
           ls -lh "$HOME/.sidra/deps/openssl-win/lib" "$HOME/.sidra/deps/openssl-win/bin"
