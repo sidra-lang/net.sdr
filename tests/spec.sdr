@@ -2121,7 +2121,7 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
 
 use std.conc.{fiberSpawn, fiberAwait, fiberWaitAll, AtomicInt, atomicNew, atomicLoad, atomicStore, Chan, chanNew, chanSend, chanRecv}
 use sys.net.{tcpConnect, tcpReadBytes, tcpWriteBytes, tcpClose, tcpSetReadTimeout}
-use sys.poll.{pollSource, pollSourceFromRawFd}
+use sys.poll.{pollSource, pollSourceFromRawSocket}
 use sys.time.{sleepMs}
 use net.reactor.{
     reactorNew, reactorNewWithFaults, reactorFaultPlanNew, reactorBind,
@@ -2980,7 +2980,7 @@ def testTlsRound3ConcurrencyAndReactor(): Result Void String = {
 
     let rReal = reactorNew()?;
     let tBadFd0 = monotonicMs();
-    let rcBadFd = reactorWait(reactorBind(rReal, pollSourceFromRawFd(-1)), false, 0, neverC);
+    let rcBadFd = reactorWait(reactorBind(rReal, pollSourceFromRawSocket(-1)), false, 0, neverC);
     let dtBadFd = monotonicMs() - tBadFd0;
     assertTrue("B4a real invalid fd register failure returns -1 immediately", rcBadFd == -1 && dtBadFd < 100)?;
     assertTrue("B4a zero orphan entries after real invalid fd failure", reactorEntryCount(rReal) == 0)?;

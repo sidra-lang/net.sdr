@@ -19,7 +19,7 @@ extern "DTLS_server_method" def c_DTLS_server_method(): Option Ptr
 extern "DTLS_client_method" def c_DTLS_client_method(): Option Ptr
 extern "SSL_CTX_new" def c_SSL_CTX_new(method: Ptr): Option Ptr
 extern "SSL_CTX_free" def c_SSL_CTX_free(ctx: Ptr): Void
-extern "SSL_CTX_ctrl" def c_SSL_CTX_ctrl(ctx: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+extern "sdr_dtls_ssl_ctx_ctrl" def c_SSL_CTX_ctrl(ctx: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
 extern "SSL_CTX_set_options" def c_SSL_CTX_set_options(ctx: Ptr, opts: Int): Int
 extern "SSL_CTX_set_verify" def c_SSL_CTX_set_verify(ctx: Ptr, mode: Int32, cb: Option Ptr): Void
 extern "SSL_CTX_use_certificate" def c_SSL_CTX_use_certificate(ctx: Ptr, cert: Ptr): Int32
@@ -28,7 +28,7 @@ extern "SSL_CTX_set_cipher_list" def c_SSL_CTX_set_cipher_list(ctx: Ptr, ciphers
 
 extern "SSL_new" def c_SSL_new(ctx: Ptr): Option Ptr
 extern "SSL_free" def c_SSL_free(ssl: Ptr): Void
-extern "SSL_ctrl" def c_SSL_ctrl(ssl: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+extern "sdr_dtls_ssl_ctrl" def c_SSL_ctrl(ssl: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
 extern "SSL_set_bio" def c_SSL_set_bio(ssl: Ptr, rbio: Ptr, wbio: Ptr): Void
 extern "SSL_set_accept_state" def c_SSL_set_accept_state(ssl: Ptr): Void
 extern "SSL_set_connect_state" def c_SSL_set_connect_state(ssl: Ptr): Void
@@ -45,7 +45,7 @@ extern "BIO_new" def c_BIO_new(method: Ptr): Option Ptr
 extern "BIO_free" def c_BIO_free(bio: Ptr): Int32
 extern "BIO_read" def c_BIO_read(bio: Ptr, buf: Ptr, len: Int32): Int32
 extern "BIO_write" def c_BIO_write(bio: Ptr, buf: ScopedPtr, len: Int32): Int32
-extern "BIO_ctrl" def c_BIO_ctrl(bio: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
+extern "sdr_dtls_bio_ctrl" def c_BIO_ctrl(bio: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
 
 extern "EVP_PKEY_CTX_new_id" def c_EVP_PKEY_CTX_new_id(id: Int32, engine: Option Ptr): Option Ptr
 extern "EVP_PKEY_CTX_free" def c_EVP_PKEY_CTX_free(ctx: Ptr): Void
@@ -58,12 +58,12 @@ extern "RAND_bytes" def c_RAND_bytes(buf: Ptr, num: Int32): Int32
 
 extern "X509_new" def c_X509_new(): Option Ptr
 extern "X509_free" def c_X509_free(x: Ptr): Void
-extern "X509_set_version" def c_X509_set_version(x: Ptr, version: Int): Int32
+extern "sdr_dtls_x509_set_version" def c_X509_set_version(x: Ptr, version: Int): Int32
 extern "X509_get_serialNumber" def c_X509_get_serialNumber(x: Ptr): Option Ptr
-extern "ASN1_INTEGER_set" def c_ASN1_INTEGER_set(a: Ptr, v: Int): Int32
+extern "sdr_dtls_asn1_integer_set" def c_ASN1_INTEGER_set(a: Ptr, v: Int): Int32
 extern "X509_getm_notBefore" def c_X509_getm_notBefore(x: Ptr): Option Ptr
 extern "X509_getm_notAfter" def c_X509_getm_notAfter(x: Ptr): Option Ptr
-extern "X509_gmtime_adj" def c_X509_gmtime_adj(s: Ptr, adj: Int): Option Ptr
+extern "sdr_dtls_x509_gmtime_adj" def c_X509_gmtime_adj(s: Ptr, adj: Int): Option Ptr
 extern "X509_set_pubkey" def c_X509_set_pubkey(x: Ptr, pkey: Ptr): Int32
 extern "X509_get_subject_name" def c_X509_get_subject_name(x: Ptr): Option Ptr
 extern "X509_NAME_add_entry_by_txt" def c_X509_NAME_add_entry_by_txt(
