@@ -49,43 +49,43 @@ use net.stream.ByteStream
 extern "sdr_tls_reactor_get" def c_tls_reactor_get(): GCHandle IoReactor
 extern "sdr_tls_reactor_cas" def c_tls_reactor_cas(h: GCHandle IoReactor): GCHandle IoReactor
 
-extern "sdr_tls_sock_listen" def c_tls_sock_listen(host: String, port: Int32, backlog: Int32, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_sock_listen" def c_tls_sock_listen(host: String, port: Int32, backlog: Int32, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_sock_local_port" def c_tls_sock_local_port(fd: Int): Int32
 extern "sdr_tls_sock_try_accept" def c_tls_sock_try_accept(listenFd: Int): Int
-extern "sdr_tls_sock_connect_iter_open" def c_tls_sock_connect_iter_open(host: String, port: Int32, errBuf: ScopedPtr, errCap: Int32): Int
-extern "sdr_tls_sock_connect_iter_next" def c_tls_sock_connect_iter_next(iter: Int, outInProg: ScopedPtr, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_sock_connect_iter_open" def c_tls_sock_connect_iter_open(host: String, port: Int32, errBuf: local Ptr, errCap: Int32): Int
+extern "sdr_tls_sock_connect_iter_next" def c_tls_sock_connect_iter_next(iter: Int, outInProg: local Ptr, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_sock_connect_iter_close" def c_tls_sock_connect_iter_close(iter: Int): Void
 extern "sdr_tls_sock_take_error" def c_tls_sock_take_error(fd: Int): Int32
-extern "sdr_tls_sock_try_read" def c_tls_sock_try_read(fd: Int, buf: ScopedPtr, cap: Int32): Int32
-extern "sdr_tls_sock_try_write" def c_tls_sock_try_write(fd: Int, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_tls_sock_try_read" def c_tls_sock_try_read(fd: Int, buf: local Ptr, cap: Int32): Int32
+extern "sdr_tls_sock_try_write" def c_tls_sock_try_write(fd: Int, buf: local Ptr, len: Int32): Int32
 extern "sdr_tls_sock_shutdown" def c_tls_sock_shutdown(fd: Int): Void
 extern "sdr_tls_sock_close" def c_tls_sock_close(fd: Int): Void
 
-extern "sdr_tls_server_ctx_new" def c_tls_server_ctx_new(chain: String, key: String, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_server_ctx_new" def c_tls_server_ctx_new(chain: String, key: String, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_ctx_up_ref" def c_tls_ctx_up_ref(ctx: Int): Int32
 extern "sdr_tls_ctx_free" def c_tls_ctx_free(ctx: Int): Void
-extern "sdr_tls_client_session_new" def c_tls_client_session_new(host: String, verify: Int32, errBuf: ScopedPtr, errCap: Int32): Int
-extern "sdr_tls_server_session_new" def c_tls_server_session_new(ctx: Int, errBuf: ScopedPtr, errCap: Int32): Int
+extern "sdr_tls_client_session_new" def c_tls_client_session_new(host: String, verify: Int32, errBuf: local Ptr, errCap: Int32): Int
+extern "sdr_tls_server_session_new" def c_tls_server_session_new(ctx: Int, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_session_free" def c_tls_session_free(sess: Int): Void
 
 extern "sdr_tls_bio_eof_in" def c_tls_bio_eof_in(sess: Int): Void
 extern "sdr_tls_handshake_step" def c_tls_handshake_step(sess: Int): Int32
 extern "sdr_tls_read_step" def c_tls_read_step(sess: Int, buf: Ptr, cap: Int32): Int32
-extern "sdr_tls_read_step" def c_tls_read_step_scoped(sess: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_read_step" def c_tls_read_step_scoped(sess: Int, buf: local Ptr, cap: Int32): Int32
 extern "sdr_tls_peek_step" def c_tls_peek_step(sess: Int, buf: Ptr, cap: Int32): Int32
-extern "sdr_tls_peek_step" def c_tls_peek_step_scoped(sess: Int, buf: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_peek_step" def c_tls_peek_step_scoped(sess: Int, buf: local Ptr, cap: Int32): Int32
 extern "sdr_tls_write_step" def c_tls_write_step(sess: Int, buf: Ptr, len: Int32): Int32
-extern "sdr_tls_write_step" def c_tls_write_step_scoped(sess: Int, buf: ScopedPtr, len: Int32): Int32
+extern "sdr_tls_write_step" def c_tls_write_step_scoped(sess: Int, buf: local Ptr, len: Int32): Int32
 extern "sdr_tls_write_str_step" def c_tls_write_str_step(sess: Int, payload: String, off: Int, len: Int32): Int32
 extern "sdr_tls_shutdown_step" def c_tls_shutdown_step(sess: Int): Int32
 
 extern "sdr_tls_ssl_pending" def c_tls_ssl_pending(sess: Int): Int32
 extern "sdr_tls_tx_has_pending" def c_tls_tx_has_pending(sess: Int): Int32
-extern "sdr_tls_tx_peek" def c_tls_tx_peek(sess: Int, dst: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_tx_peek" def c_tls_tx_peek(sess: Int, dst: local Ptr, cap: Int32): Int32
 extern "sdr_tls_tx_consume" def c_tls_tx_consume(sess: Int, count: Int32): Void
 extern "sdr_tls_bio_write_space" def c_tls_bio_write_space(sess: Int): Int32
-extern "sdr_tls_bio_feed_in" def c_tls_bio_feed_in(sess: Int, buf: ScopedPtr, len: Int32): Int32
-extern "sdr_tls_session_error" def c_tls_session_error(sess: Int, dst: ScopedPtr, cap: Int32): Int32
+extern "sdr_tls_bio_feed_in" def c_tls_bio_feed_in(sess: Int, buf: local Ptr, len: Int32): Int32
+extern "sdr_tls_session_error" def c_tls_session_error(sess: Int, dst: local Ptr, cap: Int32): Int32
 
 // ---- Shared Singleton `IoReactor` ----
 
