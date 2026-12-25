@@ -194,19 +194,20 @@ jobs:
               PERL_BIN="/c/Strawberry/perl/bin/perl.exe"
             fi
             "$PERL_BIN" Configure VC-WIN64A \
-              no-shared no-docs no-tests \
+              no-shared no-docs no-tests no-apps \
+              -FS \
               --prefix="$PREFIX_WIN" \
               --openssldir="$PREFIX_WIN/ssl"
             if command -v jom >/dev/null 2>&1 || choco install -y jom --no-progress >/dev/null 2>&1; then
               export PATH="/c/ProgramData/chocolatey/bin:$PATH"
-              MSYS_NO_PATHCONV=1 jom -j4 build_libs build_programs
+              MSYS_NO_PATHCONV=1 jom -j4 build_libs
             else
-              MSYS_NO_PATHCONV=1 nmake build_libs build_programs
+              MSYS_NO_PATHCONV=1 nmake build_libs
             fi
-            MSYS_NO_PATHCONV=1 nmake install_sw
+            MSYS_NO_PATHCONV=1 nmake install_dev
           )
           rm -rf "$SRC"
-          ls -lh "$HOME/.sidra/deps/openssl-win/lib" "$HOME/.sidra/deps/openssl-win/bin"
+          ls -lh "$HOME/.sidra/deps/openssl-win/lib"
 
       - name: Resolve Sidra compiler commit
         id: sidra-rev
@@ -239,7 +240,9 @@ jobs:
       - name: Add Sidra & OpenSSL CLI to PATH
         run: |
           echo "$HOME/.sidra/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.sidra/deps/openssl-win/bin" >> "$GITHUB_PATH"
+          if [ -d "/c/Program Files/OpenSSL/bin" ]; then
+            echo "/c/Program Files/OpenSSL/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Typecheck & test suite (Windows)
         run: |
