@@ -45,7 +45,22 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#if defined(__has_include) && __has_include(<netinet6/in6_var.h>)
 #include <netinet6/in6_var.h>
+#else
+#ifndef SIOCGIFAFLAG_IN6
+#define SIOCGIFAFLAG_IN6 0xc1206949UL
+#endif
+struct sdr_darwin_in6_ifreq {
+    char ifr_name[IFNAMSIZ];
+    union {
+        struct sockaddr_in6 ifru_addr;
+        int ifru_flags6;
+        uint8_t ifru_pad[272];
+    } ifr_ifru;
+};
+#define in6_ifreq sdr_darwin_in6_ifreq
+#endif
 #endif
 #endif
 
@@ -572,7 +587,7 @@ int32_t sdr_udp_list_if_addrs(int32_t want_family, uint8_t *out_buf, int32_t max
                 struct in6_ifreq ifr6;
                 memset(&ifr6, 0, sizeof(ifr6));
                 snprintf(ifr6.ifr_name, sizeof(ifr6.ifr_name), "%s", ifa->ifa_name);
-                memcpy(&ifr6.ifr_addr, sa6, sizeof(*sa6));
+                memcpy(&ifr6.ifr_ifru.ifru_addr, sa6, sizeof(*sa6));
                 if (ioctl(ctl_fd, SIOCGIFAFLAG_IN6, &ifr6) == 0) {
                     int f6 = ifr6.ifr_ifru.ifru_flags6;
                     usable = ((f6 & 31) == 0) ? 1 : 0;
