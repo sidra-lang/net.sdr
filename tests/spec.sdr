@@ -39,7 +39,7 @@ use net.quic.{
     QuicServer, QuicConn, QuicStream, quicServerBind, quicServerLocalPort, quicServerFingerprint,
     quicServerPunch, quicConnChannelBinding, quicServerGatherSrflx, quicServerGatherSrflxMulti,
     quicServerAcceptConn, quicServerClose, quicConnect, quicConnOpenStream,
-    quicConnAcceptStream, quicConnPeerFingerprint, quicConnIsClosed, quicConnClose,
+    quicConnAcceptStream, quicConnPeerFingerprint, quicConnNegotiatedGroup, quicConnIsClosed, quicConnClose,
     quicStreamRead, quicStreamWrite, quicStreamConclude, quicStreamClose
 }
 use net.dtls.{
@@ -2109,6 +2109,8 @@ def testQuicStunDemuxAndMultiStream(): Result Void String = {
         assertTrue("unique exporter", strLen(binding) == 32 && binding != @last)?;
         last <- binding;
         assertEqStr("same exporter", binding, quicConnChannelBinding(peer)?)?;
+        assertTrue("client negotiated PQ group X25519MLKEM768", quicConnNegotiatedGroup(client) == Some("X25519MLKEM768"))?;
+        assertTrue("server negotiated PQ group X25519MLKEM768", quicConnNegotiatedGroup(peer) == Some("X25519MLKEM768"))?;
         quicConnClose(client);
         quicConnClose(peer);
         assertTrue("no stale exporter", match quicConnChannelBinding(peer) { Err(_) -> true, _ -> false })?

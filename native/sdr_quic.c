@@ -213,6 +213,17 @@ static int verify_any_cb(int preverify, X509_STORE_CTX *ctx) {
     return 1;
 }
 
+static void q_configure_pq_groups(SSL_CTX *ctx) {
+    if (!ctx) return;
+    // Explicitly prioritize FIPS 203 Hybrid PQ key exchange (X25519MLKEM768)
+    // on OpenSSL 3.5+ / 4.x, with classical fallback for older peers.
+    if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+        ERR_clear_error();
+        (void)SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384");
+        ERR_clear_error();
+    }
+}
+
 static int make_ephemeral_cert(EVP_PKEY **out_key, X509 **out_cert, char fp_colon[96]) {
     EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     if (!pctx) { q_set_ssl_err("EVP_PKEY_CTX_new_id"); return 0; }
@@ -490,6 +501,7 @@ int64_t sdr_quic_server_new(const char *alpn, char *fp_out, int32_t fp_cap) {
     }
     X509_free(cert);
     EVP_PKEY_free(key);
+    q_configure_pq_groups(ep->ctx);
     SSL_CTX_set_alpn_select_cb(ep->ctx, alpn_select_cb, ep);
 
     BIO *b_int = NULL, *b_ext = NULL;
@@ -570,6 +582,7 @@ int64_t sdr_quic_client_new(const char *alpn, const char *remote_ip, int32_t rem
 #endif
         SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, NULL);
     }
+    q_configure_pq_groups(ep->ctx);
 
     BIO *b_int = NULL, *b_ext = NULL;
     if (!setup_dgram_pair(&b_int, &b_ext)) {
@@ -934,6 +947,29 @@ int32_t sdr_quic_conn_peer_fp(int64_t conn_h, char *out_buf, int32_t out_cap) {
             ok = 1;
         }
         X509_free(cert);
+    }
+    q_mu_unlock(&c->ep->mu);
+    release_conn_ref(c);
+    return ok;
+}
+
+int32_t sdr_quic_conn_negotiated_group(int64_t conn_h, char *out_buf, int32_t out_cap) {
+    if (!out_buf || out_cap < 16) return 0;
+    out_buf[0] = '\0';
+    sdr_quic_conn_t *c = get_conn_ref(conn_h);
+    if (!c) return 0;
+    int32_t ok = 0;
+    q_mu_lock(&c->ep->mu);
+    if (c->ssl && SSL_is_init_finished(c->ssl)) {
+        int gid = (int)SSL_get_negotiated_group(c->ssl);
+        if (gid != NID_undef && gid > 0) {
+            const char *name = SSL_group_to_name(c->ssl, gid);
+            if (!name || !*name) name = OBJ_nid2sn(gid);
+            if (name && *name) {
+                snprintf(out_buf, (size_t)out_cap, "%s", name);
+                ok = 1;
+            }
+        }
     }
     q_mu_unlock(&c->ep->mu);
     release_conn_ref(c);

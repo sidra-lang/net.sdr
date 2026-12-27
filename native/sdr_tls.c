@@ -683,6 +683,16 @@ static int sdr_tls_attach_bio_pair(SSL *ssl, BIO **out_net_bio, char *err_buf, i
     return 1;
 }
 
+static void sdr_tls_configure_pq_groups(SSL_CTX *ctx)
+{
+    if (!ctx) return;
+    if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+        ERR_clear_error();
+        (void)SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384");
+        ERR_clear_error();
+    }
+}
+
 int64_t sdr_tls_server_ctx_new(const char *chain, const char *key, char *err_buf, int32_t err_cap)
 {
     sdr_tls_copy_str(err_buf, err_cap, "");
@@ -706,6 +716,7 @@ int64_t sdr_tls_server_ctx_new(const char *chain, const char *key, char *err_buf
         SSL_CTX_free(ctx);
         return 0;
     }
+    sdr_tls_configure_pq_groups(ctx);
     ERR_clear_error();
     return (int64_t)(intptr_t)ctx;
 }
@@ -744,6 +755,7 @@ int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_b
         SSL_CTX_free(ctx);
         return 0;
     }
+    sdr_tls_configure_pq_groups(ctx);
     if (verify != 0) {
         if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
             sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths failed");
