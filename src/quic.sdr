@@ -44,6 +44,7 @@ extern "sdr_quic_conn_open_stream" def c_quic_conn_open_stream(connH: Int64): In
 extern "sdr_quic_conn_accept_stream" def c_quic_conn_accept_stream(connH: Int64): Int64
 extern "sdr_quic_conn_channel_binding" def c_quic_binding(connH: Int64, out: Ptr): Int32
 extern "sdr_quic_conn_peer_fp" def c_quic_conn_peer_fp(connH: Int64, outBuf: Ptr, outCap: Int32): Int32
+extern "sdr_quic_conn_negotiated_group" def c_quic_conn_negotiated_group(connH: Int64, outBuf: Ptr, outCap: Int32): Int32
 extern "sdr_quic_conn_is_closed" def c_quic_conn_is_closed(connH: Int64): Int32
 extern "sdr_quic_stream_read_ex" def c_quic_stream_read_ex(streamH: Int64, buf: Ptr, cap: Int32, isPeek: Int32): Int32
 extern "sdr_quic_stream_write" def c_quic_stream_write(streamH: Int64, buf: Ptr, len: Int32): Int32
@@ -589,6 +590,14 @@ pub def quicConnChannelBinding(conn: QuicConn): Result String String = {
 pub def quicConnPeerFingerprint(conn: QuicConn): Option String = {
     let buf = allocBytes(128);
     if (i32ToInt(c_quic_conn_peer_fp(conn.connHandle, buf, intToI32(128))) != 0) {
+        Some(toString(buf))
+    } else None
+}
+
+/// Return the negotiated TLS 1.3 key exchange group name (e.g. `"X25519MLKEM768"`).
+pub def quicConnNegotiatedGroup(conn: QuicConn): Option String = {
+    let buf = allocBytes(128);
+    if (i32ToInt(c_quic_conn_negotiated_group(conn.connHandle, buf, intToI32(128))) != 0) {
         Some(toString(buf))
     } else None
 }
