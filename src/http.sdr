@@ -7,748 +7,748 @@ use std.str.{intToStr, parseInt, strTrim, strSplitChar}
 use sys.ffi.{withBytes, byteAt, sliceToString}
 use sys.net.tcpConnect
 use net.stream.{
-    ByteStream,
-    streamReadPtr, streamPeekPtr, streamReadExactPtr, streamWrite, streamClose
+  ByteStream,
+  streamReadPtr, streamPeekPtr, streamReadExactPtr, streamWrite, streamClose
 }
 use net.tls.tlsConnectWithTimeout
 
 pub data HttpHeader {
-    HttpHeader(String, String),
+  HttpHeader(String, String),
 }
 
 pub data HttpResponse {
-    MkHttpResponse {
-        status: Int,
-        headers: List HttpHeader,
-        body: String,
-    },
+  MkHttpResponse {
+    status: Int,
+    headers: List HttpHeader,
+    body: String,
+  },
 }
 
 pub data ParsedUrl {
-    MkParsedUrl {
-        scheme: String,
-        host: String,
-        port: Int,
-        path: String,
-    },
+  MkParsedUrl {
+    scheme: String,
+    host: String,
+    port: Int,
+    path: String,
+  },
 }
 
 verified def asciiLower(s: String): String = {
-    let out = bufNew();
-    let n = strLen(s);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        let c = strByteAt(s, idx);
-        let lc = if (c >= 65 && c <= 90) c + 32 else c;
-        bufPushByte(out, lc);
-        cellSet(i, idx + 1)
-    };
-    bufToString(out)
+  let out = bufNew();
+  let n = strLen(s);
+  let i = cellNew(0);
+  while (cellGet(i) < n)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    let c = strByteAt(s, idx);
+    let lc = if (c >= 65 && c <= 90) c + 32 else c;
+    bufPushByte(out, lc);
+    cellSet(i, idx + 1)
+  };
+  bufToString(out)
 }
 
 verified def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
 
 verified def parsePortStr(s: String): Result Int String
-    ensures res -> match res {
-        Ok(p) -> p >= 1 && p <= 65535,
-        Err(_) -> true,
-    }
+  ensures res -> match res {
+    Ok(p) -> p >= 1 && p <= 65535,
+    Err(_) -> true,
+  }
 = {
-    let n = strLen(s);
-    if (n == 0 || n > 5) Err("invalid URL port: " + s)
-    else {
-        let acc = cellNew(0);
-        let i = cellNew(0);
-        let bad = cellNew(false);
-        while (cellGet(i) < n && !cellGet(bad))
-            invariant 0 <= cellGet(i) && cellGet(i) <= n
-            invariant cellGet(acc) >= 0 && cellGet(acc) <= 99999
-            decreases (n - cellGet(i)) + (if (cellGet(bad)) 0 else 1)
-        {
-            let b = strByteAt(s, cellGet(i));
-            if (isDigitByte(b)) {
-                let next = cellGet(acc) * 10 + (b - 48);
-                if (next > 65535) {
-                    cellSet(bad, true)
-                } else {
-                    cellSet(acc, next);
-                    cellSet(i, cellGet(i) + 1)
-                }
-            } else {
-                cellSet(bad, true)
-            }
-        };
-        if (cellGet(bad)) Err("invalid URL port: " + s)
-        else {
-            let p = cellGet(acc);
-            if (p < 1 || p > 65535) Err("URL port out of range (1..65535): " + s)
-            else Ok(p)
+  let n = strLen(s);
+  if (n == 0 || n > 5) Err("invalid URL port: " + s)
+  else {
+    let acc = cellNew(0);
+    let i = cellNew(0);
+    let bad = cellNew(false);
+    while (cellGet(i) < n && !cellGet(bad))
+      invariant 0 <= cellGet(i) && cellGet(i) <= n
+      invariant cellGet(acc) >= 0 && cellGet(acc) <= 99999
+      decreases(n - cellGet(i)) + (if (cellGet(bad)) 0 else 1)
+    {
+      let b = strByteAt(s, cellGet(i));
+      if (isDigitByte(b)) {
+        let next = cellGet(acc) * 10 + (b - 48);
+        if (next > 65535) {
+          cellSet(bad, true)
+        } else {
+          cellSet(acc, next);
+          cellSet(i, cellGet(i) + 1)
         }
+      } else {
+        cellSet(bad, true)
+      }
+    };
+    if (cellGet(bad)) Err("invalid URL port: " + s)
+    else {
+      let p = cellGet(acc);
+      if (p < 1 || p > 65535) Err("URL port out of range (1..65535): " + s)
+      else Ok(p)
     }
+  }
 }
 
 verified def matchUrlSchemePort(raw: String, sEnd: Int): Int
-    requires sEnd >= 0 && sEnd <= strLen(raw)
-    ensures res -> res == 0 || res == 80 || res == 443
+  requires sEnd >= 0 && sEnd <= strLen(raw)
+  ensures res -> res == 0 || res == 80 || res == 443
 = if (sEnd == 2) {
-    let b0 = strByteAt(raw, 0) | 32;
-    let b1 = strByteAt(raw, 1) | 32;
-    if (b0 == 119 && b1 == 115) 80 else 0
+  let b0 = strByteAt(raw, 0) | 32;
+  let b1 = strByteAt(raw, 1) | 32;
+  if (b0 == 119 && b1 == 115) 80 else 0
 } else if (sEnd == 3) {
-    let b0 = strByteAt(raw, 0) | 32;
-    let b1 = strByteAt(raw, 1) | 32;
-    let b2 = strByteAt(raw, 2) | 32;
-    if (b0 == 119 && b1 == 115 && b2 == 115) 443 else 0
+  let b0 = strByteAt(raw, 0) | 32;
+  let b1 = strByteAt(raw, 1) | 32;
+  let b2 = strByteAt(raw, 2) | 32;
+  if (b0 == 119 && b1 == 115 && b2 == 115) 443 else 0
 } else if (sEnd == 4) {
-    let b0 = strByteAt(raw, 0) | 32;
-    let b1 = strByteAt(raw, 1) | 32;
-    let b2 = strByteAt(raw, 2) | 32;
-    let b3 = strByteAt(raw, 3) | 32;
-    if (b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112) 80 else 0
+  let b0 = strByteAt(raw, 0) | 32;
+  let b1 = strByteAt(raw, 1) | 32;
+  let b2 = strByteAt(raw, 2) | 32;
+  let b3 = strByteAt(raw, 3) | 32;
+  if (b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112) 80 else 0
 } else if (sEnd == 5) {
-    let b0 = strByteAt(raw, 0) | 32;
-    let b1 = strByteAt(raw, 1) | 32;
-    let b2 = strByteAt(raw, 2) | 32;
-    let b3 = strByteAt(raw, 3) | 32;
-    let b4 = strByteAt(raw, 4) | 32;
-    if (b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112 && b4 == 115) 443 else 0
+  let b0 = strByteAt(raw, 0) | 32;
+  let b1 = strByteAt(raw, 1) | 32;
+  let b2 = strByteAt(raw, 2) | 32;
+  let b3 = strByteAt(raw, 3) | 32;
+  let b4 = strByteAt(raw, 4) | 32;
+  if (b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112 && b4 == 115) 443 else 0
 } else 0
 
 pub verified def parseUrl(raw: String): Result ParsedUrl String
-    ensures res -> match res {
-        Ok(u) -> u.port >= 1 && u.port <= 65535 && strLen(u.host) > 0 && strLen(u.path) > 0,
-        Err(_) -> true,
-    }
+  ensures res -> match res {
+    Ok(u) -> u.port >= 1 && u.port <= 65535 && strLen(u.host) > 0 && strLen(u.path) > 0,
+    Err(_) -> true,
+  }
 = {
-    let n = strLen(raw);
-    let schemeEnd = cellNew(-1);
-    let i = cellNew(0);
-    while (cellGet(i) < n - 2 && cellGet(schemeEnd) < 0)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        invariant cellGet(schemeEnd) < 0 || (0 <= cellGet(schemeEnd) && cellGet(schemeEnd) < n - 2)
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        if (strByteAt(raw, idx) == 58 && strByteAt(raw, idx + 1) == 47 && strByteAt(raw, idx + 2) == 47) {
-            cellSet(schemeEnd, idx)
-        } else ();
-        cellSet(i, idx + 1)
-    };
-    let sEnd = cellGet(schemeEnd);
-    if (sEnd <= 0) {
-        Err("missing URL scheme: " + raw)
+  let n = strLen(raw);
+  let schemeEnd = cellNew(-1);
+  let i = cellNew(0);
+  while (cellGet(i) < n - 2 && cellGet(schemeEnd) < 0)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    invariant cellGet(schemeEnd) < 0 || (0 <= cellGet(schemeEnd) && cellGet(schemeEnd) < n - 2)
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    if (strByteAt(raw, idx) == 58 && strByteAt(raw, idx + 1) == 47 && strByteAt(raw, idx + 2) == 47) {
+      cellSet(schemeEnd, idx)
+    } else ();
+    cellSet(i, idx + 1)
+  };
+  let sEnd = cellGet(schemeEnd);
+  if (sEnd <= 0) {
+    Err("missing URL scheme: " + raw)
+  } else {
+    let scheme = asciiLower(strSlice(raw, 0, sEnd));
+    let defPort = matchUrlSchemePort(raw, sEnd);
+    if (defPort == 0) {
+      Err("unsupported URL scheme: " + scheme)
     } else {
-        let scheme = asciiLower(strSlice(raw, 0, sEnd));
-        let defPort = matchUrlSchemePort(raw, sEnd);
-        if (defPort == 0) {
-            Err("unsupported URL scheme: " + scheme)
+      let authStart = sEnd + 3;
+      let authEndCell = cellNew(n);
+      let j = cellNew(authStart);
+      while (cellGet(j) < n && cellGet(authEndCell) == n)
+        invariant authStart <= cellGet(j) && cellGet(j) <= n
+        invariant authStart <= cellGet(authEndCell) && cellGet(authEndCell) <= n
+        decreases(n - cellGet(j)) + (if (cellGet(authEndCell) == n) 1 else 0)
+      {
+        let idx = cellGet(j);
+        let b = strByteAt(raw, idx);
+        if (b == 47 || b == 63 || b == 35) {
+          cellSet(authEndCell, idx)
+        } else ();
+        cellSet(j, idx + 1)
+      };
+      let authEnd = cellGet(authEndCell);
+      let authLen = authEnd - authStart;
+      if (authLen <= 0) {
+        Err("missing URL host: " + raw)
+      } else {
+        let authority = strSlice(raw, authStart, authEnd);
+        let aLen = strLen(authority);
+        let path =
+          if (authEnd == n) "/"
+          else if (strByteAt(raw, authEnd) == 47) strSlice(raw, authEnd, n)
+          else strConcat("/", strSlice(raw, authEnd, n));
+        if (strLen(path) <= 0) {
+          Err("empty URL path")
+        } else if (aLen > 0 && strByteAt(authority, 0) == 91) {
+          let rb = cellNew(-1);
+          let k = cellNew(1);
+          while (cellGet(k) < aLen && cellGet(rb) < 0)
+            invariant 1 <= cellGet(k) && cellGet(k) <= aLen
+            invariant cellGet(rb) < 0 || (1 <= cellGet(rb) && cellGet(rb) < cellGet(k))
+            decreases(aLen - cellGet(k)) + (if (cellGet(rb) < 0) 1 else 0)
+          {
+            let idx = cellGet(k);
+            if (strByteAt(authority, idx) == 93) cellSet(rb, idx) else ();
+            cellSet(k, idx + 1)
+          };
+          let closeIdx = cellGet(rb);
+          if (closeIdx <= 1) {
+            Err("invalid IPv6 host in URL: " + raw)
+          } else {
+            let host = strSlice(authority, 1, closeIdx);
+            if (strLen(host) <= 0) {
+              Err("empty IPv6 host in URL: " + raw)
+            } else if (closeIdx + 1 == aLen) {
+              Ok(MkParsedUrl { scheme: scheme, host: host, port: defPort, path: path })
+            } else if (strByteAt(authority, closeIdx + 1) == 58) {
+              match parsePortStr(strSlice(authority, closeIdx + 2, aLen)) {
+                Err(e) -> Err(e),
+                Ok(p) -> Ok(MkParsedUrl { scheme: scheme, host: host, port: p, path: path }),
+              }
+            } else {
+              Err("unexpected trailing characters after IPv6 host: " + raw)
+            }
+          }
         } else {
-                let authStart = sEnd + 3;
-                let authEndCell = cellNew(n);
-                let j = cellNew(authStart);
-                while (cellGet(j) < n && cellGet(authEndCell) == n)
-                    invariant authStart <= cellGet(j) && cellGet(j) <= n
-                    invariant authStart <= cellGet(authEndCell) && cellGet(authEndCell) <= n
-                    decreases (n - cellGet(j)) + (if (cellGet(authEndCell) == n) 1 else 0)
-                {
-                    let idx = cellGet(j);
-                    let b = strByteAt(raw, idx);
-                    if (b == 47 || b == 63 || b == 35) {
-                        cellSet(authEndCell, idx)
-                    } else ();
-                    cellSet(j, idx + 1)
-                };
-                let authEnd = cellGet(authEndCell);
-                let authLen = authEnd - authStart;
-                if (authLen <= 0) {
-                    Err("missing URL host: " + raw)
-                } else {
-                    let authority = strSlice(raw, authStart, authEnd);
-                    let aLen = strLen(authority);
-                    let path =
-                        if (authEnd == n) "/"
-                        else if (strByteAt(raw, authEnd) == 47) strSlice(raw, authEnd, n)
-                        else strConcat("/", strSlice(raw, authEnd, n));
-                    if (strLen(path) <= 0) {
-                        Err("empty URL path")
-                    } else if (aLen > 0 && strByteAt(authority, 0) == 91) {
-                        let rb = cellNew(-1);
-                        let k = cellNew(1);
-                        while (cellGet(k) < aLen && cellGet(rb) < 0)
-                            invariant 1 <= cellGet(k) && cellGet(k) <= aLen
-                            invariant cellGet(rb) < 0 || (1 <= cellGet(rb) && cellGet(rb) < cellGet(k))
-                            decreases (aLen - cellGet(k)) + (if (cellGet(rb) < 0) 1 else 0)
-                        {
-                            let idx = cellGet(k);
-                            if (strByteAt(authority, idx) == 93) cellSet(rb, idx) else ();
-                            cellSet(k, idx + 1)
-                        };
-                        let closeIdx = cellGet(rb);
-                        if (closeIdx <= 1) {
-                            Err("invalid IPv6 host in URL: " + raw)
-                        } else {
-                            let host = strSlice(authority, 1, closeIdx);
-                            if (strLen(host) <= 0) {
-                                Err("empty IPv6 host in URL: " + raw)
-                            } else if (closeIdx + 1 == aLen) {
-                                Ok(MkParsedUrl { scheme: scheme, host: host, port: defPort, path: path })
-                            } else if (strByteAt(authority, closeIdx + 1) == 58) {
-                                match parsePortStr(strSlice(authority, closeIdx + 2, aLen)) {
-                                    Err(e) -> Err(e),
-                                    Ok(p) -> Ok(MkParsedUrl { scheme: scheme, host: host, port: p, path: path }),
-                                }
-                            } else {
-                                Err("unexpected trailing characters after IPv6 host: " + raw)
-                            }
-                        }
-                    } else {
-                        let colon = cellNew(-1);
-                        let k = cellNew(0);
-                        while (cellGet(k) < aLen && cellGet(colon) < 0)
-                            invariant 0 <= cellGet(k) && cellGet(k) <= aLen
-                            invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(k))
-                            decreases (aLen - cellGet(k)) + (if (cellGet(colon) < 0) 1 else 0)
-                        {
-                            let idx = cellGet(k);
-                            if (strByteAt(authority, idx) == 58) cellSet(colon, idx) else ();
-                            cellSet(k, idx + 1)
-                        };
-                        let cIdx = cellGet(colon);
-                        if (cIdx < 0) {
-                            Ok(MkParsedUrl { scheme: scheme, host: authority, port: defPort, path: path })
-                        } else if (cIdx == 0) {
-                            Err("empty URL host before port: " + raw)
-                        } else {
-                            let host = strSlice(authority, 0, cIdx);
-                            if (strLen(host) <= 0) {
-                                Err("empty URL host: " + raw)
-                            } else {
-                                match parsePortStr(strSlice(authority, cIdx + 1, aLen)) {
-                                    Err(e) -> Err(e),
-                                    Ok(p) -> Ok(MkParsedUrl { scheme: scheme, host: host, port: p, path: path }),
-                                }
-                            }
-                        }
-                    }
-                }
+          let colon = cellNew(-1);
+          let k = cellNew(0);
+          while (cellGet(k) < aLen && cellGet(colon) < 0)
+            invariant 0 <= cellGet(k) && cellGet(k) <= aLen
+            invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(k))
+            decreases(aLen - cellGet(k)) + (if (cellGet(colon) < 0) 1 else 0)
+          {
+            let idx = cellGet(k);
+            if (strByteAt(authority, idx) == 58) cellSet(colon, idx) else ();
+            cellSet(k, idx + 1)
+          };
+          let cIdx = cellGet(colon);
+          if (cIdx < 0) {
+            Ok(MkParsedUrl { scheme: scheme, host: authority, port: defPort, path: path })
+          } else if (cIdx == 0) {
+            Err("empty URL host before port: " + raw)
+          } else {
+            let host = strSlice(authority, 0, cIdx);
+            if (strLen(host) <= 0) {
+              Err("empty URL host: " + raw)
+            } else {
+              match parsePortStr(strSlice(authority, cIdx + 1, aLen)) {
+                Err(e) -> Err(e),
+                Ok(p) -> Ok(MkParsedUrl { scheme: scheme, host: host, port: p, path: path }),
+              }
+            }
+          }
         }
+      }
     }
+  }
 }
 
 verified def hexUpperByte(nib: Int): Int
-    requires nib >= 0 && nib < 16
-    ensures res -> (res >= 48 && res <= 57) || (res >= 65 && res <= 70)
+  requires nib >= 0 && nib < 16
+  ensures res -> (res >= 48 && res <= 57) || (res >= 65 && res <= 70)
 = if (nib < 10) 48 + nib else 55 + nib
 
 verified def isUnreservedByte(b: Int): Bool =
-    (b >= 65 && b <= 90) ||
-    (b >= 97 && b <= 122) ||
-    (b >= 48 && b <= 57) ||
-    b == 45 || b == 46 || b == 95 || b == 126
+  (b >= 65 && b <= 90) ||
+  (b >= 97 && b <= 122) ||
+  (b >= 48 && b <= 57) ||
+  b == 45 || b == 46 || b == 95 || b == 126
 
 pub verified def urlEncode(s: String): String = {
-    let out = bufNew();
-    let n = strLen(s);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        let b = strByteAt(s, idx) & 255;
-        if (isUnreservedByte(b)) {
-            bufPushByte(out, b)
-        } else {
-            bufPushByte(out, 37);
-            bufPushByte(out, hexUpperByte((b >>> 4) & 15));
-            bufPushByte(out, hexUpperByte(b & 15))
-        };
-        cellSet(i, idx + 1)
+  let out = bufNew();
+  let n = strLen(s);
+  let i = cellNew(0);
+  while (cellGet(i) < n)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    let b = strByteAt(s, idx) & 255;
+    if (isUnreservedByte(b)) {
+      bufPushByte(out, b)
+    } else {
+      bufPushByte(out, 37);
+      bufPushByte(out, hexUpperByte((b >>> 4) & 15));
+      bufPushByte(out, hexUpperByte(b & 15))
     };
-    bufToString(out)
+    cellSet(i, idx + 1)
+  };
+  bufToString(out)
 }
 
 pub verified def httpHeaderGet(headers: List HttpHeader, name: String): Option String = {
-    let targetLower = asciiLower(name);
-    let cur = cellNew(headers);
-    let found: Cell (Option String) = cellNew(None);
-    while (match (cellGet(found), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
-        match cellGet(cur) {
-            Cons(HttpHeader(k, v), rest) -> {
-                if (asciiLower(k) == targetLower) cellSet(found, Some(v)) else ();
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    cellGet(found)
+  let targetLower = asciiLower(name);
+  let cur = cellNew(headers);
+  let found: Cell (Option String) = cellNew(None);
+  while (match (cellGet(found), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
+    match cellGet(cur) {
+      Cons(HttpHeader(k, v), rest) -> {
+        if (asciiLower(k) == targetLower) cellSet(found, Some(v)) else ();
+        cellSet(cur, rest)
+      },
+      Nil -> (),
+    }
+  };
+  cellGet(found)
 }
 
 pub verified def parseStatusLine(line: String): Result Int String = {
-    let trimmed = strTrim(line);
-    let n = strLen(trimmed);
-    let sp1 = cellNew(-1);
-    let sp2 = cellNew(-1);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        invariant cellGet(sp1) < 0 || (0 <= cellGet(sp1) && cellGet(sp1) < cellGet(i))
-        invariant cellGet(sp2) < 0 || (cellGet(sp1) >= 0 && cellGet(sp1) < cellGet(sp2) && cellGet(sp2) < cellGet(i))
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        if (strByteAt(trimmed, idx) == 32) {
-            if (cellGet(sp1) < 0) cellSet(sp1, idx)
-            else if (cellGet(sp2) < 0) cellSet(sp2, idx)
-            else ()
-        } else ();
-        cellSet(i, idx + 1)
-    };
-    let s1 = cellGet(sp1);
-    if (s1 < 0) Err("malformed HTTP status line: " + trimmed)
-    else {
-        let s2 = if (cellGet(sp2) > s1) cellGet(sp2) else n;
-        parseInt(strSlice(trimmed, s1 + 1, s2))
-    }
+  let trimmed = strTrim(line);
+  let n = strLen(trimmed);
+  let sp1 = cellNew(-1);
+  let sp2 = cellNew(-1);
+  let i = cellNew(0);
+  while (cellGet(i) < n)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    invariant cellGet(sp1) < 0 || (0 <= cellGet(sp1) && cellGet(sp1) < cellGet(i))
+    invariant cellGet(sp2) < 0 || (cellGet(sp1) >= 0 && cellGet(sp1) < cellGet(sp2) && cellGet(sp2) < cellGet(i))
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    if (strByteAt(trimmed, idx) == 32) {
+      if (cellGet(sp1) < 0) cellSet(sp1, idx)
+      else if (cellGet(sp2) < 0) cellSet(sp2, idx)
+      else ()
+    } else ();
+    cellSet(i, idx + 1)
+  };
+  let s1 = cellGet(sp1);
+  if (s1 < 0) Err("malformed HTTP status line: " + trimmed)
+  else {
+    let s2 = if (cellGet(sp2) > s1) cellGet(sp2) else n;
+    parseInt(strSlice(trimmed, s1 + 1, s2))
+  }
 }
 
 verified def parseSingleHeader(line: String): Option HttpHeader = {
-    let trimmed = strTrim(line);
-    let n = strLen(trimmed);
-    let colon = cellNew(-1);
-    let i = cellNew(0);
-    while (cellGet(i) < n && cellGet(colon) < 0)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(i))
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        if (strByteAt(trimmed, idx) == 58) cellSet(colon, idx) else ();
-        cellSet(i, idx + 1)
-    };
-    let cIdx = cellGet(colon);
-    if (cIdx > 0) {
-        let k = strTrim(strSlice(trimmed, 0, cIdx));
-        let v = strTrim(strSlice(trimmed, cIdx + 1, n));
-        Some(HttpHeader(k, v))
-    } else {
-        None
-    }
+  let trimmed = strTrim(line);
+  let n = strLen(trimmed);
+  let colon = cellNew(-1);
+  let i = cellNew(0);
+  while (cellGet(i) < n && cellGet(colon) < 0)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(i))
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    if (strByteAt(trimmed, idx) == 58) cellSet(colon, idx) else ();
+    cellSet(i, idx + 1)
+  };
+  let cIdx = cellGet(colon);
+  if (cIdx > 0) {
+    let k = strTrim(strSlice(trimmed, 0, cIdx));
+    let v = strTrim(strSlice(trimmed, cIdx + 1, n));
+    Some(HttpHeader(k, v))
+  } else {
+    None
+  }
 }
 
 pub verified def parseHeadersList(lines: List String): List HttpHeader = {
-    let rev: Cell (List HttpHeader) = cellNew(Nil);
-    let cur = cellNew(lines);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(line, rest) -> {
-                match parseSingleHeader(line) {
-                    Some(h) -> cellSet(rev, Cons(h, cellGet(rev))),
-                    None -> (),
-                };
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    let out: Cell (List HttpHeader) = cellNew(Nil);
-    let rcur = cellNew(cellGet(rev));
-    while (match cellGet(rcur) { Nil -> false, _ -> true }) {
-        match cellGet(rcur) {
-            Cons(h, rest) -> {
-                cellSet(out, Cons(h, cellGet(out)));
-                cellSet(rcur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    cellGet(out)
+  let rev: Cell (List HttpHeader) = cellNew(Nil);
+  let cur = cellNew(lines);
+  while (match cellGet(cur) { Nil -> false, _ -> true }) {
+    match cellGet(cur) {
+      Cons(line, rest) -> {
+        match parseSingleHeader(line) {
+          Some(h) -> cellSet(rev, Cons(h, cellGet(rev))),
+          None -> (),
+        };
+        cellSet(cur, rest)
+      },
+      Nil -> (),
+    }
+  };
+  let out: Cell (List HttpHeader) = cellNew(Nil);
+  let rcur = cellNew(cellGet(rev));
+  while (match cellGet(rcur) { Nil -> false, _ -> true }) {
+    match cellGet(rcur) {
+      Cons(h, rest) -> {
+        cellSet(out, Cons(h, cellGet(out)));
+        cellSet(rcur, rest)
+      },
+      Nil -> (),
+    }
+  };
+  cellGet(out)
 }
 
 def (ByteStream s) => readHttpHeaderBlock(stream: s): Result String String = {
-    let out = bufNew();
-    let chunkCap = 4096;
-    withBytes(chunkCap, (chunk) -> {
-        let count = cell 0;
-        let state = cell 0;
-        let failed = cell false;
-        let err = cell "";
-        while (@state < 4 && @count < 65536 && !@failed) {
-            match streamPeekPtr(stream, chunk, chunkCap) {
-                Err(e) -> { err <- e; failed <- true },
-                Ok(n) ->
-                    if (n == 0) {
-                        err <- "connection closed while reading HTTP headers";
-                        failed <- true
-                    } else {
-                        let take = cell 0;
-                        let i = cell 0;
-                        while (@i < n && @state < 4) {
-                            let idx = @i;
-                            let b = byteAt(chunk, idx);
-                            let st = @state;
-                            if (st == 0 && b == 13) state <- 1
-                            else if (st == 1 && b == 10) state <- 2
-                            else if (st == 2 && b == 13) state <- 3
-                            else if (st == 3 && b == 10) state <- 4
-                            else if (b == 13) state <- 1
-                            else state <- 0;
-                            take <- idx + 1;
-                            i <- idx + 1
-                        };
-                        let consume = @take;
-                        match streamReadExactPtr(stream, chunk, consume) {
-                            Err(e2) -> { err <- e2; failed <- true },
-                            Ok(_) -> {
-                                bufPushPtr(out, chunk, consume);
-                                count <- @count + consume
-                            },
-                        }
-                    },
+  let out = bufNew();
+  let chunkCap = 4096;
+  withBytes(chunkCap, (chunk) -> {
+    let count = cell 0;
+    let state = cell 0;
+    let failed = cell false;
+    let err = cell "";
+    while (@state < 4 && @count < 65536 && !@failed) {
+      match streamPeekPtr(stream, chunk, chunkCap) {
+        Err(e) -> { err <- e; failed <- true },
+        Ok(n) ->
+          if (n == 0) {
+            err <- "connection closed while reading HTTP headers";
+            failed <- true
+          } else {
+            let take = cell 0;
+            let i = cell 0;
+            while (@i < n && @state < 4) {
+              let idx = @i;
+              let b = byteAt(chunk, idx);
+              let st = @state;
+              if (st == 0 && b == 13) state <- 1
+              else if (st == 1 && b == 10) state <- 2
+              else if (st == 2 && b == 13) state <- 3
+              else if (st == 3 && b == 10) state <- 4
+              else if (b == 13) state <- 1
+              else state <- 0;
+              take <- idx + 1;
+              i <- idx + 1
+            };
+            let consume = @take;
+            match streamReadExactPtr(stream, chunk, consume) {
+              Err(e2) -> { err <- e2; failed <- true },
+              Ok(_) -> {
+                bufPushPtr(out, chunk, consume);
+                count <- @count + consume
+              },
             }
-        };
-        if (@failed) Err(@err)
-        else if (@state < 4) Err("HTTP response headers exceeded 64 KiB limit")
-        else Ok(bufToString(out))
-    })
+          },
+      }
+    };
+    if (@failed) Err(@err)
+    else if (@state < 4) Err("HTTP response headers exceeded 64 KiB limit")
+    else Ok(bufToString(out))
+  })
 }
 
 def (ByteStream s) => readExactToString(stream: s, len: Int): Result String String =
-    if (len <= 0) Ok("")
-    else withBytes(len, (buf) -> {
-        let _ = streamReadExactPtr(stream, buf, len)?;
-        Ok(sliceToString(buf, len))
-    })
+  if (len <= 0) Ok("")
+  else withBytes(len, (buf) -> {
+    let _ = streamReadExactPtr(stream, buf, len)?;
+    Ok(sliceToString(buf, len))
+  })
 
 def (ByteStream s) => readUntilEof(stream: s): Result String String = {
-    let out = bufNew();
-    let chunkCap = 16384;
-    withBytes(chunkCap, (chunk) -> {
-        let done = cell false;
-        let failed = cell false;
-        let err = cell "";
-        while (!@done && !@failed) {
-            match streamReadPtr(stream, chunk, chunkCap) {
-                Err(e) -> { err <- e; failed <- true },
-                Ok(n) ->
-                    if (n == 0) done <- true
-                    else bufPushPtr(out, chunk, n),
-            }
-        };
-        if (@failed) Err(@err)
-        else Ok(bufToString(out))
-    })
+  let out = bufNew();
+  let chunkCap = 16384;
+  withBytes(chunkCap, (chunk) -> {
+    let done = cell false;
+    let failed = cell false;
+    let err = cell "";
+    while (!@done && !@failed) {
+      match streamReadPtr(stream, chunk, chunkCap) {
+        Err(e) -> { err <- e; failed <- true },
+        Ok(n) ->
+          if (n == 0) done <- true
+          else bufPushPtr(out, chunk, n),
+      }
+    };
+    if (@failed) Err(@err)
+    else Ok(bufToString(out))
+  })
 }
 
 verified def parseHexInt(raw: String): Result Int String
-    ensures res -> match res {
-        Ok(v) -> v >= 0,
-        Err(_) -> true,
-    }
+  ensures res -> match res {
+    Ok(v) -> v >= 0,
+    Err(_) -> true,
+  }
 = {
-    let s = strTrim(raw);
-    let n = strLen(s);
-    if (n == 0) Err("empty hex chunk size")
-    else {
-        let acc = cellNew(0);
-        let i = cellNew(0);
-        let bad = cellNew(false);
-        while (cellGet(i) < n && !cellGet(bad))
-            invariant 0 <= cellGet(i) && cellGet(i) <= n
-            invariant cellGet(acc) >= 0 && cellGet(acc) <= 2147483647
-            decreases n - cellGet(i)
-        {
-            let b = strByteAt(s, cellGet(i));
-            if (b == 59) {
-                cellSet(i, n)
-            } else {
-                let dig =
-                    if (b >= 48 && b <= 57) b - 48
-                    else if (b >= 97 && b <= 102) b - 87
-                    else if (b >= 65 && b <= 70) b - 55
-                    else -1;
-                if (dig < 0) {
-                    cellSet(bad, true);
-                    cellSet(i, n)
-                } else if (cellGet(acc) > 134217727) {
-                    cellSet(bad, true);
-                    cellSet(i, n)
-                } else {
-                    cellSet(acc, cellGet(acc) * 16 + dig);
-                    cellSet(i, cellGet(i) + 1)
-                }
-            }
-        };
-        if (cellGet(bad)) Err("invalid hex chunk size: " + s)
-        else Ok(cellGet(acc))
-    }
+  let s = strTrim(raw);
+  let n = strLen(s);
+  if (n == 0) Err("empty hex chunk size")
+  else {
+    let acc = cellNew(0);
+    let i = cellNew(0);
+    let bad = cellNew(false);
+    while (cellGet(i) < n && !cellGet(bad))
+      invariant 0 <= cellGet(i) && cellGet(i) <= n
+      invariant cellGet(acc) >= 0 && cellGet(acc) <= 2147483647
+      decreases n - cellGet(i)
+    {
+      let b = strByteAt(s, cellGet(i));
+      if (b == 59) {
+        cellSet(i, n)
+      } else {
+        let dig =
+          if (b >= 48 && b <= 57) b - 48
+          else if (b >= 97 && b <= 102) b - 87
+          else if (b >= 65 && b <= 70) b - 55
+          else -1;
+        if (dig < 0) {
+          cellSet(bad, true);
+          cellSet(i, n)
+        } else if (cellGet(acc) > 134217727) {
+          cellSet(bad, true);
+          cellSet(i, n)
+        } else {
+          cellSet(acc, cellGet(acc) * 16 + dig);
+          cellSet(i, cellGet(i) + 1)
+        }
+      }
+    };
+    if (cellGet(bad)) Err("invalid hex chunk size: " + s)
+    else Ok(cellGet(acc))
+  }
 }
 
 verified def findNewline(raw: String, start: Int, n: Int): Int
-    requires 0 <= start && start <= n && n <= strLen(raw)
-    ensures res -> res < 0 || (start <= res && res < n)
+  requires 0 <= start && start <= n && n <= strLen(raw)
+  ensures res -> res < 0 || (start <= res && res < n)
 = {
-    let nl = cellNew(-1);
-    let i = cellNew(start);
-    while (cellGet(i) < n && cellGet(nl) < 0)
-        invariant start <= cellGet(i) && cellGet(i) <= n
-        invariant cellGet(nl) < 0 || (start <= cellGet(nl) && cellGet(nl) < cellGet(i))
-        decreases n - cellGet(i)
-    {
-        if (strByteAt(raw, cellGet(i)) == 10) cellSet(nl, cellGet(i)) else ();
-        cellSet(i, cellGet(i) + 1)
-    };
-    cellGet(nl)
+  let nl = cellNew(-1);
+  let i = cellNew(start);
+  while (cellGet(i) < n && cellGet(nl) < 0)
+    invariant start <= cellGet(i) && cellGet(i) <= n
+    invariant cellGet(nl) < 0 || (start <= cellGet(nl) && cellGet(nl) < cellGet(i))
+    decreases n - cellGet(i)
+  {
+    if (strByteAt(raw, cellGet(i)) == 10) cellSet(nl, cellGet(i)) else ();
+    cellSet(i, cellGet(i) + 1)
+  };
+  cellGet(nl)
 }
 
 pub verified def decodeChunkedBody(raw: String): Result String String = {
-    let out = bufNew();
-    let n = strLen(raw);
-    let pos = cellNew(0);
-    let done = cellNew(false);
-    let failed = cellNew(false);
-    let err = cellNew("");
-    while (!cellGet(done) && !cellGet(failed) && cellGet(pos) < n)
-        invariant 0 <= cellGet(pos) && cellGet(pos) <= n
-        decreases n - cellGet(pos)
-    {
-        let start = cellGet(pos);
-        let lineEnd = findNewline(raw, start, n);
-        let nextPos = if (lineEnd < 0) {
-            cellSet(err, "unterminated chunk size line");
-            cellSet(failed, true);
+  let out = bufNew();
+  let n = strLen(raw);
+  let pos = cellNew(0);
+  let done = cellNew(false);
+  let failed = cellNew(false);
+  let err = cellNew("");
+  while (!cellGet(done) && !cellGet(failed) && cellGet(pos) < n)
+    invariant 0 <= cellGet(pos) && cellGet(pos) <= n
+    decreases n - cellGet(pos)
+  {
+    let start = cellGet(pos);
+    let lineEnd = findNewline(raw, start, n);
+    let nextPos = if (lineEnd < 0) {
+      cellSet(err, "unterminated chunk size line");
+      cellSet(failed, true);
+      n
+    } else {
+      let sizeLine = strSlice(raw, start, lineEnd);
+      match parseHexInt(sizeLine) {
+        Err(e) -> {
+          cellSet(err, e);
+          cellSet(failed, true);
+          n
+        },
+        Ok(chunkLen) ->
+          if (chunkLen == 0) {
+            cellSet(done, true);
             n
-        } else {
-            let sizeLine = strSlice(raw, start, lineEnd);
-            match parseHexInt(sizeLine) {
-                Err(e) -> {
-                    cellSet(err, e);
-                    cellSet(failed, true);
-                    n
-                },
-                Ok(chunkLen) ->
-                    if (chunkLen == 0) {
-                        cellSet(done, true);
-                        n
-                    } else {
-                        let dataStart = lineEnd + 1;
-                        if (chunkLen < 0 || chunkLen > n - dataStart) {
-                            cellSet(err, "truncated chunked body");
-                            cellSet(failed, true);
-                            n
-                        } else {
-                            let dataEnd = dataStart + chunkLen;
-                            bufPushStr(out, strSlice(raw, dataStart, dataEnd));
-                            if (dataEnd < n - 1 && strByteAt(raw, dataEnd) == 13 && strByteAt(raw, dataEnd + 1) == 10) dataEnd + 2
-                            else if (dataEnd < n && strByteAt(raw, dataEnd) == 10) dataEnd + 1
-                            else dataEnd
-                        }
-                    },
+          } else {
+            let dataStart = lineEnd + 1;
+            if (chunkLen < 0 || chunkLen > n - dataStart) {
+              cellSet(err, "truncated chunked body");
+              cellSet(failed, true);
+              n
+            } else {
+              let dataEnd = dataStart + chunkLen;
+              bufPushStr(out, strSlice(raw, dataStart, dataEnd));
+              if (dataEnd < n - 1 && strByteAt(raw, dataEnd) == 13 && strByteAt(raw, dataEnd + 1) == 10) dataEnd + 2
+              else if (dataEnd < n && strByteAt(raw, dataEnd) == 10) dataEnd + 1
+              else dataEnd
             }
-        };
-        if (nextPos > start && nextPos <= n) cellSet(pos, nextPos)
-        else {
-            cellSet(failed, true);
-            cellSet(pos, n)
-        }
+          },
+      }
     };
-    if (cellGet(failed)) Err(cellGet(err))
-    else Ok(bufToString(out))
+    if (nextPos > start && nextPos <= n) cellSet(pos, nextPos)
+    else {
+      cellSet(failed, true);
+      cellSet(pos, n)
+    }
+  };
+  if (cellGet(failed)) Err(cellGet(err))
+  else Ok(bufToString(out))
 }
 
 verified def hasHeaderName(headers: List HttpHeader, targetLower: String): Bool = match httpHeaderGet(headers, targetLower) {
-    Some(_) -> true,
-    None -> false,
+  Some(_) -> true,
+  None -> false,
 }
 
 verified def pushHeaders(buf: std.buf.StringBuf, headers: List HttpHeader): Void = {
-    let cur = cellNew(headers);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(HttpHeader(k, v), rest) -> {
-                bufPushStr(buf, k);
-                bufPushStr(buf, ": ");
-                bufPushStr(buf, v);
-                bufPushStr(buf, "\r\n");
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
+  let cur = cellNew(headers);
+  while (match cellGet(cur) { Nil -> false, _ -> true }) {
+    match cellGet(cur) {
+      Cons(HttpHeader(k, v), rest) -> {
+        bufPushStr(buf, k);
+        bufPushStr(buf, ": ");
+        bufPushStr(buf, v);
+        bufPushStr(buf, "\r\n");
+        cellSet(cur, rest)
+      },
+      Nil -> (),
     }
+  }
 }
 
 verified def matchAt(haystack: String, offset: Int, needle: String, nn: Int): Bool
-    requires offset >= 0 && nn >= 0 && offset <= strLen(haystack) - nn && nn <= strLen(needle)
+  requires offset >= 0 && nn >= 0 && offset <= strLen(haystack) - nn && nn <= strLen(needle)
 = {
-    let j = cellNew(0);
-    let ok = cellNew(true);
-    while (cellGet(j) < nn && cellGet(ok))
-        invariant 0 <= cellGet(j) && cellGet(j) <= nn
-        decreases nn - cellGet(j)
-    {
-        let idx = cellGet(j);
-        if (strByteAt(haystack, offset + idx) != strByteAt(needle, idx)) {
-            cellSet(ok, false)
-        } else ();
-        cellSet(j, idx + 1)
-    };
-    cellGet(ok)
+  let j = cellNew(0);
+  let ok = cellNew(true);
+  while (cellGet(j) < nn && cellGet(ok))
+    invariant 0 <= cellGet(j) && cellGet(j) <= nn
+    decreases nn - cellGet(j)
+  {
+    let idx = cellGet(j);
+    if (strByteAt(haystack, offset + idx) != strByteAt(needle, idx)) {
+      cellSet(ok, false)
+    } else ();
+    cellSet(j, idx + 1)
+  };
+  cellGet(ok)
 }
 
 verified def containsSubstr(haystack: String, needle: String): Bool = {
-    let hn = strLen(haystack);
-    let nn = strLen(needle);
-    if (nn == 0) true
-    else if (nn > hn) false
-    else {
-        let limit = hn - nn;
-        let found = cellNew(false);
-        let i = cellNew(0);
-        while (cellGet(i) <= limit && !cellGet(found))
-            invariant 0 <= cellGet(i) && cellGet(i) <= limit + 1
-            decreases limit + 1 - cellGet(i)
-        {
-            if (matchAt(haystack, cellGet(i), needle, nn)) cellSet(found, true)
-            else ();
-            cellSet(i, cellGet(i) + 1)
-        };
-        cellGet(found)
-    }
+  let hn = strLen(haystack);
+  let nn = strLen(needle);
+  if (nn == 0) true
+  else if (nn > hn) false
+  else {
+    let limit = hn - nn;
+    let found = cellNew(false);
+    let i = cellNew(0);
+    while (cellGet(i) <= limit && !cellGet(found))
+      invariant 0 <= cellGet(i) && cellGet(i) <= limit + 1
+      decreases limit + 1 - cellGet(i)
+    {
+      if (matchAt(haystack, cellGet(i), needle, nn)) cellSet(found, true)
+      else ();
+      cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(found)
+  }
 }
 
 pub verified def buildHttpRequest(
-    method: String,
-    host: String,
-    port: Int,
-    defaultPort: Int,
-    path: String,
-    headers: List HttpHeader,
-    body: String
+  method: String,
+  host: String,
+  port: Int,
+  defaultPort: Int,
+  path: String,
+  headers: List HttpHeader,
+  body: String
 ): String = {
-    let reqPath = if (strLen(path) == 0) "/" else path;
-    let req = bufNew();
-    bufPushStr(req, method);
-    bufPushStr(req, " ");
-    bufPushStr(req, reqPath);
-    bufPushStr(req, " HTTP/1.1\r\n");
-    if (!hasHeaderName(headers, "host")) {
-        bufPushStr(req, "Host: ");
-        bufPushStr(req, host);
-        if (port != defaultPort) {
-            bufPushStr(req, ":");
-            bufPushStr(req, intToStr(port))
-        } else ();
-        bufPushStr(req, "\r\n")
+  let reqPath = if (strLen(path) == 0) "/" else path;
+  let req = bufNew();
+  bufPushStr(req, method);
+  bufPushStr(req, " ");
+  bufPushStr(req, reqPath);
+  bufPushStr(req, " HTTP/1.1\r\n");
+  if (!hasHeaderName(headers, "host")) {
+    bufPushStr(req, "Host: ");
+    bufPushStr(req, host);
+    if (port != defaultPort) {
+      bufPushStr(req, ":");
+      bufPushStr(req, intToStr(port))
     } else ();
-    if (!hasHeaderName(headers, "user-agent")) {
-        bufPushStr(req, "User-Agent: net.sdr/0.1\r\n")
-    } else ();
-    if (!hasHeaderName(headers, "connection")) {
-        bufPushStr(req, "Connection: close\r\n")
-    } else ();
-    let bodyLen = strLen(body);
-    if (bodyLen > 0 && !hasHeaderName(headers, "content-length")) {
-        bufPushStr(req, "Content-Length: ");
-        bufPushStr(req, intToStr(bodyLen));
-        bufPushStr(req, "\r\n")
-    } else ();
-    pushHeaders(req, headers);
-    bufPushStr(req, "\r\n");
-    if (bodyLen > 0) bufPushStr(req, body) else ();
-    bufToString(req)
+    bufPushStr(req, "\r\n")
+  } else ();
+  if (!hasHeaderName(headers, "user-agent")) {
+    bufPushStr(req, "User-Agent: net.sdr/0.1\r\n")
+  } else ();
+  if (!hasHeaderName(headers, "connection")) {
+    bufPushStr(req, "Connection: close\r\n")
+  } else ();
+  let bodyLen = strLen(body);
+  if (bodyLen > 0 && !hasHeaderName(headers, "content-length")) {
+    bufPushStr(req, "Content-Length: ");
+    bufPushStr(req, intToStr(bodyLen));
+    bufPushStr(req, "\r\n")
+  } else ();
+  pushHeaders(req, headers);
+  bufPushStr(req, "\r\n");
+  if (bodyLen > 0) bufPushStr(req, body) else ();
+  bufToString(req)
 }
 
 pub def (ByteStream s) => httpRequestOn(stream: s, method: String, host: String, port: Int, defaultPort: Int, path: String, headers: List HttpHeader, body: String): Result HttpResponse String = {
-    let reqPayload = buildHttpRequest(method, host, port, defaultPort, path, headers, body);
+  let reqPayload = buildHttpRequest(method, host, port, defaultPort, path, headers, body);
 
-    match streamWrite(stream, reqPayload) {
+  match streamWrite(stream, reqPayload) {
+    Err(e) -> { streamClose(stream); Err(e) },
+    Ok(_) ->
+      match readHttpHeaderBlock(stream) {
         Err(e) -> { streamClose(stream); Err(e) },
-        Ok(_) ->
-            match readHttpHeaderBlock(stream) {
+        Ok(rawHdr) -> {
+          let lines = strSplitChar(rawHdr, '\n');
+          match lines {
+            Nil -> { streamClose(stream); Err("empty HTTP response") },
+            Cons(statusLine, hdrLines) ->
+              match parseStatusLine(statusLine) {
                 Err(e) -> { streamClose(stream); Err(e) },
-                Ok(rawHdr) -> {
-                    let lines = strSplitChar(rawHdr, '\n');
-                    match lines {
-                        Nil -> { streamClose(stream); Err("empty HTTP response") },
-                        Cons(statusLine, hdrLines) ->
-                            match parseStatusLine(statusLine) {
-                                Err(e) -> { streamClose(stream); Err(e) },
-                                Ok(code) -> {
-                                    let respHeaders = parseHeadersList(hdrLines);
-                                    let isChunked = match httpHeaderGet(respHeaders, "transfer-encoding") {
-                                        Some(te) -> containsSubstr(asciiLower(te), "chunked"),
-                                        None -> false,
-                                    };
-                                    let bodyRes =
-                                        if (isChunked) {
-                                            match readUntilEof(stream) {
-                                                Err(e) -> Err(e),
-                                                Ok(rawBody) -> decodeChunkedBody(rawBody),
-                                            }
-                                        } else {
-                                            match httpHeaderGet(respHeaders, "content-length") {
-                                                Some(clStr) ->
-                                                    match parseInt(strTrim(clStr)) {
-                                                        Ok(cl) -> readExactToString(stream, cl),
-                                                        Err(_) -> readUntilEof(stream),
-                                                    },
-                                                None -> readUntilEof(stream),
-                                            }
-                                        };
-                                    streamClose(stream);
-                                    match bodyRes {
-                                        Err(e) -> Err(e),
-                                        Ok(respBody) -> Ok(MkHttpResponse {
-                                            status: code,
-                                            headers: respHeaders,
-                                            body: respBody,
-                                        }),
-                                    }
-                                },
-                            },
-                    }
+                Ok(code) -> {
+                  let respHeaders = parseHeadersList(hdrLines);
+                  let isChunked = match httpHeaderGet(respHeaders, "transfer-encoding") {
+                    Some(te) -> containsSubstr(asciiLower(te), "chunked"),
+                    None -> false,
+                  };
+                  let bodyRes =
+                    if (isChunked) {
+                      match readUntilEof(stream) {
+                        Err(e) -> Err(e),
+                        Ok(rawBody) -> decodeChunkedBody(rawBody),
+                      }
+                    } else {
+                      match httpHeaderGet(respHeaders, "content-length") {
+                        Some(clStr) ->
+                          match parseInt(strTrim(clStr)) {
+                            Ok(cl) -> readExactToString(stream, cl),
+                            Err(_) -> readUntilEof(stream),
+                          },
+                        None -> readUntilEof(stream),
+                      }
+                    };
+                  streamClose(stream);
+                  match bodyRes {
+                    Err(e) -> Err(e),
+                    Ok(respBody) -> Ok(MkHttpResponse {
+                      status: code,
+                      headers: respHeaders,
+                      body: respBody,
+                    }),
+                  }
                 },
-            },
-    }
+              },
+          }
+        },
+      },
+  }
 }
 
 pub def httpsRequest(
-    method: String,
-    host: String,
-    port: Int,
-    path: String,
-    headers: List HttpHeader,
-    body: String,
-    timeoutMs: Int
+  method: String,
+  host: String,
+  port: Int,
+  path: String,
+  headers: List HttpHeader,
+  body: String,
+  timeoutMs: Int
 ): Result HttpResponse String = {
-    let stream = tlsConnectWithTimeout(host, port, timeoutMs)?;
-    httpRequestOn(stream, method, host, port, 443, path, headers, body)
+  let stream = tlsConnectWithTimeout(host, port, timeoutMs)?;
+  httpRequestOn(stream, method, host, port, 443, path, headers, body)
 }
 
 pub def httpsGet(host: String, path: String): Result HttpResponse String =
-    httpsRequest("GET", host, 443, path, Nil, "", 15000)
+  httpsRequest("GET", host, 443, path, Nil, "", 15000)
 
 pub def httpsGetHeaders(host: String, path: String, headers: List HttpHeader): Result HttpResponse String =
-    httpsRequest("GET", host, 443, path, headers, "", 15000)
+  httpsRequest("GET", host, 443, path, headers, "", 15000)
 
 pub def httpsPost(host: String, path: String, headers: List HttpHeader, body: String): Result HttpResponse String =
-    httpsRequest("POST", host, 443, path, headers, body, 15000)
+  httpsRequest("POST", host, 443, path, headers, body, 15000)
 
 pub def httpRequest(
-    method: String,
-    host: String,
-    port: Int,
-    path: String,
-    headers: List HttpHeader,
-    body: String
+  method: String,
+  host: String,
+  port: Int,
+  path: String,
+  headers: List HttpHeader,
+  body: String
 ): Result HttpResponse String = {
-    let stream = tcpConnect(host, port)?;
-    httpRequestOn(stream, method, host, port, 80, path, headers, body)
+  let stream = tcpConnect(host, port)?;
+  httpRequestOn(stream, method, host, port, 80, path, headers, body)
 }
 
 pub def httpGet(host: String, port: Int, path: String): Result HttpResponse String =
-    httpRequest("GET", host, port, path, Nil, "")
+  httpRequest("GET", host, port, path, Nil, "")

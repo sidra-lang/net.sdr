@@ -8,60 +8,60 @@ use std.str.{strStartsWith, strTrim, strSplitChar}
 use sys.ffi.{withBytes, withStack, byteAt, setByte, sliceToString, copyFromStr}
 use sys.net.{TcpStream, tcpConnect}
 use net.stream.{
-    ByteStream,
-    streamPeekPtr, streamReadExactPtr, streamWrite, streamWritePtr, streamClose
+  ByteStream,
+  streamPeekPtr, streamReadExactPtr, streamWrite, streamWritePtr, streamClose
 }
 
 pub data WsMessage {
-    WsText(String),
-    WsPing(String),
-    WsPong(String),
-    WsClose(Int, String),
+  WsText(String),
+  WsPing(String),
+  WsPong(String),
+  WsClose(Int, String),
 }
 
 pub data WsConn s {
-    WsConn(s),
+  WsConn(s),
 }
 
 // ---- Pure-Sidra SHA-1 (FIPS 180-4) for RFC 6455 handshake ----
 
 verified def rotl32(x: Int32, n: Int): Int32
-    requires n >= 0 && n <= 32
+  requires n >= 0 && n <= 32
 = (x << n) | (x >>> (32 - n))
 
 verified def isAsciiSpace(b: Int): Bool =
-    b == 32 || b == 9 || b == 10 || b == 13
+  b == 32 || b == 9 || b == 10 || b == 13
 
 verified def trimAscii(s: String): String
-    ensures res -> strLen(res) <= strLen(s)
+  ensures res -> strLen(res) <= strLen(s)
 = {
-    let len = strLen(s);
-    let lo = cellNew(0);
-    while (cellGet(lo) < len && isAsciiSpace(strByteAt(s, cellGet(lo))))
-        invariant 0 <= cellGet(lo) && cellGet(lo) <= len
-        decreases len - cellGet(lo)
-    {
-        cellSet(lo, cellGet(lo) + 1)
-    };
-    let hi = cellNew(len);
-    let loVal = cellGet(lo);
-    while (cellGet(hi) > loVal && isAsciiSpace(strByteAt(s, cellGet(hi) - 1)))
-        invariant loVal <= cellGet(hi) && cellGet(hi) <= len
-        decreases cellGet(hi) - loVal
-    {
-        cellSet(hi, cellGet(hi) - 1)
-    };
-    strSlice(s, loVal, cellGet(hi))
+  let len = strLen(s);
+  let lo = cellNew(0);
+  while (cellGet(lo) < len && isAsciiSpace(strByteAt(s, cellGet(lo))))
+    invariant 0 <= cellGet(lo) && cellGet(lo) <= len
+    decreases len - cellGet(lo)
+  {
+    cellSet(lo, cellGet(lo) + 1)
+  };
+  let hi = cellNew(len);
+  let loVal = cellGet(lo);
+  while (cellGet(hi) > loVal && isAsciiSpace(strByteAt(s, cellGet(hi) - 1)))
+    invariant loVal <= cellGet(hi) && cellGet(hi) <= len
+    decreases cellGet(hi) - loVal
+  {
+    cellSet(hi, cellGet(hi) - 1)
+  };
+  strSlice(s, loVal, cellGet(hi))
 }
 
 verified def sha1Into2(part1: String, part2: String, digest: MutArray Int): Void
-    requires arrayLen(digest) == 20
+  requires arrayLen(digest) == 20
 = {
-    let n1 = strLen(part1);
-    let n2 = strLen(part2);
-    if (n1 < 0 || n2 < 0 || n1 > 1073741824 || n2 > 1073741824) {
-        ()
-    } else {
+  let n1 = strLen(part1);
+  let n2 = strLen(part2);
+  if (n1 < 0 || n2 < 0 || n1 > 1073741824 || n2 > 1073741824) {
+    ()
+  } else {
     let n1_64 = intToI64(n1);
     let msgLen64 = n1_64 + intToI64(n2);
     let totalLen64 = ((msgLen64 + intToI64(9) + intToI64(63)) / intToI64(64)) * intToI64(64);
@@ -77,100 +77,100 @@ verified def sha1Into2(part1: String, part2: String, digest: MutArray Int): Void
     let w = arrayNew(80, 0i32);
     let bi = cellNew(0);
     while (cellGet(bi) < numBlocks)
-        invariant 0 <= cellGet(bi) && cellGet(bi) <= numBlocks
-        decreases numBlocks - cellGet(bi)
+      invariant 0 <= cellGet(bi) && cellGet(bi) <= numBlocks
+      decreases numBlocks - cellGet(bi)
     {
-        let blkOff64 = intToI64(cellGet(bi)) * intToI64(64);
-        let k = cellNew(0);
-        while (cellGet(k) < 64)
-            invariant 0 <= cellGet(k) && cellGet(k) <= 64
-            decreases 64 - cellGet(k)
-        {
-            let kk = cellGet(k);
-            let idx64 = blkOff64 + intToI64(kk);
-            let b = if (idx64 < n1_64) {
-                strByteAt(part1, i64ToInt(idx64)) & 255
-            } else if (idx64 < msgLen64) {
-                strByteAt(part2, i64ToInt(idx64 - n1_64)) & 255
-            } else if (idx64 == msgLen64) {
-                128
-            } else if (idx64 >= totalLen64 - intToI64(8)) {
-                let tailIdx = i64ToInt(idx64 - (totalLen64 - intToI64(8)));
-                let shift = (7 - tailIdx) * 8;
-                let bitLen64 = msgLen64 * intToI64(8);
-                i64ToInt((bitLen64 >>> shift) & intToI64(255))
-            } else {
-                0
-            };
-            arraySet(block, kk, b);
-            cellSet(k, kk + 1)
+      let blkOff64 = intToI64(cellGet(bi)) * intToI64(64);
+      let k = cellNew(0);
+      while (cellGet(k) < 64)
+        invariant 0 <= cellGet(k) && cellGet(k) <= 64
+        decreases 64 - cellGet(k)
+      {
+        let kk = cellGet(k);
+        let idx64 = blkOff64 + intToI64(kk);
+        let b = if (idx64 < n1_64) {
+          strByteAt(part1, i64ToInt(idx64)) & 255
+        } else if (idx64 < msgLen64) {
+          strByteAt(part2, i64ToInt(idx64 - n1_64)) & 255
+        } else if (idx64 == msgLen64) {
+          128
+        } else if (idx64 >= totalLen64 - intToI64(8)) {
+          let tailIdx = i64ToInt(idx64 - (totalLen64 - intToI64(8)));
+          let shift = (7 - tailIdx) * 8;
+          let bitLen64 = msgLen64 * intToI64(8);
+          i64ToInt((bitLen64 >>> shift) & intToI64(255))
+        } else {
+          0
         };
+        arraySet(block, kk, b);
+        cellSet(k, kk + 1)
+      };
 
-        let j = cellNew(0);
-        while (cellGet(j) < 16)
-            invariant 0 <= cellGet(j) && cellGet(j) <= 16
-            decreases 16 - cellGet(j)
-        {
-            let jk = cellGet(j);
-            let b0 = intToI32(arrayGet(block, jk * 4));
-            let b1 = intToI32(arrayGet(block, jk * 4 + 1));
-            let b2 = intToI32(arrayGet(block, jk * 4 + 2));
-            let b3 = intToI32(arrayGet(block, jk * 4 + 3));
-            arraySet(w, jk, (b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
-            cellSet(j, jk + 1)
+      let j = cellNew(0);
+      while (cellGet(j) < 16)
+        invariant 0 <= cellGet(j) && cellGet(j) <= 16
+        decreases 16 - cellGet(j)
+      {
+        let jk = cellGet(j);
+        let b0 = intToI32(arrayGet(block, jk * 4));
+        let b1 = intToI32(arrayGet(block, jk * 4 + 1));
+        let b2 = intToI32(arrayGet(block, jk * 4 + 2));
+        let b3 = intToI32(arrayGet(block, jk * 4 + 3));
+        arraySet(w, jk, (b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+        cellSet(j, jk + 1)
+      };
+      let j2 = cellNew(16);
+      while (cellGet(j2) < 80)
+        invariant 16 <= cellGet(j2) && cellGet(j2) <= 80
+        decreases 80 - cellGet(j2)
+      {
+        let jk = cellGet(j2);
+        let xv = arrayGet(w, jk - 3) ^ arrayGet(w, jk - 8) ^ arrayGet(w, jk - 14) ^ arrayGet(w, jk - 16);
+        arraySet(w, jk, rotl32(xv, 1));
+        cellSet(j2, jk + 1)
+      };
+
+      let a = cellNew(cellGet(h0));
+      let b = cellNew(cellGet(h1));
+      let c = cellNew(cellGet(h2));
+      let d = cellNew(cellGet(h3));
+      let e = cellNew(cellGet(h4));
+
+      let r = cellNew(0);
+      while (cellGet(r) < 80)
+        invariant 0 <= cellGet(r) && cellGet(r) <= 80
+        decreases 80 - cellGet(r)
+      {
+        let round = cellGet(r);
+        let av = cellGet(a);
+        let bv = cellGet(b);
+        let cv = cellGet(c);
+        let dv = cellGet(d);
+        let ev = cellGet(e);
+        let fk = if (round < 20) {
+          ((bv & cv) | ((~bv) & dv)) + 1518500249i32
+        } else if (round < 40) {
+          (bv ^ cv ^ dv) + 1859775393i32
+        } else if (round < 60) {
+          ((bv & cv) | (bv & dv) | (cv & dv)) + (-1894007588i32)
+        } else {
+          (bv ^ cv ^ dv) + (-899497514i32)
         };
-        let j2 = cellNew(16);
-        while (cellGet(j2) < 80)
-            invariant 16 <= cellGet(j2) && cellGet(j2) <= 80
-            decreases 80 - cellGet(j2)
-        {
-            let jk = cellGet(j2);
-            let xv = arrayGet(w, jk - 3) ^ arrayGet(w, jk - 8) ^ arrayGet(w, jk - 14) ^ arrayGet(w, jk - 16);
-            arraySet(w, jk, rotl32(xv, 1));
-            cellSet(j2, jk + 1)
-        };
+        let temp = rotl32(av, 5) + fk + ev + arrayGet(w, round);
+        cellSet(e, dv);
+        cellSet(d, cv);
+        cellSet(c, rotl32(bv, 30));
+        cellSet(b, av);
+        cellSet(a, temp);
+        cellSet(r, round + 1)
+      };
 
-        let a = cellNew(cellGet(h0));
-        let b = cellNew(cellGet(h1));
-        let c = cellNew(cellGet(h2));
-        let d = cellNew(cellGet(h3));
-        let e = cellNew(cellGet(h4));
-
-        let r = cellNew(0);
-        while (cellGet(r) < 80)
-            invariant 0 <= cellGet(r) && cellGet(r) <= 80
-            decreases 80 - cellGet(r)
-        {
-            let round = cellGet(r);
-            let av = cellGet(a);
-            let bv = cellGet(b);
-            let cv = cellGet(c);
-            let dv = cellGet(d);
-            let ev = cellGet(e);
-            let fk = if (round < 20) {
-                ((bv & cv) | ((~bv) & dv)) + 1518500249i32
-            } else if (round < 40) {
-                (bv ^ cv ^ dv) + 1859775393i32
-            } else if (round < 60) {
-                ((bv & cv) | (bv & dv) | (cv & dv)) + (-1894007588i32)
-            } else {
-                (bv ^ cv ^ dv) + (-899497514i32)
-            };
-            let temp = rotl32(av, 5) + fk + ev + arrayGet(w, round);
-            cellSet(e, dv);
-            cellSet(d, cv);
-            cellSet(c, rotl32(bv, 30));
-            cellSet(b, av);
-            cellSet(a, temp);
-            cellSet(r, round + 1)
-        };
-
-        cellSet(h0, cellGet(h0) + cellGet(a));
-        cellSet(h1, cellGet(h1) + cellGet(b));
-        cellSet(h2, cellGet(h2) + cellGet(c));
-        cellSet(h3, cellGet(h3) + cellGet(d));
-        cellSet(h4, cellGet(h4) + cellGet(e));
-        cellSet(bi, cellGet(bi) + 1)
+      cellSet(h0, cellGet(h0) + cellGet(a));
+      cellSet(h1, cellGet(h1) + cellGet(b));
+      cellSet(h2, cellGet(h2) + cellGet(c));
+      cellSet(h3, cellGet(h3) + cellGet(d));
+      cellSet(h4, cellGet(h4) + cellGet(e));
+      cellSet(bi, cellGet(bi) + 1)
     };
 
     let words = arrayNew(5, 0i32);
@@ -181,184 +181,184 @@ verified def sha1Into2(part1: String, part2: String, digest: MutArray Int): Void
     arraySet(words, 4, cellGet(h4));
     let wi = cellNew(0);
     while (cellGet(wi) < 5)
-        invariant 0 <= cellGet(wi) && cellGet(wi) <= 5
-        decreases 5 - cellGet(wi)
+      invariant 0 <= cellGet(wi) && cellGet(wi) <= 5
+      decreases 5 - cellGet(wi)
     {
-        let wk = cellGet(wi);
-        let word = arrayGet(words, wk);
-        arraySet(digest, wk * 4, i32ToInt((word >>> 24) & 255i32));
-        arraySet(digest, wk * 4 + 1, i32ToInt((word >>> 16) & 255i32));
-        arraySet(digest, wk * 4 + 2, i32ToInt((word >>> 8) & 255i32));
-        arraySet(digest, wk * 4 + 3, i32ToInt(word & 255i32));
-        cellSet(wi, wk + 1)
+      let wk = cellGet(wi);
+      let word = arrayGet(words, wk);
+      arraySet(digest, wk * 4, i32ToInt((word >>> 24) & 255i32));
+      arraySet(digest, wk * 4 + 1, i32ToInt((word >>> 16) & 255i32));
+      arraySet(digest, wk * 4 + 2, i32ToInt((word >>> 8) & 255i32));
+      arraySet(digest, wk * 4 + 3, i32ToInt(word & 255i32));
+      cellSet(wi, wk + 1)
     }
-    }
+  }
 }
 
 verified def b64Char(alphabet: String, idx: Int): String
-    requires strLen(alphabet) == 64 && idx >= 0 && idx < 64
-    ensures res -> strLen(res) == 1
+  requires strLen(alphabet) == 64 && idx >= 0 && idx < 64
+  ensures res -> strLen(res) == 1
 = strSlice(alphabet, idx, idx + 1)
 
 verified def b64Group3(alphabet: String, b0: Int, b1: Int, b2: Int): String
-    requires strLen(alphabet) == 64
-    ensures res -> strLen(res) == 4
+  requires strLen(alphabet) == 64
+  ensures res -> strLen(res) == 4
 = {
-    let triple = ((b0 & 255) << 16) | ((b1 & 255) << 8) | (b2 & 255);
-    let c0 = b64Char(alphabet, (triple >>> 18) & 63);
-    let c1 = b64Char(alphabet, (triple >>> 12) & 63);
-    let c2 = b64Char(alphabet, (triple >>> 6) & 63);
-    let c3 = b64Char(alphabet, triple & 63);
-    strConcat(strConcat(c0, c1), strConcat(c2, c3))
+  let triple = ((b0 & 255) << 16) | ((b1 & 255) << 8) | (b2 & 255);
+  let c0 = b64Char(alphabet, (triple >>> 18) & 63);
+  let c1 = b64Char(alphabet, (triple >>> 12) & 63);
+  let c2 = b64Char(alphabet, (triple >>> 6) & 63);
+  let c3 = b64Char(alphabet, triple & 63);
+  strConcat(strConcat(c0, c1), strConcat(c2, c3))
 }
 
 verified def base64Encode20(digest: MutArray Int): String
-    requires arrayLen(digest) == 20
-    ensures res -> strLen(res) == 28
+  requires arrayLen(digest) == 20
+  ensures res -> strLen(res) == 28
 = {
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let g0 = b64Group3(alphabet, arrayGet(digest, 0), arrayGet(digest, 1), arrayGet(digest, 2));
-    let g1 = b64Group3(alphabet, arrayGet(digest, 3), arrayGet(digest, 4), arrayGet(digest, 5));
-    let g2 = b64Group3(alphabet, arrayGet(digest, 6), arrayGet(digest, 7), arrayGet(digest, 8));
-    let g3 = b64Group3(alphabet, arrayGet(digest, 9), arrayGet(digest, 10), arrayGet(digest, 11));
-    let g4 = b64Group3(alphabet, arrayGet(digest, 12), arrayGet(digest, 13), arrayGet(digest, 14));
-    let g5 = b64Group3(alphabet, arrayGet(digest, 15), arrayGet(digest, 16), arrayGet(digest, 17));
-    let t6 = ((arrayGet(digest, 18) & 255) << 16) | ((arrayGet(digest, 19) & 255) << 8);
-    let g6 = strConcat(
-        strConcat(b64Char(alphabet, (t6 >>> 18) & 63), b64Char(alphabet, (t6 >>> 12) & 63)),
-        strConcat(b64Char(alphabet, (t6 >>> 6) & 63), "=")
-    );
-    let p0 = strConcat(g0, g1);
-    let p1 = strConcat(g2, g3);
-    let p2 = strConcat(g4, g5);
-    strConcat(strConcat(p0, p1), strConcat(p2, g6))
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let g0 = b64Group3(alphabet, arrayGet(digest, 0), arrayGet(digest, 1), arrayGet(digest, 2));
+  let g1 = b64Group3(alphabet, arrayGet(digest, 3), arrayGet(digest, 4), arrayGet(digest, 5));
+  let g2 = b64Group3(alphabet, arrayGet(digest, 6), arrayGet(digest, 7), arrayGet(digest, 8));
+  let g3 = b64Group3(alphabet, arrayGet(digest, 9), arrayGet(digest, 10), arrayGet(digest, 11));
+  let g4 = b64Group3(alphabet, arrayGet(digest, 12), arrayGet(digest, 13), arrayGet(digest, 14));
+  let g5 = b64Group3(alphabet, arrayGet(digest, 15), arrayGet(digest, 16), arrayGet(digest, 17));
+  let t6 = ((arrayGet(digest, 18) & 255) << 16) | ((arrayGet(digest, 19) & 255) << 8);
+  let g6 = strConcat(
+    strConcat(b64Char(alphabet, (t6 >>> 18) & 63), b64Char(alphabet, (t6 >>> 12) & 63)),
+    strConcat(b64Char(alphabet, (t6 >>> 6) & 63), "=")
+  );
+  let p0 = strConcat(g0, g1);
+  let p1 = strConcat(g2, g3);
+  let p2 = strConcat(g4, g5);
+  strConcat(strConcat(p0, p1), strConcat(p2, g6))
 }
 
 pub verified def wsAcceptKey(clientKey: String): String
-    ensures res -> strLen(res) == 28
+  ensures res -> strLen(res) == 28
 = {
-    let digest = arrayNew(20, 0);
-    sha1Into2(trimAscii(clientKey), "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", digest);
-    base64Encode20(digest)
+  let digest = arrayNew(20, 0);
+  sha1Into2(trimAscii(clientKey), "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", digest);
+  base64Encode20(digest)
 }
 
 // ---- HTTP Upgrade handshake (generic over `ByteStream s`) ----
 
 verified def asciiLower(s: String): String = {
-    let out = bufNew();
-    let n = strLen(s);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        let c = strByteAt(s, idx);
-        let lc = if (c >= 65 && c <= 90) c + 32 else c;
-        bufPushByte(out, lc);
-        cellSet(i, idx + 1)
-    };
-    bufToString(out)
+  let out = bufNew();
+  let n = strLen(s);
+  let i = cellNew(0);
+  while (cellGet(i) < n)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    let c = strByteAt(s, idx);
+    let lc = if (c >= 65 && c <= 90) c + 32 else c;
+    bufPushByte(out, lc);
+    cellSet(i, idx + 1)
+  };
+  bufToString(out)
 }
 
 def (ByteStream s) => readHttpHeaders(stream: s): Result String String = {
-    let out = bufNew();
-    let chunkCap = 4096;
-    withBytes(chunkCap, (chunk) -> {
-        let count = cell 0;
-        let state = cell 0;
-        let failed = cell false;
-        let err = cell "";
-        while (@state < 4 && @count < 16384 && !@failed) {
-            match streamPeekPtr(stream, chunk, chunkCap) {
-                Err(e) -> { err <- e; failed <- true },
-                Ok(n) ->
-                    if (n == 0) {
-                        err <- "connection closed during HTTP upgrade handshake";
-                        failed <- true
-                    } else {
-                        let take = cell 0;
-                        let i = cell 0;
-                        while (@i < n && @state < 4) {
-                            let idx = @i;
-                            let b = byteAt(chunk, idx);
-                            let st = @state;
-                            if (st == 0 && b == 13) state <- 1
-                            else if (st == 1 && b == 10) state <- 2
-                            else if (st == 2 && b == 13) state <- 3
-                            else if (st == 3 && b == 10) state <- 4
-                            else if (b == 13) state <- 1
-                            else state <- 0;
-                            take <- idx + 1;
-                            i <- idx + 1
-                        };
-                        let consume = @take;
-                        match streamReadExactPtr(stream, chunk, consume) {
-                            Err(e2) -> { err <- e2; failed <- true },
-                            Ok(_) -> {
-                                bufPushPtr(out, chunk, consume);
-                                count <- @count + consume
-                            },
-                        }
-                    },
+  let out = bufNew();
+  let chunkCap = 4096;
+  withBytes(chunkCap, (chunk) -> {
+    let count = cell 0;
+    let state = cell 0;
+    let failed = cell false;
+    let err = cell "";
+    while (@state < 4 && @count < 16384 && !@failed) {
+      match streamPeekPtr(stream, chunk, chunkCap) {
+        Err(e) -> { err <- e; failed <- true },
+        Ok(n) ->
+          if (n == 0) {
+            err <- "connection closed during HTTP upgrade handshake";
+            failed <- true
+          } else {
+            let take = cell 0;
+            let i = cell 0;
+            while (@i < n && @state < 4) {
+              let idx = @i;
+              let b = byteAt(chunk, idx);
+              let st = @state;
+              if (st == 0 && b == 13) state <- 1
+              else if (st == 1 && b == 10) state <- 2
+              else if (st == 2 && b == 13) state <- 3
+              else if (st == 3 && b == 10) state <- 4
+              else if (b == 13) state <- 1
+              else state <- 0;
+              take <- idx + 1;
+              i <- idx + 1
+            };
+            let consume = @take;
+            match streamReadExactPtr(stream, chunk, consume) {
+              Err(e2) -> { err <- e2; failed <- true },
+              Ok(_) -> {
+                bufPushPtr(out, chunk, consume);
+                count <- @count + consume
+              },
             }
-        };
-        if (@failed) Err(@err)
-        else if (@state < 4) Err("HTTP upgrade header exceeded 16 KiB limit")
-        else Ok(bufToString(out))
-    })
+          },
+      }
+    };
+    if (@failed) Err(@err)
+    else if (@state < 4) Err("HTTP upgrade header exceeded 16 KiB limit")
+    else Ok(bufToString(out))
+  })
 }
 
 verified def matchHeaderLine(line: String, targetLower: String): Option String = {
-    let n = strLen(line);
-    let colon = cellNew(-1);
-    let i = cellNew(0);
-    while (cellGet(i) < n && cellGet(colon) < 0)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(i))
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        if (strByteAt(line, idx) == 58) cellSet(colon, idx) else ();
-        cellSet(i, idx + 1)
-    };
-    let cIdx = cellGet(colon);
-    if (cIdx > 0) {
-        let name = asciiLower(trimAscii(strSlice(line, 0, cIdx)));
-        if (name == targetLower) Some(trimAscii(strSlice(line, cIdx + 1, n)))
-        else None
-    } else {
-        None
-    }
+  let n = strLen(line);
+  let colon = cellNew(-1);
+  let i = cellNew(0);
+  while (cellGet(i) < n && cellGet(colon) < 0)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    invariant cellGet(colon) < 0 || (0 <= cellGet(colon) && cellGet(colon) < cellGet(i))
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    if (strByteAt(line, idx) == 58) cellSet(colon, idx) else ();
+    cellSet(i, idx + 1)
+  };
+  let cIdx = cellGet(colon);
+  if (cIdx > 0) {
+    let name = asciiLower(trimAscii(strSlice(line, 0, cIdx)));
+    if (name == targetLower) Some(trimAscii(strSlice(line, cIdx + 1, n)))
+    else None
+  } else {
+    None
+  }
 }
 
 verified def findHeaderValue(lines: List String, targetLower: String): Option String = {
-    let cur = cellNew(lines);
-    let found: Cell (Option String) = cellNew(None);
-    while (match (cellGet(found), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
-        match cellGet(cur) {
-            Cons(line, rest) -> {
-                match matchHeaderLine(line, targetLower) {
-                    Some(v) -> cellSet(found, Some(v)),
-                    None -> (),
-                };
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    cellGet(found)
+  let cur = cellNew(lines);
+  let found: Cell (Option String) = cellNew(None);
+  while (match (cellGet(found), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
+    match cellGet(cur) {
+      Cons(line, rest) -> {
+        match matchHeaderLine(line, targetLower) {
+          Some(v) -> cellSet(found, Some(v)),
+          None -> (),
+        };
+        cellSet(cur, rest)
+      },
+      Nil -> (),
+    }
+  };
+  cellGet(found)
 }
 
 pub verified def wsBuildAcceptResponse(acceptKey: String): String =
-    "HTTP/1.1 101 Switching Protocols\r\n" +
-    "Upgrade: websocket\r\n" +
-    "Connection: Upgrade\r\n" +
-    "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n"
+  "HTTP/1.1 101 Switching Protocols\r\n" +
+  "Upgrade: websocket\r\n" +
+  "Connection: Upgrade\r\n" +
+  "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n"
 
 pub verified def wsBuildUpgradeRequest(host: String, path: String, clientKey: String, extraHeaderLines: String): String = {
-    let reqPath = if (strLen(path) == 0) "/" else path;
-    "GET " + reqPath + " HTTP/1.1\r\n" +
+  let reqPath = if (strLen(path) == 0) "/" else path;
+  "GET " + reqPath + " HTTP/1.1\r\n" +
     "Host: " + host + "\r\n" +
     "Upgrade: websocket\r\n" +
     "Connection: Upgrade\r\n" +
@@ -368,336 +368,336 @@ pub verified def wsBuildUpgradeRequest(host: String, path: String, clientKey: St
 }
 
 pub def (ByteStream s) => wsAccept(stream: s): Result (WsConn s) String = {
-    let raw = readHttpHeaders(stream)?;
-    let lines = strSplitChar(raw, '\n');
-    match findHeaderValue(lines, "sec-websocket-key") {
-        None -> Err("missing Sec-WebSocket-Key header"),
-        Some(key) -> {
-            let accept = wsAcceptKey(key);
-            let resp = wsBuildAcceptResponse(accept);
-            let _ = streamWrite(stream, resp)?;
-            Ok(WsConn(stream))
-        },
-    }
+  let raw = readHttpHeaders(stream)?;
+  let lines = strSplitChar(raw, '\n');
+  match findHeaderValue(lines, "sec-websocket-key") {
+    None -> Err("missing Sec-WebSocket-Key header"),
+    Some(key) -> {
+      let accept = wsAcceptKey(key);
+      let resp = wsBuildAcceptResponse(accept);
+      let _ = streamWrite(stream, resp)?;
+      Ok(WsConn(stream))
+    },
+  }
 }
 
 pub def (ByteStream s) => wsUpgradeClient(stream: s, host: String, path: String, extraHeaderLines: String): Result (WsConn s) String = {
-    wsUpgradeWithKey(stream, host, path, extraHeaderLines, "dGhlIHNhbXBsZSBub25jZQ==")
+  wsUpgradeWithKey(stream, host, path, extraHeaderLines, "dGhlIHNhbXBsZSBub25jZQ==")
 }
 
 /// Client supplies a fresh base64-encoded random 16-byte nonce.
 pub def (ByteStream s) => wsUpgradeWithKey(stream: s, host: String, path: String, extraHeaderLines: String, clientKey: String): Result (WsConn s) String = {
-    let req = wsBuildUpgradeRequest(host, path, clientKey, extraHeaderLines);
-    match streamWrite(stream, req) {
+  let req = wsBuildUpgradeRequest(host, path, clientKey, extraHeaderLines);
+  match streamWrite(stream, req) {
+    Err(e) -> { streamClose(stream); Err(e) },
+    Ok(_) ->
+      match readHttpHeaders(stream) {
         Err(e) -> { streamClose(stream); Err(e) },
-        Ok(_) ->
-            match readHttpHeaders(stream) {
-                Err(e) -> { streamClose(stream); Err(e) },
-                Ok(resp) -> {
-                    let lines = strSplitChar(resp, '\n');
-                    let expected = wsAcceptKey(clientKey);
-                    match findHeaderValue(lines, "sec-websocket-accept") {
-                        Some(got) if (got == expected && strStartsWith(resp, "HTTP/1.1 101 ")) -> Ok(WsConn(stream)),
-                        _ -> {
-                            streamClose(stream);
-                            Err("invalid Sec-WebSocket-Accept response from server")
-                        },
-                    }
-                },
+        Ok(resp) -> {
+          let lines = strSplitChar(resp, '\n');
+          let expected = wsAcceptKey(clientKey);
+          match findHeaderValue(lines, "sec-websocket-accept") {
+            Some(got) if (got == expected && strStartsWith(resp, "HTTP/1.1 101 ")) -> Ok(WsConn(stream)),
+            _ -> {
+              streamClose(stream);
+              Err("invalid Sec-WebSocket-Accept response from server")
             },
-    }
+          }
+        },
+      },
+  }
 }
 
 pub def wsConnect(host: String, port: Int, path: String): Result (WsConn TcpStream) String = {
-    let stream = tcpConnect(host, port)?;
-    wsUpgradeClient(stream, host, path, "")
+  let stream = tcpConnect(host, port)?;
+  wsUpgradeClient(stream, host, path, "")
 }
 
 pub def (ByteStream s) => wsClose(conn: WsConn s): Void = match conn {
-    WsConn(stream) -> streamClose(stream),
+  WsConn(stream) -> streamClose(stream),
 }
 
 // ---- RFC 6455 Pure Framing Helpers & Generic `ByteStream` Framing ----
 
 pub verified def wsFrameHeaderLen(payloadLen: Int, masked: Bool): Int
-    requires payloadLen >= 0
-    ensures res -> res >= 2 && res <= 14
+  requires payloadLen >= 0
+  ensures res -> res >= 2 && res <= 14
 = (if (payloadLen < 126) 2 else if (payloadLen < 65536) 4 else 10) + (if (masked) 4 else 0)
 
 pub verified def wsDecodeHeader2(b0: Int, b1: Int): (Int, Bool, Int)
-    ensures res -> match res {
-        (op, _, l7) -> op >= 0 && op <= 15 && l7 >= 0 && l7 <= 127,
-    }
+  ensures res -> match res {
+    (op, _, l7) -> op >= 0 && op <= 15 && l7 >= 0 && l7 <= 127,
+  }
 = {
-    let opcode = (b0 & 255) & 15;
-    let masked = ((b1 & 255) & 128) != 0;
-    let len7 = (b1 & 255) & 127;
-    (opcode, masked, len7)
+  let opcode = (b0 & 255) & 15;
+  let masked = ((b1 & 255) & 128) != 0;
+  let len7 = (b1 & 255) & 127;
+  (opcode, masked, len7)
 }
 
 pub verified def wsDecodeExtendedLen16(b0: Int, b1: Int): Int
-    ensures res -> res >= 0 && res <= 65535
+  ensures res -> res >= 0 && res <= 65535
 = ((b0 & 255) << 8) | (b1 & 255)
 
 pub verified def wsDecodeExtendedLen64(
-    b0: Int, b1: Int, b2: Int, b3: Int,
-    b4: Int, b5: Int, b6: Int, b7: Int
+  b0: Int, b1: Int, b2: Int, b3: Int,
+  b4: Int, b5: Int, b6: Int, b7: Int
 ): Int
-    ensures res -> res == -1 || res >= 0
+  ensures res -> res == -1 || res >= 0
 = {
-    let hi = ((b0 & 255) << 24) |
-             ((b1 & 255) << 16) |
-             ((b2 & 255) << 8) |
-             (b3 & 255);
-    let lo = ((b4 & 255) << 24) |
-             ((b5 & 255) << 16) |
-             ((b6 & 255) << 8) |
-             (b7 & 255);
-    if (hi != 0 || lo < 0) -1 else lo
+  let hi = ((b0 & 255) << 24) |
+    ((b1 & 255) << 16) |
+    ((b2 & 255) << 8) |
+    (b3 & 255);
+  let lo = ((b4 & 255) << 24) |
+    ((b5 & 255) << 16) |
+    ((b6 & 255) << 8) |
+    (b7 & 255);
+  if (hi != 0 || lo < 0) -1 else lo
 }
 
 pub verified def wsEncodeFrameHeader(
-    opcode: Int,
-    payloadLen: Int,
-    masked: Bool,
-    m0: Int,
-    m1: Int,
-    m2: Int,
-    m3: Int
+  opcode: Int,
+  payloadLen: Int,
+  masked: Bool,
+  m0: Int,
+  m1: Int,
+  m2: Int,
+  m3: Int
 ): MutArray Int
-    requires payloadLen >= 0
-    ensures res -> arrayLen(res) == wsFrameHeaderLen(payloadLen, masked)
+  requires payloadLen >= 0
+  ensures res -> arrayLen(res) == wsFrameHeaderLen(payloadLen, masked)
 = {
-    let hdrLen = if (payloadLen < 126) 2 else if (payloadLen < 65536) 4 else 10;
-    let total = hdrLen + (if (masked) 4 else 0);
-    let hdr = arrayNew(total, 0);
-    arraySet(hdr, 0, 128 | (opcode & 15));
-    let maskBit = if (masked) 128 else 0;
-    if (payloadLen < 126) {
-        arraySet(hdr, 1, maskBit | payloadLen)
-    } else if (payloadLen < 65536) {
-        arraySet(hdr, 1, maskBit | 126);
-        arraySet(hdr, 2, (payloadLen >>> 8) & 255);
-        arraySet(hdr, 3, payloadLen & 255)
-    } else {
-        arraySet(hdr, 1, maskBit | 127);
-        arraySet(hdr, 2, 0);
-        arraySet(hdr, 3, 0);
-        arraySet(hdr, 4, 0);
-        arraySet(hdr, 5, 0);
-        arraySet(hdr, 6, (payloadLen >>> 24) & 255);
-        arraySet(hdr, 7, (payloadLen >>> 16) & 255);
-        arraySet(hdr, 8, (payloadLen >>> 8) & 255);
-        arraySet(hdr, 9, payloadLen & 255)
-    };
-    if (masked) {
-        arraySet(hdr, hdrLen, m0 & 255);
-        arraySet(hdr, hdrLen + 1, m1 & 255);
-        arraySet(hdr, hdrLen + 2, m2 & 255);
-        arraySet(hdr, hdrLen + 3, m3 & 255)
-    } else ();
-    hdr
+  let hdrLen = if (payloadLen < 126) 2 else if (payloadLen < 65536) 4 else 10;
+  let total = hdrLen + (if (masked) 4 else 0);
+  let hdr = arrayNew(total, 0);
+  arraySet(hdr, 0, 128 | (opcode & 15));
+  let maskBit = if (masked) 128 else 0;
+  if (payloadLen < 126) {
+    arraySet(hdr, 1, maskBit | payloadLen)
+  } else if (payloadLen < 65536) {
+    arraySet(hdr, 1, maskBit | 126);
+    arraySet(hdr, 2, (payloadLen >>> 8) & 255);
+    arraySet(hdr, 3, payloadLen & 255)
+  } else {
+    arraySet(hdr, 1, maskBit | 127);
+    arraySet(hdr, 2, 0);
+    arraySet(hdr, 3, 0);
+    arraySet(hdr, 4, 0);
+    arraySet(hdr, 5, 0);
+    arraySet(hdr, 6, (payloadLen >>> 24) & 255);
+    arraySet(hdr, 7, (payloadLen >>> 16) & 255);
+    arraySet(hdr, 8, (payloadLen >>> 8) & 255);
+    arraySet(hdr, 9, payloadLen & 255)
+  };
+  if (masked) {
+    arraySet(hdr, hdrLen, m0 & 255);
+    arraySet(hdr, hdrLen + 1, m1 & 255);
+    arraySet(hdr, hdrLen + 2, m2 & 255);
+    arraySet(hdr, hdrLen + 3, m3 & 255)
+  } else ();
+  hdr
 }
 
 pub verified def wsMaskPayloadBytes(payload: String, m0: Int, m1: Int, m2: Int, m3: Int): MutArray Int
-    ensures res -> arrayLen(res) == strLen(payload)
+  ensures res -> arrayLen(res) == strLen(payload)
 = {
-    let n = strLen(payload);
-    let out = arrayNew(n, 0);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        decreases n - cellGet(i)
-    {
-        let idx = cellGet(i);
-        let b = strByteAt(payload, idx) & 255;
-        let lane = idx & 3;
-        let mk = if (lane == 0) (m0 & 255)
-                 else if (lane == 1) (m1 & 255)
-                 else if (lane == 2) (m2 & 255)
-                 else (m3 & 255);
-        arraySet(out, idx, b ^ mk);
-        cellSet(i, idx + 1)
-    };
-    out
+  let n = strLen(payload);
+  let out = arrayNew(n, 0);
+  let i = cellNew(0);
+  while (cellGet(i) < n)
+    invariant 0 <= cellGet(i) && cellGet(i) <= n
+    decreases n - cellGet(i)
+  {
+    let idx = cellGet(i);
+    let b = strByteAt(payload, idx) & 255;
+    let lane = idx & 3;
+    let mk = if (lane == 0) (m0 & 255)
+      else if (lane == 1) (m1 & 255)
+      else if (lane == 2) (m2 & 255)
+      else (m3 & 255);
+    arraySet(out, idx, b ^ mk);
+    cellSet(i, idx + 1)
+  };
+  out
 }
 
 pub verified def wsUnmaskBytes(buf: MutArray Int, len: Int, m0: Int, m1: Int, m2: Int, m3: Int): Void
-    requires len >= 0 && len <= arrayLen(buf)
+  requires len >= 0 && len <= arrayLen(buf)
 = {
-    let i = cellNew(0);
-    while (cellGet(i) < len)
-        invariant 0 <= cellGet(i) && cellGet(i) <= len
-        decreases len - cellGet(i)
-    {
-        let idx = cellGet(i);
-        let raw = arrayGet(buf, idx) & 255;
-        let lane = idx & 3;
-        let mk = if (lane == 0) (m0 & 255)
-                 else if (lane == 1) (m1 & 255)
-                 else if (lane == 2) (m2 & 255)
-                 else (m3 & 255);
-        arraySet(buf, idx, raw ^ mk);
-        cellSet(i, idx + 1)
-    }
+  let i = cellNew(0);
+  while (cellGet(i) < len)
+    invariant 0 <= cellGet(i) && cellGet(i) <= len
+    decreases len - cellGet(i)
+  {
+    let idx = cellGet(i);
+    let raw = arrayGet(buf, idx) & 255;
+    let lane = idx & 3;
+    let mk = if (lane == 0) (m0 & 255)
+      else if (lane == 1) (m1 & 255)
+      else if (lane == 2) (m2 & 255)
+      else (m3 & 255);
+    arraySet(buf, idx, raw ^ mk);
+    cellSet(i, idx + 1)
+  }
 }
 
 pub def (ByteStream s) => wsRecv(conn: WsConn s): Result WsMessage String =
-    wsRecvBounded(conn, 16777216)
+  wsRecvBounded(conn, 16777216)
 
 /// Enforce an application-specific frame limit before allocating the payload.
 pub def (ByteStream s) => wsRecvBounded(conn: WsConn s, limit: Int): Result WsMessage String = match conn {
-    WsConn(stream) ->
-        withStack(2, (hdr) -> {
-            let _ = streamReadExactPtr(stream, hdr, 2)?;
-            let (opcode, masked, len7) = wsDecodeHeader2(byteAt(hdr, 0), byteAt(hdr, 1));
+  WsConn(stream) ->
+    withStack(2, (hdr) -> {
+      let _ = streamReadExactPtr(stream, hdr, 2)?;
+      let (opcode, masked, len7) = wsDecodeHeader2(byteAt(hdr, 0), byteAt(hdr, 1));
 
-            let payloadLen = if (len7 < 126) {
-                len7
-            } else if (len7 == 126) {
-                withStack(2, (ext2) -> {
-                    let _ = streamReadExactPtr(stream, ext2, 2)?;
-                    Ok(wsDecodeExtendedLen16(byteAt(ext2, 0), byteAt(ext2, 1)))
-                })?
+      let payloadLen = if (len7 < 126) {
+        len7
+      } else if (len7 == 126) {
+        withStack(2, (ext2) -> {
+          let _ = streamReadExactPtr(stream, ext2, 2)?;
+          Ok(wsDecodeExtendedLen16(byteAt(ext2, 0), byteAt(ext2, 1)))
+        })?
+      } else {
+        withStack(8, (ext8) -> {
+          let _ = streamReadExactPtr(stream, ext8, 8)?;
+          Ok(wsDecodeExtendedLen64(
+            byteAt(ext8, 0), byteAt(ext8, 1), byteAt(ext8, 2), byteAt(ext8, 3),
+            byteAt(ext8, 4), byteAt(ext8, 5), byteAt(ext8, 6), byteAt(ext8, 7)
+          ))
+        })?
+      };
+
+      if (payloadLen < 0 || payloadLen > limit || payloadLen > 16777216) {
+        Err("unsupported WebSocket payload length")
+      } else {
+        withStack(4, (maskKey) -> {
+          if (masked) {
+            let _ = streamReadExactPtr(stream, maskKey, 4)?;
+            ()
+          } else ();
+
+          withBytes(if (payloadLen == 0) 1 else payloadLen, (payload) -> {
+            if (payloadLen > 0) {
+              let _ = streamReadExactPtr(stream, payload, payloadLen)?;
+              if (masked) {
+                let i = cell 0;
+                while (@i < payloadLen)
+                  invariant 0 <= @i && @i <= payloadLen
+                  decreases payloadLen - @i
+                {
+                  let idx = @i;
+                  let raw = byteAt(payload, idx) & 255;
+                  let mk = byteAt(maskKey, idx & 3) & 255;
+                  setByte(payload, idx, raw ^ mk);
+                  i <- idx + 1
+                }
+              } else ()
+            } else ();
+
+            if (opcode == 1) {
+              Ok(WsText(sliceToString(payload, payloadLen)))
+            } else if (opcode == 9) {
+              Ok(WsPing(sliceToString(payload, payloadLen)))
+            } else if (opcode == 10) {
+              Ok(WsPong(sliceToString(payload, payloadLen)))
+            } else if (opcode == 8) {
+              if (payloadLen >= 2) {
+                let code = wsDecodeExtendedLen16(byteAt(payload, 0), byteAt(payload, 1));
+                let out = bufNew();
+                let j = cell 2;
+                while (@j < payloadLen)
+                  invariant 2 <= @j && @j <= payloadLen
+                  decreases payloadLen - @j
+                {
+                  let idx = @j;
+                  bufPushByte(out, byteAt(payload, idx));
+                  j <- idx + 1
+                };
+                Ok(WsClose(code, bufToString(out)))
+              } else {
+                Ok(WsClose(1000, ""))
+              }
             } else {
-                withStack(8, (ext8) -> {
-                    let _ = streamReadExactPtr(stream, ext8, 8)?;
-                    Ok(wsDecodeExtendedLen64(
-                        byteAt(ext8, 0), byteAt(ext8, 1), byteAt(ext8, 2), byteAt(ext8, 3),
-                        byteAt(ext8, 4), byteAt(ext8, 5), byteAt(ext8, 6), byteAt(ext8, 7)
-                    ))
-                })?
-            };
-
-            if (payloadLen < 0 || payloadLen > limit || payloadLen > 16777216) {
-                Err("unsupported WebSocket payload length")
-            } else {
-                withStack(4, (maskKey) -> {
-                    if (masked) {
-                        let _ = streamReadExactPtr(stream, maskKey, 4)?;
-                        ()
-                    } else ();
-
-                    withBytes(if (payloadLen == 0) 1 else payloadLen, (payload) -> {
-                        if (payloadLen > 0) {
-                            let _ = streamReadExactPtr(stream, payload, payloadLen)?;
-                            if (masked) {
-                                let i = cell 0;
-                                while (@i < payloadLen)
-                                    invariant 0 <= @i && @i <= payloadLen
-                                    decreases payloadLen - @i
-                                {
-                                    let idx = @i;
-                                    let raw = byteAt(payload, idx) & 255;
-                                    let mk = byteAt(maskKey, idx & 3) & 255;
-                                    setByte(payload, idx, raw ^ mk);
-                                    i <- idx + 1
-                                }
-                            } else ()
-                        } else ();
-
-                        if (opcode == 1) {
-                            Ok(WsText(sliceToString(payload, payloadLen)))
-                        } else if (opcode == 9) {
-                            Ok(WsPing(sliceToString(payload, payloadLen)))
-                        } else if (opcode == 10) {
-                            Ok(WsPong(sliceToString(payload, payloadLen)))
-                        } else if (opcode == 8) {
-                            if (payloadLen >= 2) {
-                                let code = wsDecodeExtendedLen16(byteAt(payload, 0), byteAt(payload, 1));
-                                let out = bufNew();
-                                let j = cell 2;
-                                while (@j < payloadLen)
-                                    invariant 2 <= @j && @j <= payloadLen
-                                    decreases payloadLen - @j
-                                {
-                                    let idx = @j;
-                                    bufPushByte(out, byteAt(payload, idx));
-                                    j <- idx + 1
-                                };
-                                Ok(WsClose(code, bufToString(out)))
-                            } else {
-                                Ok(WsClose(1000, ""))
-                            }
-                        } else {
-                            Err("unsupported WebSocket opcode")
-                        }
-                    })
-                })
+              Err("unsupported WebSocket opcode")
             }
-        }),
+          })
+        })
+      }
+    }),
 }
 
 def (ByteStream s) => wsSendFrame(conn: WsConn s, opcode: Int, payload: String, masked: Bool): Result Void String =
-    sendKeyedFrame(conn, opcode, payload, masked, 55, 250, 33, 61)
+  sendKeyedFrame(conn, opcode, payload, masked, 55, 250, 33, 61)
 
 /// Client text and pong frames with a fresh caller-provided random mask.
 pub def (ByteStream s) => wsClientFrame(conn: WsConn s, payload: String, pong: Bool, mask: String): Result Void String =
-    if (strLen(mask) != 4 || (pong && strLen(payload) > 125)) Err("invalid client frame")
-    else sendKeyedFrame(conn, if (pong) 10 else 1, payload, true,
-        strByteAt(mask, 0), strByteAt(mask, 1), strByteAt(mask, 2), strByteAt(mask, 3))
+  if (strLen(mask) != 4 || (pong && strLen(payload) > 125)) Err("invalid client frame")
+  else sendKeyedFrame(conn, if (pong) 10 else 1, payload, true,
+    strByteAt(mask, 0), strByteAt(mask, 1), strByteAt(mask, 2), strByteAt(mask, 3))
 
 def (ByteStream s) => sendKeyedFrame(conn: WsConn s, opcode: Int, payload: String, masked: Bool,
-    m0: Int, m1: Int, m2: Int, m3: Int): Result Void String = match conn {
-    WsConn(stream) -> {
-        let n = strLen(payload);
-        let hdr = wsEncodeFrameHeader(opcode, n, masked, m0, m1, m2, m3);
-        let hdrTotal = arrayLen(hdr);
-        let total = hdrTotal + n;
-        withBytes(total, (frame) -> {
-            let hi = cell 0;
-            while (@hi < hdrTotal)
-                invariant 0 <= @hi && @hi <= hdrTotal
-                decreases hdrTotal - @hi
-            {
-                let hidx = @hi;
-                setByte(frame, hidx, arrayGet(hdr, hidx));
-                hi <- hidx + 1
-            };
-            if (masked) {
-                let maskBase = hdrTotal - 4;
-                let i = cell 0;
-                while (@i < n)
-                    invariant 0 <= @i && @i <= n
-                    decreases n - @i
-                {
-                    let idx = @i;
-                    let b = strByteAt(payload, idx) & 255;
-                    let mk = byteAt(frame, maskBase + (idx & 3)) & 255;
-                    setByte(frame, hdrTotal + idx, b ^ mk);
-                    i <- idx + 1
-                }
-            } else {
-                if (n > 0) copyFromStr(frame, hdrTotal, payload, n) else ()
-            };
-            streamWritePtr(stream, frame, total)
-        })
-    },
+  m0: Int, m1: Int, m2: Int, m3: Int): Result Void String = match conn {
+  WsConn(stream) -> {
+    let n = strLen(payload);
+    let hdr = wsEncodeFrameHeader(opcode, n, masked, m0, m1, m2, m3);
+    let hdrTotal = arrayLen(hdr);
+    let total = hdrTotal + n;
+    withBytes(total, (frame) -> {
+      let hi = cell 0;
+      while (@hi < hdrTotal)
+        invariant 0 <= @hi && @hi <= hdrTotal
+        decreases hdrTotal - @hi
+      {
+        let hidx = @hi;
+        setByte(frame, hidx, arrayGet(hdr, hidx));
+        hi <- hidx + 1
+      };
+      if (masked) {
+        let maskBase = hdrTotal - 4;
+        let i = cell 0;
+        while (@i < n)
+          invariant 0 <= @i && @i <= n
+          decreases n - @i
+        {
+          let idx = @i;
+          let b = strByteAt(payload, idx) & 255;
+          let mk = byteAt(frame, maskBase + (idx & 3)) & 255;
+          setByte(frame, hdrTotal + idx, b ^ mk);
+          i <- idx + 1
+        }
+      } else {
+        if (n > 0) copyFromStr(frame, hdrTotal, payload, n) else ()
+      };
+      streamWritePtr(stream, frame, total)
+    })
+  },
 }
 
 pub def (ByteStream s) => wsSendText(conn: WsConn s, text: String): Result Void String =
-    wsSendFrame(conn, 1, text, false)
+  wsSendFrame(conn, 1, text, false)
 
 pub def (ByteStream s) => wsSendTextMasked(conn: WsConn s, text: String): Result Void String =
-    wsSendFrame(conn, 1, text, true)
+  wsSendFrame(conn, 1, text, true)
 
 pub def (ByteStream s) => wsSendPing(conn: WsConn s, payload: String): Result Void String =
-    wsSendFrame(conn, 9, payload, false)
+  wsSendFrame(conn, 9, payload, false)
 
 pub def (ByteStream s) => wsSendPong(conn: WsConn s, payload: String): Result Void String =
-    wsSendFrame(conn, 10, payload, false)
+  wsSendFrame(conn, 10, payload, false)
 
 pub def (ByteStream s) => wsSendClose(conn: WsConn s, code: Int, reason: String): Result Void String = match conn {
-    WsConn(stream) -> {
-        let rLen = strLen(reason);
-        let pLen = 2 + rLen;
-        withBytes(2 + pLen, (frame) -> {
-            setByte(frame, 0, 136);
-            setByte(frame, 1, pLen & 127);
-            setByte(frame, 2, (code >>> 8) & 255);
-            setByte(frame, 3, code & 255);
-            if (rLen > 0) copyFromStr(frame, 4, reason, rLen) else ();
-            streamWritePtr(stream, frame, 2 + pLen)
-        })
-    },
+  WsConn(stream) -> {
+    let rLen = strLen(reason);
+    let pLen = 2 + rLen;
+    withBytes(2 + pLen, (frame) -> {
+      setByte(frame, 0, 136);
+      setByte(frame, 1, pLen & 127);
+      setByte(frame, 2, (code >>> 8) & 255);
+      setByte(frame, 3, code & 255);
+      if (rLen > 0) copyFromStr(frame, 4, reason, rLen) else ();
+      streamWritePtr(stream, frame, 2 + pLen)
+    })
+  },
 }

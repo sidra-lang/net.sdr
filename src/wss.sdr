@@ -9,33 +9,33 @@ use net.ws.{WsConn, wsUpgradeClient}
 use net.http.HttpHeader
 
 verified def formatExtraHeaders(headers: List HttpHeader): String = {
-    let out = bufNew();
-    let cur = cellNew(headers);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(HttpHeader(k, v), rest) -> {
-                bufPushStr(out, k);
-                bufPushStr(out, ": ");
-                bufPushStr(out, v);
-                bufPushStr(out, "\r\n");
-                cellSet(cur, rest)
-            },
-            Nil -> (),
-        }
-    };
-    bufToString(out)
+  let out = bufNew();
+  let cur = cellNew(headers);
+  while (match cellGet(cur) { Nil -> false, _ -> true }) {
+    match cellGet(cur) {
+      Cons(HttpHeader(k, v), rest) -> {
+        bufPushStr(out, k);
+        bufPushStr(out, ": ");
+        bufPushStr(out, v);
+        bufPushStr(out, "\r\n");
+        cellSet(cur, rest)
+      },
+      Nil -> (),
+    }
+  };
+  bufToString(out)
 }
 
 pub def wssConnect(host: String, port: Int, path: String): Result (WsConn TlsStream) String =
-    wssConnectWithHeaders(host, port, path, Nil, 15000)
+  wssConnectWithHeaders(host, port, path, Nil, 15000)
 
 pub def wssConnectWithHeaders(
-    host: String,
-    port: Int,
-    path: String,
-    extraHeaders: List HttpHeader,
-    timeoutMs: Int
+  host: String,
+  port: Int,
+  path: String,
+  extraHeaders: List HttpHeader,
+  timeoutMs: Int
 ): Result (WsConn TlsStream) String = {
-    let stream = tlsConnectWithTimeout(host, port, timeoutMs)?;
-    wsUpgradeClient(stream, host, path, formatExtraHeaders(extraHeaders))
+  let stream = tlsConnectWithTimeout(host, port, timeoutMs)?;
+  wsUpgradeClient(stream, host, path, formatExtraHeaders(extraHeaders))
 }
