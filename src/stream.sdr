@@ -1,25 +1,66 @@
 // Unified byte-stream abstraction (`net.stream`) over TCP and TLS.
 
 use std.result.Result
+use std.bytes.{bytesZeroed, bytesWithCap, bytesPushPtr, bytesWithPtr}
+use sys.ffi.{copyBytes}
 use sys.net.{
-    TcpStream, tcpReadPtr, tcpPeekPtr, tcpReadExactPtr,
-    tcpWritePtr, tcpWrite, tcpClose
+    TcpStream, tcpReadBytes, tcpPeekBytes, tcpReadExactBytes,
+    tcpWriteBytes, tcpWrite, tcpClose
 }
 
 pub concept ByteStream s {
-    def streamReadPtr(s: s, buf: Ptr, cap: Int): Result Int String,
-    def streamPeekPtr(s: s, buf: Ptr, cap: Int): Result Int String,
-    def streamReadExactPtr(s: s, buf: Ptr, count: Int): Result Void String,
-    def streamWritePtr(s: s, buf: Ptr, len: Int): Result Void String,
+    def streamReadPtr(s: s, buf: local Ptr, cap: Int): Result Int String,
+    def streamPeekPtr(s: s, buf: local Ptr, cap: Int): Result Int String,
+    def streamReadExactPtr(s: s, buf: local Ptr, count: Int): Result Void String,
+    def streamWritePtr(s: s, buf: local Ptr, len: Int): Result Void String,
     def streamWrite(s: s, payload: String): Result Void String,
     def streamClose(s: s): Void
 }
 
 instance ByteStream TcpStream {
-    def streamReadPtr(s, buf, cap) = tcpReadPtr(s, buf, cap)
-    def streamPeekPtr(s, buf, cap) = tcpPeekPtr(s, buf, cap)
-    def streamReadExactPtr(s, buf, count) = tcpReadExactPtr(s, buf, count)
-    def streamWritePtr(s, buf, len) = tcpWritePtr(s, buf, len)
+    def streamReadPtr(s, buf, cap) =
+        if (cap <= 0) Err("invalid TCP read buffer capacity")
+        else {
+            let tmp = bytesZeroed(cap);
+            match tcpReadBytes(s, tmp, cap) {
+                Err(e) -> Err(e),
+                Ok(n) -> {
+                    if (n > 0) bytesWithPtr(tmp, (p, _) -> copyBytes(buf, 0, p, 0, n));
+                    Ok(n)
+                },
+            }
+        }
+    def streamPeekPtr(s, buf, cap) =
+        if (cap <= 0) Err("invalid TCP peek buffer capacity")
+        else {
+            let tmp = bytesZeroed(cap);
+            match tcpPeekBytes(s, tmp, cap) {
+                Err(e) -> Err(e),
+                Ok(n) -> {
+                    if (n > 0) bytesWithPtr(tmp, (p, _) -> copyBytes(buf, 0, p, 0, n));
+                    Ok(n)
+                },
+            }
+        }
+    def streamReadExactPtr(s, buf, count) =
+        if (count <= 0) Ok(())
+        else {
+            let tmp = bytesZeroed(count);
+            match tcpReadExactBytes(s, tmp, count) {
+                Err(e) -> Err(e),
+                Ok(_) -> {
+                    bytesWithPtr(tmp, (p, _) -> copyBytes(buf, 0, p, 0, count));
+                    Ok(())
+                },
+            }
+        }
+    def streamWritePtr(s, buf, len) =
+        if (len <= 0) Ok(())
+        else {
+            let tmp = bytesWithCap(len);
+            bytesPushPtr(tmp, buf, len);
+            tcpWriteBytes(s, tmp, len)
+        }
     def streamWrite(s, payload) = tcpWrite(s, payload)
     def streamClose(s) = tcpClose(s)
 }

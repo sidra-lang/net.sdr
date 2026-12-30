@@ -11,7 +11,7 @@ use std.conc.{MVar, mvarNew, mvarTake, mvarPut}
 use std.vec.{Vec, vecNew, vecPush}
 use std.str.{intToStr}
 use sys.ffi.{
-    allocBytes, byteAt, readI32Le, readI64Le, writeI64Le, ptrFromInt, toInt, fnPtrTyped, fnPtrRaw
+    withBytes, withStack, byteAt, readI32Le, readI64Le, writeI64Le, ptrFromInt, toInt, fnPtrTyped, fnPtrRaw
 }
 
 // OpenSSL 3 exported symbols (libssl + libcrypto already linked by net.sdr)
@@ -34,7 +34,7 @@ extern "SSL_set_accept_state" def c_SSL_set_accept_state(ssl: Ptr): Void
 extern "SSL_set_connect_state" def c_SSL_set_connect_state(ssl: Ptr): Void
 extern "SSL_do_handshake" def c_SSL_do_handshake(ssl: Ptr): Int32
 extern "SSL_is_init_finished" def c_SSL_is_init_finished(ssl: Ptr): Int32
-extern "SSL_read" def c_SSL_read(ssl: Ptr, buf: Ptr, num: Int32): Int32
+extern "SSL_read" def c_SSL_read(ssl: Ptr, buf: local Ptr, num: Int32): Int32
 extern "SSL_write" def c_SSL_write(ssl: Ptr, buf: local Ptr, num: Int32): Int32
 extern "SSL_get_error" def c_SSL_get_error(ssl: Ptr, ret: Int32): Int32
 extern "SSL_shutdown" def c_SSL_shutdown(ssl: Ptr): Int32
@@ -43,7 +43,7 @@ extern "SSL_get1_peer_certificate" def c_SSL_get1_peer_certificate(ssl: Ptr): Op
 extern "BIO_s_mem" def c_BIO_s_mem(): Option Ptr
 extern "BIO_new" def c_BIO_new(method: Ptr): Option Ptr
 extern "BIO_free" def c_BIO_free(bio: Ptr): Int32
-extern "BIO_read" def c_BIO_read(bio: Ptr, buf: Ptr, len: Int32): Int32
+extern "BIO_read" def c_BIO_read(bio: Ptr, buf: local Ptr, len: Int32): Int32
 extern "BIO_write" def c_BIO_write(bio: Ptr, buf: local Ptr, len: Int32): Int32
 extern "sdr_dtls_bio_ctrl" def c_BIO_ctrl(bio: Ptr, cmd: Int32, larg: Int, parg: Option Ptr): Int
 
@@ -51,10 +51,10 @@ extern "EVP_PKEY_CTX_new_id" def c_EVP_PKEY_CTX_new_id(id: Int32, engine: Option
 extern "EVP_PKEY_CTX_free" def c_EVP_PKEY_CTX_free(ctx: Ptr): Void
 extern "EVP_PKEY_keygen_init" def c_EVP_PKEY_keygen_init(ctx: Ptr): Int32
 extern "EVP_PKEY_CTX_set_ec_paramgen_curve_nid" def c_EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx: Ptr, nid: Int32): Int32
-extern "EVP_PKEY_keygen" def c_EVP_PKEY_keygen(ctx: Ptr, pkeyOut: Ptr): Int32
+extern "EVP_PKEY_keygen" def c_EVP_PKEY_keygen(ctx: Ptr, pkeyOut: local Ptr): Int32
 extern "EVP_PKEY_free" def c_EVP_PKEY_free(pkey: Ptr): Void
 extern "EVP_sha256" def c_EVP_sha256(): Option Ptr
-extern "RAND_bytes" def c_RAND_bytes(buf: Ptr, num: Int32): Int32
+extern "RAND_bytes" def c_RAND_bytes(buf: local Ptr, num: Int32): Int32
 
 extern "X509_new" def c_X509_new(): Option Ptr
 extern "X509_free" def c_X509_free(x: Ptr): Void
@@ -71,7 +71,7 @@ extern "X509_NAME_add_entry_by_txt" def c_X509_NAME_add_entry_by_txt(
 ): Int32
 extern "X509_set_issuer_name" def c_X509_set_issuer_name(x: Ptr, name: Ptr): Int32
 extern "X509_sign" def c_X509_sign(x: Ptr, pkey: Ptr, md: Ptr): Int32
-extern "X509_digest" def c_X509_digest(x: Ptr, md: Ptr, outBuf: Ptr, outLen: Ptr): Int32
+extern "X509_digest" def c_X509_digest(x: Ptr, md: Ptr, outBuf: local Ptr, outLen: local Ptr): Int32
 
 // WebRTC verifies peer identity via SDP a=fingerprint:sha-256 rather than WebPKI CAs.
 pub extern "sidra_net_dtls_verify_any" def dtlsVerifyAny(_preverify: Int32, _ctx: Option Ptr): Int32 = intToI32(1)
@@ -85,14 +85,15 @@ pub def dtlsRandomBytes(count: Int): Result Bytes String =
     } else if (count == 0) {
         Ok(bytesNew())
     } else {
-        let buf = allocBytes(count);
-        if (i32ToInt(c_RAND_bytes(buf, intToI32(count))) != 1) {
-            Err("OpenSSL RAND_bytes failed")
-        } else {
-            let out = bytesNew();
-            bytesPushPtr(out, buf, count);
-            Ok(out)
-        }
+        withBytes(count, (buf) ->
+            if (i32ToInt(c_RAND_bytes(buf, intToI32(count))) != 1) {
+                Err("OpenSSL RAND_bytes failed")
+            } else {
+                let out = bytesNew();
+                bytesPushPtr(out, buf, count);
+                Ok(out)
+            }
+        )
     }
 
 pub data DtlsStep {
@@ -131,7 +132,7 @@ pub def dtlsContextFingerprint(ctx: DtlsContext): String = ctx.fingerprint
 def hexDigitUpper(v: Int): Int =
     if (v < 10) 48 + v else 55 + v
 
-def formatFingerprint(mdBuf: Ptr, mdLen: Int): String = {
+def formatFingerprint(mdBuf: local Ptr, mdLen: Int): String = {
     let b = bytesNew();
     let i = cell 0;
     while (@i < mdLen) {
@@ -147,15 +148,16 @@ def formatFingerprint(mdBuf: Ptr, mdLen: Int): String = {
 def certSha256Fingerprint(cert: Ptr): Result String String =
     match c_EVP_sha256() {
         None -> Err("EVP_sha256 unavailable"),
-        Some(md) -> {
-            let outBuf = allocBytes(64);
-            let outLen = allocBytes(4);
-            if (i32ToInt(c_X509_digest(cert, md, outBuf, outLen)) != 1) {
-                Err("X509_digest failed")
-            } else {
-                Ok(formatFingerprint(outBuf, readI32Le(outLen, 0)))
-            }
-        },
+        Some(md) ->
+            withStack(64, (outBuf) ->
+                withStack(4, (outLen) ->
+                    if (i32ToInt(c_X509_digest(cert, md, outBuf, outLen)) != 1) {
+                        Err("X509_digest failed")
+                    } else {
+                        Ok(formatFingerprint(outBuf, readI32Le(outLen, 0)))
+                    }
+                )
+            ),
     }
 
 def generateP256Key(): Result Ptr String =
@@ -165,14 +167,16 @@ def generateP256Key(): Result Ptr String =
         Some(pctx) -> {
             let initOk = i32ToInt(c_EVP_PKEY_keygen_init(pctx)) > 0;
             let curveOk = initOk && i32ToInt(c_EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, intToI32(415))) > 0;
-            let outSlot = allocBytes(8);
-            writeI64Le(outSlot, 0, 0);
-            let genOk = curveOk && i32ToInt(c_EVP_PKEY_keygen(pctx, outSlot)) > 0;
+            let (genOk, pkAddr) = withStack(8, (outSlot) -> {
+                writeI64Le(outSlot, 0, 0);
+                let ok = curveOk && i32ToInt(c_EVP_PKEY_keygen(pctx, outSlot)) > 0;
+                (ok, readI64Le(outSlot, 0))
+            });
             c_EVP_PKEY_CTX_free(pctx);
             if (!genOk) {
                 Err("EVP_PKEY_keygen(P-256) failed")
             } else {
-                match ptrFromInt(readI64Le(outSlot, 0)) {
+                match ptrFromInt(pkAddr) {
                     Some(pk) -> Ok(pk),
                     None -> Err("EVP_PKEY_keygen returned null"),
                 }
@@ -551,18 +555,19 @@ pub def dtlsRead(sess: DtlsSession): Result (Option Bytes) String = {
                 if (i32ToInt(c_SSL_is_init_finished(ssl)) == 0) {
                     Ok(None)
                 } else {
-                    let buf = allocBytes(16384);
-                    let r = c_SSL_read(ssl, buf, intToI32(16384));
-                    let n = i32ToInt(r);
-                    if (n > 0) {
-                        let out = bytesNew();
-                        bytesPushPtr(out, buf, n);
-                        Ok(Some(out))
-                    } else {
-                        let err = i32ToInt(c_SSL_get_error(ssl, r));
-                        if (err == 2 || err == 3) Ok(None)
-                        else Err("DTLS read failed (ssl_err=" + intToStr(err) + ")")
-                    }
+                    withBytes(16384, (buf) -> {
+                        let r = c_SSL_read(ssl, buf, intToI32(16384));
+                        let n = i32ToInt(r);
+                        if (n > 0) {
+                            let out = bytesNew();
+                            bytesPushPtr(out, buf, n);
+                            Ok(Some(out))
+                        } else {
+                            let err = i32ToInt(c_SSL_get_error(ssl, r));
+                            if (err == 2 || err == 3) Ok(None)
+                            else Err("DTLS read failed (ssl_err=" + intToStr(err) + ")")
+                        }
+                    })
                 },
         }
     };
@@ -667,14 +672,15 @@ pub def dtlsDrainChecked(sess: DtlsSession): Result (Vec Bytes) String = {
                     Ok(vecNew())
                 } else {
                     let cap = if (pending > 65536) 65536 else pending;
-                    let buf = allocBytes(cap);
                     let raw = bytesNew();
-                    let keep = cell true;
-                    while (@keep) {
-                        let n = i32ToInt(c_BIO_read(wbio, buf, intToI32(cap)));
-                        if (n > 0) bytesPushPtr(raw, buf, n)
-                        else keep <- false
-                    };
+                    withBytes(cap, (buf) -> {
+                        let keep = cell true;
+                        while (@keep) {
+                            let n = i32ToInt(c_BIO_read(wbio, buf, intToI32(cap)));
+                            if (n > 0) bytesPushPtr(raw, buf, n)
+                            else keep <- false
+                        }
+                    });
                     if (bytesLen(raw) == 0) Ok(vecNew())
                     else splitDtlsRecordsToDatagrams(raw)
                 }

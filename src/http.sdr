@@ -4,6 +4,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufPushPtr, bufToString}
 use std.str.{intToStr, parseInt, strTrim, strSplitChar}
+use sys.ffi.{withBytes, byteAt, sliceToString}
 use sys.net.tcpConnect
 use net.stream.{
     ByteStream,
@@ -371,75 +372,76 @@ pub verified def parseHeadersList(lines: List String): List HttpHeader = {
 def (ByteStream s) => readHttpHeaderBlock(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 4096;
-    let chunk = ptrAllocBytes(chunkCap);
-    let count = cellNew(0);
-    let state = cellNew(0);
-    let failed = cellNew(false);
-    let err = cellNew("");
-    while (cellGet(state) < 4 && cellGet(count) < 65536 && !cellGet(failed)) {
-        match streamPeekPtr(stream, chunk, chunkCap) {
-            Err(e) -> { cellSet(err, e); cellSet(failed, true) },
-            Ok(n) ->
-                if (n == 0) {
-                    cellSet(err, "connection closed while reading HTTP headers");
-                    cellSet(failed, true)
-                } else {
-                    let take = cellNew(0);
-                    let i = cellNew(0);
-                    while (cellGet(i) < n && cellGet(state) < 4) {
-                        let idx = cellGet(i);
-                        let b = ptrByteAt(chunk, idx);
-                        let st = cellGet(state);
-                        if (st == 0 && b == 13) cellSet(state, 1)
-                        else if (st == 1 && b == 10) cellSet(state, 2)
-                        else if (st == 2 && b == 13) cellSet(state, 3)
-                        else if (st == 3 && b == 10) cellSet(state, 4)
-                        else if (b == 13) cellSet(state, 1)
-                        else cellSet(state, 0);
-                        cellSet(take, idx + 1);
-                        cellSet(i, idx + 1)
-                    };
-                    let consume = cellGet(take);
-                    match streamReadExactPtr(stream, chunk, consume) {
-                        Err(e2) -> { cellSet(err, e2); cellSet(failed, true) },
-                        Ok(_) -> {
-                            bufPushPtr(out, chunk, consume);
-                            cellSet(count, cellGet(count) + consume)
-                        },
-                    }
-                },
-        }
-    };
-    if (cellGet(failed)) Err(cellGet(err))
-    else if (cellGet(state) < 4) Err("HTTP response headers exceeded 64 KiB limit")
-    else Ok(bufToString(out))
+    withBytes(chunkCap, (chunk) -> {
+        let count = cell 0;
+        let state = cell 0;
+        let failed = cell false;
+        let err = cell "";
+        while (@state < 4 && @count < 65536 && !@failed) {
+            match streamPeekPtr(stream, chunk, chunkCap) {
+                Err(e) -> { err <- e; failed <- true },
+                Ok(n) ->
+                    if (n == 0) {
+                        err <- "connection closed while reading HTTP headers";
+                        failed <- true
+                    } else {
+                        let take = cell 0;
+                        let i = cell 0;
+                        while (@i < n && @state < 4) {
+                            let idx = @i;
+                            let b = byteAt(chunk, idx);
+                            let st = @state;
+                            if (st == 0 && b == 13) state <- 1
+                            else if (st == 1 && b == 10) state <- 2
+                            else if (st == 2 && b == 13) state <- 3
+                            else if (st == 3 && b == 10) state <- 4
+                            else if (b == 13) state <- 1
+                            else state <- 0;
+                            take <- idx + 1;
+                            i <- idx + 1
+                        };
+                        let consume = @take;
+                        match streamReadExactPtr(stream, chunk, consume) {
+                            Err(e2) -> { err <- e2; failed <- true },
+                            Ok(_) -> {
+                                bufPushPtr(out, chunk, consume);
+                                count <- @count + consume
+                            },
+                        }
+                    },
+            }
+        };
+        if (@failed) Err(@err)
+        else if (@state < 4) Err("HTTP response headers exceeded 64 KiB limit")
+        else Ok(bufToString(out))
+    })
 }
 
 def (ByteStream s) => readExactToString(stream: s, len: Int): Result String String =
     if (len <= 0) Ok("")
-    else {
-        let buf = ptrAllocBytes(len);
+    else withBytes(len, (buf) -> {
         let _ = streamReadExactPtr(stream, buf, len)?;
-        Ok(ptrSliceToString(buf, len))
-    }
+        Ok(sliceToString(buf, len))
+    })
 
 def (ByteStream s) => readUntilEof(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 16384;
-    let chunk = ptrAllocBytes(chunkCap);
-    let done = cellNew(false);
-    let failed = cellNew(false);
-    let err = cellNew("");
-    while (!cellGet(done) && !cellGet(failed)) {
-        match streamReadPtr(stream, chunk, chunkCap) {
-            Err(e) -> { cellSet(err, e); cellSet(failed, true) },
-            Ok(n) ->
-                if (n == 0) cellSet(done, true)
-                else bufPushPtr(out, chunk, n),
-        }
-    };
-    if (cellGet(failed)) Err(cellGet(err))
-    else Ok(bufToString(out))
+    withBytes(chunkCap, (chunk) -> {
+        let done = cell false;
+        let failed = cell false;
+        let err = cell "";
+        while (!@done && !@failed) {
+            match streamReadPtr(stream, chunk, chunkCap) {
+                Err(e) -> { err <- e; failed <- true },
+                Ok(n) ->
+                    if (n == 0) done <- true
+                    else bufPushPtr(out, chunk, n),
+            }
+        };
+        if (@failed) Err(@err)
+        else Ok(bufToString(out))
+    })
 }
 
 verified def parseHexInt(raw: String): Result Int String

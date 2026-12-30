@@ -29,7 +29,7 @@ use std.conc.{
 }
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use sys.ffi.{allocBytes, offset, sliceToString, withStack, readI32Le}
+use sys.ffi.{offset, sliceToString, withStack, withBytes, readI32Le}
 use sys.gc.{pin, deref, tryDeref, unpin, raw}
 use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
 use sys.net.{
@@ -1146,7 +1146,7 @@ pub def tlsClose(stream: TlsStream): Void =
 
 // ---- Full-Duplex Non-Blocking Read / Peek / Write Drivers ----
 
-def driveTlsReadLoop(stream: TlsStream, fallbackErr: String, step: (Int) -> Int): Result Int String =
+def driveTlsReadLoop(stream: TlsStream, fallbackErr: String, step: (Int) ->[local] Int): Result Int String =
     if (!acquireOp(stream)) {
         Err("TLS stream closed")
     } else {
@@ -1240,7 +1240,7 @@ def driveTlsReadLoop(stream: TlsStream, fallbackErr: String, step: (Int) -> Int)
         if (strLen(@err) > 0) Err(@err) else Ok(@out)
     }
 
-def driveTlsWriteLoop(stream: TlsStream, totalLen: Int, step: (Int, Int, Int) -> Int): Result Void String =
+def driveTlsWriteLoop(stream: TlsStream, totalLen: Int, step: (Int, Int, Int) ->[local] Int): Result Void String =
     if (totalLen <= 0) Ok(())
     else if (!acquireOp(stream)) Err("TLS stream closed")
     else {
@@ -1334,18 +1334,18 @@ def driveTlsWriteLoop(stream: TlsStream, totalLen: Int, step: (Int, Int, Int) ->
         if (strLen(@err) > 0) Err(@err) else Ok(())
     }
 
-pub def tlsReadPtr(stream: TlsStream, buf: Ptr, cap: Int): Result Int String =
+pub def tlsReadPtr(stream: TlsStream, buf: local Ptr, cap: Int): Result Int String =
     if (cap <= 0) Err("invalid TLS handle or buffer")
     else {
         let clamped = if (cap > 2147483647) 2147483647 else cap;
-        driveTlsReadLoop(stream, "TLS read failed", sess -> i32ToInt(c_tls_read_step(sess, buf, intToI32(clamped))))
+        driveTlsReadLoop(stream, "TLS read failed", sess -> i32ToInt(c_tls_read_step_scoped(sess, buf, intToI32(clamped))))
     }
 
-pub def tlsPeekPtr(stream: TlsStream, buf: Ptr, cap: Int): Result Int String =
+pub def tlsPeekPtr(stream: TlsStream, buf: local Ptr, cap: Int): Result Int String =
     if (cap <= 0) Err("invalid TLS handle or buffer")
     else {
         let clamped = if (cap > 2147483647) 2147483647 else cap;
-        driveTlsReadLoop(stream, "TLS peek failed", sess -> i32ToInt(c_tls_peek_step(sess, buf, intToI32(clamped))))
+        driveTlsReadLoop(stream, "TLS peek failed", sess -> i32ToInt(c_tls_peek_step_scoped(sess, buf, intToI32(clamped))))
     }
 
 /// Read up to `maxLen` decrypted bytes into `buf[0..maxLen)` (`Ok(0)` on clean TLS `close_notify` EOF),
@@ -1362,7 +1362,7 @@ pub def tlsReadBytes(stream: TlsStream, buf: Bytes, maxLen: Int): Result Int Str
     }
 }
 
-pub def tlsReadExactPtr(stream: TlsStream, buf: Ptr, count: Int): Result Void String =
+pub def tlsReadExactPtr(stream: TlsStream, buf: local Ptr, count: Int): Result Void String =
     if (count <= 0) Ok(())
     else {
         let got = cell 0;
@@ -1387,14 +1387,15 @@ pub def tlsReadExactPtr(stream: TlsStream, buf: Ptr, count: Int): Result Void St
 
 pub def tlsRead(stream: TlsStream, maxBytes: Int): Result String String = {
     let cap = if (maxBytes <= 0) 1 else maxBytes;
-    let buf = allocBytes(cap);
-    let n = tlsReadPtr(stream, buf, cap)?;
-    Ok(sliceToString(buf, n))
+    withBytes(cap, (buf) -> {
+        let n = tlsReadPtr(stream, buf, cap)?;
+        Ok(sliceToString(buf, n))
+    })
 }
 
-pub def tlsWritePtr(stream: TlsStream, buf: Ptr, len: Int): Result Void String =
+pub def tlsWritePtr(stream: TlsStream, buf: local Ptr, len: Int): Result Void String =
     driveTlsWriteLoop(stream, len, (sess, off, chunk) ->
-        i32ToInt(c_tls_write_step(sess, offset(buf, off), intToI32(chunk)))
+        i32ToInt(c_tls_write_step_scoped(sess, offset(buf, off), intToI32(chunk)))
     )
 
 /// Write `len` plaintext bytes from `buf[0..len)` over TLS, bounds-checked against `bytesLen(buf)`.
