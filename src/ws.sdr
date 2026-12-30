@@ -5,6 +5,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufPushPtr, bufToString}
 use std.str.{strStartsWith, strTrim, strSplitChar}
+use sys.ffi.{withBytes, withStack, byteAt, setByte, sliceToString, copyFromStr}
 use sys.net.{TcpStream, tcpConnect}
 use net.stream.{
     ByteStream,
@@ -263,48 +264,49 @@ verified def asciiLower(s: String): String = {
 def (ByteStream s) => readHttpHeaders(stream: s): Result String String = {
     let out = bufNew();
     let chunkCap = 4096;
-    let chunk = ptrAllocBytes(chunkCap);
-    let count = cellNew(0);
-    let state = cellNew(0);
-    let failed = cellNew(false);
-    let err = cellNew("");
-    while (cellGet(state) < 4 && cellGet(count) < 16384 && !cellGet(failed)) {
-        match streamPeekPtr(stream, chunk, chunkCap) {
-            Err(e) -> { cellSet(err, e); cellSet(failed, true) },
-            Ok(n) ->
-                if (n == 0) {
-                    cellSet(err, "connection closed during HTTP upgrade handshake");
-                    cellSet(failed, true)
-                } else {
-                    let take = cellNew(0);
-                    let i = cellNew(0);
-                    while (cellGet(i) < n && cellGet(state) < 4) {
-                        let idx = cellGet(i);
-                        let b = ptrByteAt(chunk, idx);
-                        let st = cellGet(state);
-                        if (st == 0 && b == 13) cellSet(state, 1)
-                        else if (st == 1 && b == 10) cellSet(state, 2)
-                        else if (st == 2 && b == 13) cellSet(state, 3)
-                        else if (st == 3 && b == 10) cellSet(state, 4)
-                        else if (b == 13) cellSet(state, 1)
-                        else cellSet(state, 0);
-                        cellSet(take, idx + 1);
-                        cellSet(i, idx + 1)
-                    };
-                    let consume = cellGet(take);
-                    match streamReadExactPtr(stream, chunk, consume) {
-                        Err(e2) -> { cellSet(err, e2); cellSet(failed, true) },
-                        Ok(_) -> {
-                            bufPushPtr(out, chunk, consume);
-                            cellSet(count, cellGet(count) + consume)
-                        },
-                    }
-                },
-        }
-    };
-    if (cellGet(failed)) Err(cellGet(err))
-    else if (cellGet(state) < 4) Err("HTTP upgrade header exceeded 16 KiB limit")
-    else Ok(bufToString(out))
+    withBytes(chunkCap, (chunk) -> {
+        let count = cell 0;
+        let state = cell 0;
+        let failed = cell false;
+        let err = cell "";
+        while (@state < 4 && @count < 16384 && !@failed) {
+            match streamPeekPtr(stream, chunk, chunkCap) {
+                Err(e) -> { err <- e; failed <- true },
+                Ok(n) ->
+                    if (n == 0) {
+                        err <- "connection closed during HTTP upgrade handshake";
+                        failed <- true
+                    } else {
+                        let take = cell 0;
+                        let i = cell 0;
+                        while (@i < n && @state < 4) {
+                            let idx = @i;
+                            let b = byteAt(chunk, idx);
+                            let st = @state;
+                            if (st == 0 && b == 13) state <- 1
+                            else if (st == 1 && b == 10) state <- 2
+                            else if (st == 2 && b == 13) state <- 3
+                            else if (st == 3 && b == 10) state <- 4
+                            else if (b == 13) state <- 1
+                            else state <- 0;
+                            take <- idx + 1;
+                            i <- idx + 1
+                        };
+                        let consume = @take;
+                        match streamReadExactPtr(stream, chunk, consume) {
+                            Err(e2) -> { err <- e2; failed <- true },
+                            Ok(_) -> {
+                                bufPushPtr(out, chunk, consume);
+                                count <- @count + consume
+                            },
+                        }
+                    },
+            }
+        };
+        if (@failed) Err(@err)
+        else if (@state < 4) Err("HTTP upgrade header exceeded 16 KiB limit")
+        else Ok(bufToString(out))
+    })
 }
 
 verified def matchHeaderLine(line: String, targetLower: String): Option String = {
@@ -545,81 +547,85 @@ pub def (ByteStream s) => wsRecv(conn: WsConn s): Result WsMessage String =
 
 /// Enforce an application-specific frame limit before allocating the payload.
 pub def (ByteStream s) => wsRecvBounded(conn: WsConn s, limit: Int): Result WsMessage String = match conn {
-    WsConn(stream) -> {
-        let hdr = ptrAllocBytes(2);
-        let _ = streamReadExactPtr(stream, hdr, 2)?;
-        let (opcode, masked, len7) = wsDecodeHeader2(ptrByteAt(hdr, 0), ptrByteAt(hdr, 1));
+    WsConn(stream) ->
+        withStack(2, (hdr) -> {
+            let _ = streamReadExactPtr(stream, hdr, 2)?;
+            let (opcode, masked, len7) = wsDecodeHeader2(byteAt(hdr, 0), byteAt(hdr, 1));
 
-        let payloadLen = if (len7 < 126) {
-            len7
-        } else if (len7 == 126) {
-            let ext2 = ptrAllocBytes(2);
-            let _ = streamReadExactPtr(stream, ext2, 2)?;
-            wsDecodeExtendedLen16(ptrByteAt(ext2, 0), ptrByteAt(ext2, 1))
-        } else {
-            let ext8 = ptrAllocBytes(8);
-            let _ = streamReadExactPtr(stream, ext8, 8)?;
-            wsDecodeExtendedLen64(
-                ptrByteAt(ext8, 0), ptrByteAt(ext8, 1), ptrByteAt(ext8, 2), ptrByteAt(ext8, 3),
-                ptrByteAt(ext8, 4), ptrByteAt(ext8, 5), ptrByteAt(ext8, 6), ptrByteAt(ext8, 7)
-            )
-        };
-
-        if (payloadLen < 0 || payloadLen > limit || payloadLen > 16777216) {
-            Err("unsupported WebSocket payload length")
-        } else {
-            let maskKey = ptrAllocBytes(4);
-            if (masked) {
-                let _ = streamReadExactPtr(stream, maskKey, 4)?;
-                ()
-            } else ();
-
-            let payload = ptrAllocBytes(if (payloadLen == 0) 1 else payloadLen);
-            if (payloadLen > 0) {
-                let _ = streamReadExactPtr(stream, payload, payloadLen)?;
-                if (masked) {
-                    let i = cellNew(0);
-                    while (cellGet(i) < payloadLen)
-                        invariant 0 <= cellGet(i) && cellGet(i) <= payloadLen
-                        decreases payloadLen - cellGet(i)
-                    {
-                        let idx = cellGet(i);
-                        let raw = ptrByteAt(payload, idx) & 255;
-                        let mk = ptrByteAt(maskKey, idx & 3) & 255;
-                        ptrSetByte(payload, idx, raw ^ mk);
-                        cellSet(i, idx + 1)
-                    }
-                } else ()
-            } else ();
-
-            if (opcode == 1) {
-                Ok(WsText(ptrSliceToString(payload, payloadLen)))
-            } else if (opcode == 9) {
-                Ok(WsPing(ptrSliceToString(payload, payloadLen)))
-            } else if (opcode == 10) {
-                Ok(WsPong(ptrSliceToString(payload, payloadLen)))
-            } else if (opcode == 8) {
-                if (payloadLen >= 2) {
-                    let code = wsDecodeExtendedLen16(ptrByteAt(payload, 0), ptrByteAt(payload, 1));
-                    let out = bufNew();
-                    let j = cellNew(2);
-                    while (cellGet(j) < payloadLen)
-                        invariant 2 <= cellGet(j) && cellGet(j) <= payloadLen
-                        decreases payloadLen - cellGet(j)
-                    {
-                        let idx = cellGet(j);
-                        bufPushByte(out, ptrByteAt(payload, idx));
-                        cellSet(j, idx + 1)
-                    };
-                    Ok(WsClose(code, bufToString(out)))
-                } else {
-                    Ok(WsClose(1000, ""))
-                }
+            let payloadLen = if (len7 < 126) {
+                len7
+            } else if (len7 == 126) {
+                withStack(2, (ext2) -> {
+                    let _ = streamReadExactPtr(stream, ext2, 2)?;
+                    Ok(wsDecodeExtendedLen16(byteAt(ext2, 0), byteAt(ext2, 1)))
+                })?
             } else {
-                Err("unsupported WebSocket opcode")
+                withStack(8, (ext8) -> {
+                    let _ = streamReadExactPtr(stream, ext8, 8)?;
+                    Ok(wsDecodeExtendedLen64(
+                        byteAt(ext8, 0), byteAt(ext8, 1), byteAt(ext8, 2), byteAt(ext8, 3),
+                        byteAt(ext8, 4), byteAt(ext8, 5), byteAt(ext8, 6), byteAt(ext8, 7)
+                    ))
+                })?
+            };
+
+            if (payloadLen < 0 || payloadLen > limit || payloadLen > 16777216) {
+                Err("unsupported WebSocket payload length")
+            } else {
+                withStack(4, (maskKey) -> {
+                    if (masked) {
+                        let _ = streamReadExactPtr(stream, maskKey, 4)?;
+                        ()
+                    } else ();
+
+                    withBytes(if (payloadLen == 0) 1 else payloadLen, (payload) -> {
+                        if (payloadLen > 0) {
+                            let _ = streamReadExactPtr(stream, payload, payloadLen)?;
+                            if (masked) {
+                                let i = cell 0;
+                                while (@i < payloadLen)
+                                    invariant 0 <= @i && @i <= payloadLen
+                                    decreases payloadLen - @i
+                                {
+                                    let idx = @i;
+                                    let raw = byteAt(payload, idx) & 255;
+                                    let mk = byteAt(maskKey, idx & 3) & 255;
+                                    setByte(payload, idx, raw ^ mk);
+                                    i <- idx + 1
+                                }
+                            } else ()
+                        } else ();
+
+                        if (opcode == 1) {
+                            Ok(WsText(sliceToString(payload, payloadLen)))
+                        } else if (opcode == 9) {
+                            Ok(WsPing(sliceToString(payload, payloadLen)))
+                        } else if (opcode == 10) {
+                            Ok(WsPong(sliceToString(payload, payloadLen)))
+                        } else if (opcode == 8) {
+                            if (payloadLen >= 2) {
+                                let code = wsDecodeExtendedLen16(byteAt(payload, 0), byteAt(payload, 1));
+                                let out = bufNew();
+                                let j = cell 2;
+                                while (@j < payloadLen)
+                                    invariant 2 <= @j && @j <= payloadLen
+                                    decreases payloadLen - @j
+                                {
+                                    let idx = @j;
+                                    bufPushByte(out, byteAt(payload, idx));
+                                    j <- idx + 1
+                                };
+                                Ok(WsClose(code, bufToString(out)))
+                            } else {
+                                Ok(WsClose(1000, ""))
+                            }
+                        } else {
+                            Err("unsupported WebSocket opcode")
+                        }
+                    })
+                })
             }
-        }
-    },
+        }),
 }
 
 def (ByteStream s) => wsSendFrame(conn: WsConn s, opcode: Int, payload: String, masked: Bool): Result Void String =
@@ -638,33 +644,34 @@ def (ByteStream s) => sendKeyedFrame(conn: WsConn s, opcode: Int, payload: Strin
         let hdr = wsEncodeFrameHeader(opcode, n, masked, m0, m1, m2, m3);
         let hdrTotal = arrayLen(hdr);
         let total = hdrTotal + n;
-        let frame = ptrAllocBytes(total);
-        let hi = cellNew(0);
-        while (cellGet(hi) < hdrTotal)
-            invariant 0 <= cellGet(hi) && cellGet(hi) <= hdrTotal
-            decreases hdrTotal - cellGet(hi)
-        {
-            let hidx = cellGet(hi);
-            ptrSetByte(frame, hidx, arrayGet(hdr, hidx));
-            cellSet(hi, hidx + 1)
-        };
-        if (masked) {
-            let maskBase = hdrTotal - 4;
-            let i = cellNew(0);
-            while (cellGet(i) < n)
-                invariant 0 <= cellGet(i) && cellGet(i) <= n
-                decreases n - cellGet(i)
+        withBytes(total, (frame) -> {
+            let hi = cell 0;
+            while (@hi < hdrTotal)
+                invariant 0 <= @hi && @hi <= hdrTotal
+                decreases hdrTotal - @hi
             {
-                let idx = cellGet(i);
-                let b = strByteAt(payload, idx) & 255;
-                let mk = ptrByteAt(frame, maskBase + (idx & 3)) & 255;
-                ptrSetByte(frame, hdrTotal + idx, b ^ mk);
-                cellSet(i, idx + 1)
-            }
-        } else {
-            if (n > 0) ptrCopyFromStr(frame, hdrTotal, payload, n) else ()
-        };
-        streamWritePtr(stream, frame, total)
+                let hidx = @hi;
+                setByte(frame, hidx, arrayGet(hdr, hidx));
+                hi <- hidx + 1
+            };
+            if (masked) {
+                let maskBase = hdrTotal - 4;
+                let i = cell 0;
+                while (@i < n)
+                    invariant 0 <= @i && @i <= n
+                    decreases n - @i
+                {
+                    let idx = @i;
+                    let b = strByteAt(payload, idx) & 255;
+                    let mk = byteAt(frame, maskBase + (idx & 3)) & 255;
+                    setByte(frame, hdrTotal + idx, b ^ mk);
+                    i <- idx + 1
+                }
+            } else {
+                if (n > 0) copyFromStr(frame, hdrTotal, payload, n) else ()
+            };
+            streamWritePtr(stream, frame, total)
+        })
     },
 }
 
@@ -684,12 +691,13 @@ pub def (ByteStream s) => wsSendClose(conn: WsConn s, code: Int, reason: String)
     WsConn(stream) -> {
         let rLen = strLen(reason);
         let pLen = 2 + rLen;
-        let frame = ptrAllocBytes(2 + pLen);
-        ptrSetByte(frame, 0, 136);
-        ptrSetByte(frame, 1, pLen & 127);
-        ptrSetByte(frame, 2, (code >>> 8) & 255);
-        ptrSetByte(frame, 3, code & 255);
-        if (rLen > 0) ptrCopyFromStr(frame, 4, reason, rLen) else ();
-        streamWritePtr(stream, frame, 2 + pLen)
+        withBytes(2 + pLen, (frame) -> {
+            setByte(frame, 0, 136);
+            setByte(frame, 1, pLen & 127);
+            setByte(frame, 2, (code >>> 8) & 255);
+            setByte(frame, 3, code & 255);
+            if (rLen > 0) copyFromStr(frame, 4, reason, rLen) else ();
+            streamWritePtr(stream, frame, 2 + pLen)
+        })
     },
 }

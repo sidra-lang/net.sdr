@@ -9,7 +9,7 @@ use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpCloseListener}
 use sys.time.{monotonicMs}
 use sys.io.eprintLn
 use sys.proc.exit
-use sys.ffi.{allocBytes, sliceToString}
+use sys.ffi.{withBytes, withStack, sliceToString}
 
 use net.ws.{
     WsText, wsAccept, wsConnect, wsSendText, wsSendTextMasked, wsRecv, wsClose,
@@ -1976,13 +1976,13 @@ def testUdpIpv6AndDualStack(): Result Void String = {
 
 def (ByteStream s) => byteStreamRoundTripPeek(st: s, req: String): Result String String = {
     streamWrite(st, req)?;
-    let pbuf = allocBytes(4);
-    let pn = streamPeekPtr(st, pbuf, 4)?;
+    let pn = withStack(4, (pbuf) -> streamPeekPtr(st, pbuf, 4))?;
     assertTrue("ByteStream peek > 0", pn > 0)?;
-    let rbuf = allocBytes(256);
-    let rn = streamReadPtr(st, rbuf, 256)?;
-    assertTrue("ByteStream read >= peek", rn >= pn)?;
-    Ok(sliceToString(rbuf, rn))
+    withBytes(256, (rbuf) -> {
+        let rn = streamReadPtr(st, rbuf, 256)?;
+        assertTrue("ByteStream read >= peek", rn >= pn)?;
+        Ok(sliceToString(rbuf, rn))
+    })
 }
 
 def testQuicStunDemuxAndMultiStream(): Result Void String = {
@@ -2212,9 +2212,10 @@ def testFiberConcurrentTlsHttpWs(): Result Void String = {
                     accepted <- @accepted + 1;
                     let hf = fiberSpawn(() -> {
                         let s = tlsHandshake(pending, 5000)?;
-                        let buf = allocBytes(largeLen);
-                        let _ = tlsReadExactPtr(s, buf, largeLen)?;
-                        let payload = sliceToString(buf, largeLen);
+                        let payload = withBytes(largeLen, (buf) -> {
+                            let _ = tlsReadExactPtr(s, buf, largeLen)?;
+                            Ok(sliceToString(buf, largeLen))
+                        })?;
                         let _ = tlsWrite(s, payload)?;
                         tlsClose(s);
                         Ok(())
@@ -2248,15 +2249,18 @@ def testFiberConcurrentTlsHttpWs(): Result Void String = {
             let cli = tlsConnectInsecure("127.0.0.1", port, 5000)?;
             let want = makePatternString(idx, largeLen);
             let _ = tlsWrite(cli, want)?;
-            let pbuf = allocBytes(8);
-            let pn = tlsPeekPtr(cli, pbuf, 8)?;
-            if (pn <= 0 || sliceToString(pbuf, pn) != strSlice(want, 0, pn)) {
+            let peekOk = withStack(8, (pbuf) -> {
+                let pn = tlsPeekPtr(cli, pbuf, 8)?;
+                Ok(pn > 0 && sliceToString(pbuf, pn) == strSlice(want, 0, pn))
+            })?;
+            if (!peekOk) {
                 tlsClose(cli);
                 Err("fiber TLS peek mismatch on conn " + intToStr(idx))
             } else {
-                let rbuf = allocBytes(largeLen);
-                let _ = tlsReadExactPtr(cli, rbuf, largeLen)?;
-                let got = sliceToString(rbuf, largeLen);
+                let got = withBytes(largeLen, (rbuf) -> {
+                    let _ = tlsReadExactPtr(cli, rbuf, largeLen)?;
+                    Ok(sliceToString(rbuf, largeLen))
+                })?;
                 let eofStr = tlsRead(cli, 16)?;
                 tlsClose(cli);
                 tlsClose(cli); // idempotent close
@@ -2357,9 +2361,10 @@ def testFiberConcurrentTlsHttpWs(): Result Void String = {
         let p2 = tlsAcceptBlocking(srv)?;
         let handleProto = (p: net.tls.TlsPending) -> fiberSpawn(() -> {
             let s = tlsHandshake(p, 5000)?;
-            let peekBuf = allocBytes(32);
-            let pn = tlsPeekPtr(s, peekBuf, 32)?;
-            let prefix = sliceToString(peekBuf, pn);
+            let prefix = withStack(32, (peekBuf) -> {
+                let pn = tlsPeekPtr(s, peekBuf, 32)?;
+                Ok(sliceToString(peekBuf, pn))
+            })?;
             if (strStartsWith(prefix, "GET /ws ")) {
                 let ws = wsAccept(s)?;
                 match wsRecv(ws) {
@@ -2755,35 +2760,35 @@ def testTlsRound2Regressions(): Result Void String = {
     Ok(())
 }
 
-def drainVerifyTlsPattern(s: TlsStream, seed: Int, totalBytes: Int): Result Int String = {
-    let buf = allocBytes(65536);
-    let got = cell 0;
-    let err = cell "";
-    while (@got < totalBytes && strLen(@err) == 0) {
-        let base = @got;
-        let rem = totalBytes - base;
-        let ask = if (rem > 65536) 65536 else rem;
-        match tlsReadPtr(s, buf, ask) {
-            Err(e) -> err <- e,
-            Ok(0) -> err <- "unexpected EOF after " + intToStr(base) + " bytes",
-            Ok(n) -> {
-                // Spot-check start, middle, and end byte of every chunk against expected pattern
-                let b0 = sys.ffi.byteAt(buf, 0);
-                let bm = sys.ffi.byteAt(buf, n / 2);
-                let bl = sys.ffi.byteAt(buf, n - 1);
-                let w0 = 65 + ((base + seed) % 26);
-                let wm = 65 + ((base + n / 2 + seed) % 26);
-                let wl = 65 + ((base + n - 1 + seed) % 26);
-                if (b0 != w0 || bm != wm || bl != wl) {
-                    err <- "pattern mismatch at offset " + intToStr(base)
-                } else {
-                    got <- base + n
-                }
-            },
-        }
-    };
-    if (strLen(@err) > 0) Err(@err) else Ok(@got)
-}
+def drainVerifyTlsPattern(s: TlsStream, seed: Int, totalBytes: Int): Result Int String =
+    withBytes(65536, (buf) -> {
+        let got = cell 0;
+        let err = cell "";
+        while (@got < totalBytes && strLen(@err) == 0) {
+            let base = @got;
+            let rem = totalBytes - base;
+            let ask = if (rem > 65536) 65536 else rem;
+            match tlsReadPtr(s, buf, ask) {
+                Err(e) -> err <- e,
+                Ok(0) -> err <- "unexpected EOF after " + intToStr(base) + " bytes",
+                Ok(n) -> {
+                    // Spot-check start, middle, and end byte of every chunk against expected pattern
+                    let b0 = sys.ffi.byteAt(buf, 0);
+                    let bm = sys.ffi.byteAt(buf, n / 2);
+                    let bl = sys.ffi.byteAt(buf, n - 1);
+                    let w0 = 65 + ((base + seed) % 26);
+                    let wm = 65 + ((base + n / 2 + seed) % 26);
+                    let wl = 65 + ((base + n - 1 + seed) % 26);
+                    if (b0 != w0 || bm != wm || bl != wl) {
+                        err <- "pattern mismatch at offset " + intToStr(base)
+                    } else {
+                        got <- base + n
+                    }
+                },
+            }
+        };
+        if (strLen(@err) > 0) Err(@err) else Ok(@got)
+    })
 
 def openTestTlsClient(port: Int, managed: Bool): Result TlsStream String =
     if (managed) {
