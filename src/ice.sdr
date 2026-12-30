@@ -7,7 +7,8 @@ use std.bytes.{
     bytesPushSlice, bytesPushBytes, bytesFromString, bytesSlice, bytesToString
 }
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
-use std.list.{listLen, listRev}
+use std.list.listRev
+use std.control.len
 use std.conc.{spawn, chanNew, chanSend, chanTryRecv, chanClose}
 use std.str.{intToStr, parseInt, strTrim, strStartsWith, strSplitChar, strIndexOfByte}
 use sys.time.{monotonicMs}
@@ -1177,7 +1178,7 @@ def vecEndpointsToList(eps: Vec (String, Int)): List (String, Int) = {
 /// Return `true` when multiple distinct `(ip, port)` reflexive mappings were observed on the
 /// same local UDP socket (indicating Symmetric NAT or split-routing UDP proxy port divergence).
 pub def stunHasDistinctMappings(mappings: List (String, Int)): Bool =
-    listLen(mappings) >= 2
+    len(mappings) >= 2
 
 def iceGatherSrflxCore(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int, maxMappings: Int, graceMs: Int): List (String, Int) = {
     let n = vecLen(stunServers);
