@@ -152,16 +152,16 @@ def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
                 let gotHex = bytesToHex(pkt.txId);
                 let wOpt = mvarTake(core.stunWaiter);
                 match wOpt {
-                    Some(w) if (w.txIdHex == gotHex && listAny(mvarRead(w.endpoints), ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
+                    Some(w) if (w.txIdHex == gotHex && any(mvarRead(w.endpoints), ((ip, port)) -> ip == dgram.ip && port == dgram.port)) -> {
                         let curResp = mvarTake(w.responded);
-                        let nextResp = if (listAny(curResp, ((ip, port)) -> ip == dgram.ip && port == dgram.port)) curResp
+                        let nextResp = if (any(curResp, ((ip, port)) -> ip == dgram.ip && port == dgram.port)) curResp
                             else Cons((dgram.ip, dgram.port), curResp);
                         mvarPut(w.responded, nextResp);
                         let curRes = mvarTake(w.results);
-                        let nextRes = if (listAny(curRes, ((ip, port)) -> ip == pkt.mappedIp && port == pkt.mappedPort)) curRes
+                        let nextRes = if (any(curRes, ((ip, port)) -> ip == pkt.mappedIp && port == pkt.mappedPort)) curRes
                             else Cons((pkt.mappedIp, pkt.mappedPort), curRes);
                         mvarPut(w.results, nextRes);
-                        let keepWaiter = listLen(nextRes) < w.maxMappings;
+                        let keepWaiter = len(nextRes) < w.maxMappings;
                         mvarPut(core.stunWaiter, if (keepWaiter) Some(w) else None)
                     },
                     other -> mvarPut(core.stunWaiter, other),
@@ -217,7 +217,8 @@ def pumpEndpointLoop(core: EndpointCore): Void = {
     c_quic_ep_close(core.epHandle)
 }
 
-use std.list.{listAny, listLen, listRev}
+use std.list.listRev
+use std.control.{any, len}
 
 def gatherSrflxOnCoreMulti(core: EndpointCore, stunServers: Vec String, timeoutMs: Int, maxMappings: Int, graceMs: Int): List (String, Int) = {
     let n = vecLen(stunServers);
@@ -280,7 +281,7 @@ def gatherSrflxOnCoreMulti(core: EndpointCore, stunServers: Vec String, timeoutM
                                 Some(Some((ip, port))) -> {
                                     pendingRes <- @pendingRes - 1;
                                     let curEps = mvarTake(epsBox);
-                                    let exists = listAny(curEps, ((eip, ep)) -> eip == ip && ep == port);
+                                    let exists = any(curEps, ((eip, ep)) -> eip == ip && ep == port);
                                     mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
                                     if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () }
                                 },
@@ -297,15 +298,15 @@ def gatherSrflxOnCoreMulti(core: EndpointCore, stunServers: Vec String, timeoutM
                         let now = monotonicMs();
                         if (@pendingRes <= 0 && match epsNow { Nil -> true, _ -> false }) {
                             done <- true
-                        } else if (listLen(resNow) >= maxMappings) {
+                        } else if (len(resNow) >= maxMappings) {
                             done <- true
-                        } else if (@firstRespAt > 0 && (graceMs <= 0 || now >= @firstRespAt + graceMs || (@pendingRes <= 0 && listLen(respNow) >= listLen(epsNow)))) {
+                        } else if (@firstRespAt > 0 && (graceMs <= 0 || now >= @firstRespAt + graceMs || (@pendingRes <= 0 && len(respNow) >= len(epsNow)))) {
                             done <- true
                         } else {
                             if (!@retried && now - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
                                 retried <- true;
                                 for (ip, port) in epsNow {
-                                    if (!listAny(respNow, ((rip, rport)) -> rip == ip && rport == port)) {
+                                    if (!any(respNow, ((rip, rport)) -> rip == ip && rport == port)) {
                                         let _ = udpSendTo(core.sock, ip, port, req);
                                         ()
                                     }

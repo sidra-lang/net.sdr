@@ -11,7 +11,8 @@ use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesPushPtr,
 use std.conc.{MVar, mvarNew, mvarRead, mvarTake, mvarPut, spawn, chanNew, chanSend, chanTryRecv, chanClose}
 use std.str.{intToStr, parseInt, strSplitChar, strStartsWith, strTrim}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.list.{listAppend, listRev, listAny, listLen, listFilter}
+use std.list.{listAppend, listRev}
+use std.control.{any, len, filter}
 use std.rand.{fromEntropy, nextInt}
 use sys.env.{hostOs}
 use sys.fs.{readFile}
@@ -446,9 +447,9 @@ pub def translateNat64RecvIp(mappings: List (String, String), srcIp: String): St
 
 def rememberNat64Mapping(mapBox: MVar (List (String, String)), synthV6: String, origV4: String): Void = {
     let cur = mvarTake(mapBox);
-    let exists = listAny(cur, ((v6, v4)) -> v6 == synthV6 && v4 == origV4);
+    let exists = any(cur, ((v6, v4)) -> v6 == synthV6 && v4 == origV4);
     let next = if (exists) cur else {
-        let pruned = listFilter(cur, ((_, v4)) -> v4 != origV4);
+        let pruned = filter(cur, ((_, v4)) -> v4 != origV4);
         Cons((synthV6, origV4), pruned)
     };
     mvarPut(mapBox, next)
@@ -681,7 +682,7 @@ pub def linuxIpv6FlagsTemporary(flags: Int): Bool = (flags & 1) != 0
 /// 2) Active non-deprecated temporary addresses (newest/last-seen first, matching RFC 4941 `use_tempaddr = 1`),
 /// 3) Permanent / non-temporary addresses.
 pub def rankIpv6HostCandidates(entries: List (String, Bool), preferredOutboundIp: String): List String = {
-    let pref = if (strLen(preferredOutboundIp) > 0 && listAny(entries, ((ip, _)) -> ip == preferredOutboundIp)) {
+    let pref = if (strLen(preferredOutboundIp) > 0 && any(entries, ((ip, _)) -> ip == preferredOutboundIp)) {
         [preferredOutboundIp]
     } else Nil;
     let temps = cell Nil;
@@ -736,7 +737,7 @@ pub def parseLinuxIfInet6Flags(content: String): List (String, Int) = {
     for rawLine in strSplitChar(content, '\n') {
         let ln = strTrim(rawLine);
         if (strLen(ln) >= 40) {
-            let toks = listFilter(strSplitChar(ln, ' '), tok -> strLen(tok) > 0);
+            let toks = filter(strSplitChar(ln, ' '), tok -> strLen(tok) > 0);
             match toks {
                 Cons(addrHex, Cons(_, Cons(_, Cons(_, Cons(flagsHex, _))))) ->
                     match (parseProcIfInet6Addr(addrHex), parseHexStr(flagsHex)) {
@@ -793,7 +794,7 @@ def interfaceHosts(family: Int): List String = {
     let found4 = cell Nil;
     let found6: Cell (List (String, Bool)) = cell Nil;
     let i = cell 0;
-    while (@i < n && (if (family == 4) listLen(@found4) < 4 else true)) {
+    while (@i < n && (if (family == 4) len(@found4) < 4 else true)) {
         let base = @i * 20;
         let af = byteAt(buf, base) & 255;
         let fl = byteAt(buf, base + 1) & 255;
@@ -806,7 +807,7 @@ def interfaceHosts(family: Int): List String = {
                 let d = byteAt(buf, base + 7) & 255;
                 if (a < 224 && isUsableHostIpv4(a, b)) {
                     let ip = formatIpv4Quad(a, b, c, d);
-                    if (!listAny(@found4, v -> v == ip)) found4 <- Cons(ip, @found4)
+                    if (!any(@found4, v -> v == ip)) found4 <- Cons(ip, @found4)
                 }
             } else if (isV6Query && af == 6) {
                 let first = byteAt(buf, base + 4) & 255;
@@ -814,7 +815,7 @@ def interfaceHosts(family: Int): List String = {
                     || (family == 7 && (first & 254) == 252);
                 if (matchesFamily) {
                     let ip = formatIpv6(readBytes16FromPtr(buf, base + 4));
-                    if (!listAny(@found6, ((v, _)) -> v == ip)) {
+                    if (!any(@found6, ((v, _)) -> v == ip)) {
                         let (usable, isTemp) = if (isLinux()) {
                             match lookupLinuxIpv6Flags(linuxFlags, ip) {
                                 Some(fl6) -> (linuxIpv6FlagsUsable(fl6), linuxIpv6FlagsTemporary(fl6)),
