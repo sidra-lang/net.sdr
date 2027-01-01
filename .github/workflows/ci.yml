@@ -116,6 +116,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
+          sidra fmt --check
           sidra check
           sidra verify --json
           sidra verify --pkg net=src --src-root src --json tests/spec.sdr
@@ -247,5 +248,6 @@ jobs:
       - name: Typecheck & test suite (Windows)
         run: |
           openssl version
+          sidra fmt --check
           sidra check
           sidra test
