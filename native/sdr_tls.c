@@ -140,6 +140,55 @@ static void sdr_tls_load_windows_roots(SSL_CTX *ctx)
     CertCloseStore(hStore, 0);
     ERR_clear_error();
 }
+
+static int sdr_tls_reject_password(char *buf, int size, int rwflag, void *arg);
+
+static int sdr_tls_load_pem_dir_into_store(SSL_CTX *ctx, const char *dir_path)
+{
+    if (!ctx || !dir_path || !*dir_path) return -1;
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return -1;
+
+    char pattern[1024];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", dir_path);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return -1;
+
+    WIN32_FIND_DATAA fd;
+    HANDLE hFind = FindFirstFileA(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return -1;
+
+    int loaded = 0;
+    char full[1024];
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        int n = snprintf(full, sizeof(full), "%s\\%s", dir_path, fd.cFileName);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        FILE *fp = fopen(full, "rb");
+        if (!fp) continue;
+        for (;;) {
+            X509 *cert = PEM_read_X509(fp, NULL, sdr_tls_reject_password, NULL);
+            if (!cert) break;
+            if (X509_STORE_add_cert(store, cert) == 1) {
+                loaded++;
+            } else {
+                unsigned long err = ERR_peek_last_error();
+                if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                    loaded++;
+                }
+                ERR_clear_error();
+            }
+            X509_free(cert);
+        }
+        ERR_clear_error();
+        fclose(fp);
+    } while (FindNextFileA(hFind, &fd));
+    FindClose(hFind);
+
+    (void)SSL_CTX_load_verify_locations(ctx, NULL, dir_path);
+    ERR_clear_error();
+    return loaded;
+}
 #else
 static pthread_mutex_t g_tls_reactor_mu = PTHREAD_MUTEX_INITIALIZER;
 static int sdr_tls_ensure_wsa(void)      { return 1; }
@@ -915,19 +964,11 @@ int64_t sdr_tls_client_session_new_ca_dir(const char *host, int32_t verify, cons
     sdr_tls_configure_pq_groups(ctx);
     if (verify != 0) {
         if (ca_dir && ca_dir[0] != '\0') {
-#if defined(_WIN32)
-            if (SSL_CTX_load_verify_locations(ctx, NULL, ca_dir) != 1) {
-                sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_load_verify_locations failed");
-                SSL_CTX_free(ctx);
-                return 0;
-            }
-#else
             if (sdr_tls_load_pem_dir_into_store(ctx, ca_dir) <= 0) {
                 sdr_tls_copy_str(err_buf, err_cap, "failed to load CA certificates from directory");
                 SSL_CTX_free(ctx);
                 return 0;
             }
-#endif
         } else {
             if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
                 sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths failed");
