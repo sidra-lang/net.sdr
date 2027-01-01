@@ -103,12 +103,13 @@ def hexNib(n: Int): Int = {
 def bytesToHex(b: Bytes): String = {
   let n = bytesLen(b);
   let out = bytesNew();
-  let i = cell 0;
-  while (@i < n) {
-    let v = bytesGet(b, @i) & 255;
-    bytesPushByte(out, hexNib(v >> 4));
-    bytesPushByte(out, hexNib(v));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < n) {
+      let v = bytesGet(b, i) & 255;
+      bytesPushByte(out, hexNib(v >> 4));
+      bytesPushByte(out, hexNib(v));
+      continue(i + 1)
+    } else ()
   };
   bytesToString(out)
 }
@@ -117,25 +118,25 @@ def drainOutgoingDatagrams(core: EndpointCore): Int =
   withBytes(2048, (buf) ->
     withStack(64, (ipBuf) ->
       withStack(4, (portBuf) -> {
-        let sentCount = cell 0;
-        let more = cell true;
-        while (@more && atomicLoad(core.closed) == 0) {
-          writeI32Le(portBuf, 0, 0);
-          let n = i32ToInt(c_quic_ep_drain_dgram(core.epHandle, buf, intToI32(2048), ipBuf, intToI32(64), portBuf));
-          if (n <= 0) {
-            more <- false
-          } else {
-            let dstIp = toString(ipBuf);
-            let dstPort = readI32Le(portBuf, 0);
-            if (strLen(dstIp) > 0 && dstPort > 0) {
-              let dgram = bytesNew();
-              bytesPushPtr(dgram, buf, n);
-              let _ = udpSendTo(core.sock, dstIp, dstPort, dgram);
-              sentCount <- @sentCount + 1
+        for (sentCount = 0) {
+          if (atomicLoad(core.closed) != 0) sentCount
+          else {
+            writeI32Le(portBuf, 0, 0);
+            let n = i32ToInt(c_quic_ep_drain_dgram(core.epHandle, buf, intToI32(2048), ipBuf, intToI32(64), portBuf));
+            if (n <= 0) {
+              sentCount
+            } else {
+              let dstIp = toString(ipBuf);
+              let dstPort = readI32Le(portBuf, 0);
+              if (strLen(dstIp) > 0 && dstPort > 0) {
+                let dgram = bytesNew();
+                bytesPushPtr(dgram, buf, n);
+                let _ = udpSendTo(core.sock, dstIp, dstPort, dgram);
+                continue(sentCount + 1)
+              } else continue(sentCount)
             }
           }
-        };
-        @sentCount
+        }
       })
     )
   )
@@ -172,47 +173,50 @@ def handleIncomingStun(core: EndpointCore, dgram: UdpDatagram): Void =
   }
 
 def pumpEndpointLoop(core: EndpointCore): Void = {
-  while (atomicLoad(core.closed) == 0) {
-    let _ = drainOutgoingDatagrams(core);
-    let waitMs = i32ToInt(c_quic_ep_tick(core.epHandle));
-    let pollMs = if (waitMs <= 0) 2 else if (waitMs > 10) 10 else waitMs;
-    let _ = drainOutgoingDatagrams(core);
+  for () {
+    if (atomicLoad(core.closed) != 0) ()
+    else {
+      let _ = drainOutgoingDatagrams(core);
+      let waitMs = i32ToInt(c_quic_ep_tick(core.epHandle));
+      let pollMs = if (waitMs <= 0) 2 else if (waitMs > 10) 10 else waitMs;
+      let _ = drainOutgoingDatagrams(core);
 
-    match udpRecvTimeout(core.sock, 2048, pollMs) {
-      Err(_) -> {
-        if (atomicLoad(core.closed) == 0) sleepMs(2)
-      },
-      Ok(None) -> (),
-      Ok(Some(firstDgram)) -> {
-        let curOpt = cell Some(firstDgram);
-        let batch = cell 0;
-        while (@batch < 64 && match @curOpt { Some(_) -> true, None -> false }) {
-          match @curOpt {
-            None -> (),
-            Some(dg) -> {
-              batch <- @batch + 1;
-              if (bytesLen(dg.payload) > 0) {
-                let b0 = bytesGet(dg.payload, 0) & 255;
-                if (b0 <= 3) {
-                  handleIncomingStun(core, dg)
-                } else {
-                  let _ = bytesWithPtr(dg.payload, (p, len) ->
-                    c_quic_ep_feed_dgram(core.epHandle, p, intToI32(len), dg.ip, intToI32(dg.port))
-                  );
-                  let _ = drainOutgoingDatagrams(core);
-                  ()
-                }
-              };
-              curOpt <- match udpRecvTimeout(core.sock, 2048, 0) {
-                Ok(nextDg) -> nextDg,
-                Err(_) -> None,
-              }
-            },
-          }
-        };
-        let _ = drainOutgoingDatagrams(core);
-        ()
-      },
+      match udpRecvTimeout(core.sock, 2048, pollMs) {
+        Err(_) -> {
+          if (atomicLoad(core.closed) == 0) sleepMs(2)
+        },
+        Ok(None) -> (),
+        Ok(Some(firstDgram)) -> {
+          for (curOpt = Some(firstDgram), batch = 0) {
+            if (batch >= 64) ()
+            else match curOpt {
+              None -> (),
+              Some(dg) -> {
+                if (bytesLen(dg.payload) > 0) {
+                  let b0 = bytesGet(dg.payload, 0) & 255;
+                  if (b0 <= 3) {
+                    handleIncomingStun(core, dg)
+                  } else {
+                    let _ = bytesWithPtr(dg.payload, (p, len) ->
+                      c_quic_ep_feed_dgram(core.epHandle, p, intToI32(len), dg.ip, intToI32(dg.port))
+                    );
+                    let _ = drainOutgoingDatagrams(core);
+                    ()
+                  }
+                };
+                let nextOpt = match udpRecvTimeout(core.sock, 2048, 0) {
+                  Ok(nextDg) -> nextDg,
+                  Err(_) -> None,
+                };
+                continue(nextOpt, batch + 1)
+              },
+            }
+          };
+          let _ = drainOutgoingDatagrams(core);
+          ()
+        },
+      };
+      continue()
     }
   };
   udpClose(core.sock);
@@ -251,70 +255,69 @@ def gatherSrflxOnCoreMulti(core: EndpointCore, stunServers: Vec String, timeoutM
             maxMappings: maxMappings,
           }));
           let resolvedCh = chanNew(if (n < 4) 4 else n);
-          let pendingRes = cell 0;
-          let index = cell 0;
-          while (@index < n) {
-            let spec = vecGetOr(stunServers, @index, "");
-            index <- @index + 1;
-            match parseStunHostPort(spec) {
-              Some((host, port)) -> {
-                pendingRes <- @pendingRes + 1;
-                let dnsBudget = if (budget > 700) 700 else budget;
-                let _ = spawn(() -> {
-                  let res = match resolveStunHost(host, dnsBudget) {
-                    Ok(ip) -> Some((ip, port)),
-                    Err(_) -> None,
-                  };
-                  let _ = chanSend(resolvedCh, res);
-                  ()
-                });
-                ()
-              },
-              None -> (),
-            }
-          };
-          let firstRespAt = cell 0;
-          let retried = cell false;
-          let done = cell false;
-          while (!@done && monotonicMs() < deadline) {
-            let drained = cell true;
-            while (@drained) {
-              match chanTryRecv(resolvedCh) {
-                Some(Some((ip, port))) -> {
-                  pendingRes <- @pendingRes - 1;
-                  let curEps = mvarTake(epsBox);
-                  let exists = any(curEps, ((eip, ep)) -> eip == ip && ep == port);
-                  mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
-                  if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () }
-                },
-                Some(None) -> pendingRes <- @pendingRes - 1,
-                None -> drained <- false,
-              }
-            };
-            let epsNow = mvarRead(epsBox);
-            let resNow = mvarRead(resBox);
-            let respNow = mvarRead(respBox);
-            if (@firstRespAt == 0 && match resNow { Cons(_, _) -> true, Nil -> false }) {
-              firstRespAt <- monotonicMs()
-            };
-            let now = monotonicMs();
-            if (@pendingRes <= 0 && match epsNow { Nil -> true, _ -> false }) {
-              done <- true
-            } else if (len(resNow) >= maxMappings) {
-              done <- true
-            } else if (@firstRespAt > 0 && (graceMs <= 0 || now >= @firstRespAt + graceMs || (@pendingRes <= 0 && len(respNow) >= len(epsNow)))) {
-              done <- true
-            } else {
-              if (!@retried && now - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
-                retried <- true;
-                for (ip, port) in epsNow {
-                  if (!any(respNow, ((rip, rport)) -> rip == ip && rport == port)) {
-                    let _ = udpSendTo(core.sock, ip, port, req);
+          let initPending = for (index = 0, pending = 0) {
+            if (index < n) {
+              let spec = vecGetOr(stunServers, index, "");
+              match parseStunHostPort(spec) {
+                Some((host, port)) -> {
+                  let dnsBudget = if (budget > 700) 700 else budget;
+                  let _ = spawn(() -> {
+                    let res = match resolveStunHost(host, dnsBudget) {
+                      Ok(ip) -> Some((ip, port)),
+                      Err(_) -> None,
+                    };
+                    let _ = chanSend(resolvedCh, res);
                     ()
-                  }
+                  });
+                  continue(index + 1, pending + 1)
+                },
+                None -> continue(index + 1, pending),
+              }
+            } else pending
+          };
+          for (pendingRes = initPending, firstRespAt = 0, retried = false) {
+            if (monotonicMs() >= deadline) ()
+            else {
+              let nextPending = for (pend = pendingRes) {
+                match chanTryRecv(resolvedCh) {
+                  Some(Some((ip, port))) -> {
+                    let curEps = mvarTake(epsBox);
+                    let exists = any(curEps, ((eip, ep)) -> eip == ip && ep == port);
+                    mvarPut(epsBox, if (exists) curEps else Cons((ip, port), curEps));
+                    if (!exists) { let _ = udpSendTo(core.sock, ip, port, req); () };
+                    continue(pend - 1)
+                  },
+                  Some(None) -> continue(pend - 1),
+                  None -> pend,
                 }
               };
-              sleepMs(10)
+              let epsNow = mvarRead(epsBox);
+              let resNow = mvarRead(resBox);
+              let respNow = mvarRead(respBox);
+              let nextFirstRespAt =
+                if (firstRespAt == 0 && match resNow { Cons(_, _) -> true, Nil -> false }) monotonicMs()
+                else firstRespAt;
+              let now = monotonicMs();
+              if (nextPending <= 0 && match epsNow { Nil -> true, _ -> false }) {
+                ()
+              } else if (len(resNow) >= maxMappings) {
+                ()
+              } else if (nextFirstRespAt > 0 && (graceMs <= 0 || now >= nextFirstRespAt + graceMs || (nextPending <= 0 && len(respNow) >= len(epsNow)))) {
+                ()
+              } else {
+                let nextRetried =
+                  if (!retried && now - started >= 350 && match epsNow { Cons(_, _) -> true, Nil -> false }) {
+                    for (ip, port) in epsNow {
+                      if (!any(respNow, ((rip, rport)) -> rip == ip && rport == port)) {
+                        let _ = udpSendTo(core.sock, ip, port, req);
+                        ()
+                      }
+                    };
+                    true
+                  } else retried;
+                sleepMs(10);
+                continue(nextPending, nextFirstRespAt, nextRetried)
+              }
             }
           };
           chanClose(resolvedCh);
@@ -395,50 +398,44 @@ pub def quicServerPunch(srv: QuicServer, remoteIp: String, remotePort: Int, burs
   let count = if (burstCount <= 0) 1 else if (burstCount > 8) 8 else burstCount;
   let txId = stunRandomTxId()?;
   let pkt = stunBuildDiscoveryRequest(txId);
-  let i = cell 0;
-  let firstErr = cell "";
-  while (@i < count) {
-    match udpSendTo(srv.core.sock, remoteIp, remotePort, pkt) {
-      Ok(_) -> (),
-      Err(e) -> if (strLen(@firstErr) == 0) firstErr <- e,
-    };
-    i <- @i + 1
+  let firstErr = for (i = 0, err = "") {
+    if (i < count) {
+      let nextErr = match udpSendTo(srv.core.sock, remoteIp, remotePort, pkt) {
+        Ok(_) -> err,
+        Err(e) -> if (strLen(err) == 0) e else err,
+      };
+      continue(i + 1, nextErr)
+    } else err
   };
-  if (strLen(@firstErr) > 0) Err(@firstErr) else Ok(())
+  if (strLen(firstErr) > 0) Err(firstErr) else Ok(())
 }
 
 /// Accept the next incoming QUIC connection (waits up to `timeoutMs`; returns `Ok(None)` on timeout).
 pub def quicServerAcceptConn(srv: QuicServer, timeoutMs: Int): Result (Option QuicConn) String = {
   let deadline = monotonicMs() + (if (timeoutMs < 0) 0 else timeoutMs);
-  let done = cell false;
-  let res: Cell (Result (Option QuicConn) String) = cell Ok(None);
-  while (!@done) {
+  for () {
     if (atomicLoad(srv.core.closed) != 0) {
-      res <- Err("QUIC server closed");
-      done <- true
+      Err("QUIC server closed")
     } else {
       let ch = c_quic_server_accept_conn(srv.core.epHandle);
       if (ch > 0) {
         let _ = drainOutgoingDatagrams(srv.core);
-        res <- Ok(Some(QuicConn {
+        Ok(Some(QuicConn {
           connHandle: ch,
           core: srv.core,
           ownsEndpoint: false,
           closed: atomicNew(0),
-        }));
-        done <- true
+        }))
       } else if (ch < 0) {
-        res <- Err(lastQuicErr("QUIC accept connection failed"));
-        done <- true
+        Err(lastQuicErr("QUIC accept connection failed"))
       } else if (monotonicMs() >= deadline) {
-        res <- Ok(None);
-        done <- true
+        Ok(None)
       } else {
-        sleepMs(3)
+        sleepMs(3);
+        continue()
       }
     }
-  };
-  @res
+  }
 }
 
 /// Shut down the QUIC server and close its underlying UDP socket.
@@ -473,40 +470,40 @@ pub def quicConnectOnSocket(
     let _ = spawn(() -> pumpEndpointLoop(core));
 
     let deadline = monotonicMs() + (if (timeoutMs < 200) 200 else timeoutMs);
-    let state = cell 0; // 0=pending, 1=connected, -1=failed
-    let errMsg = cell "";
-    while (@state == 0) {
+    let handshakeRes: Result Void String = for () {
       let step = i32ToInt(c_quic_client_step_connect(epH));
       let _ = drainOutgoingDatagrams(core);
       if (step > 0) {
-        state <- 1
+        Ok(())
       } else if (step < 0) {
-        errMsg <- lastQuicErr("QUIC handshake failed");
-        state <- -1
+        Err(lastQuicErr("QUIC handshake failed"))
       } else if (monotonicMs() >= deadline) {
-        errMsg <- "QUIC handshake timed out";
-        state <- -1
+        Err("QUIC handshake timed out")
       } else {
-        sleepMs(4)
+        sleepMs(4);
+        continue()
       }
     };
 
-    if (@state < 0) {
-      atomicStore(core.closed, 1);
-      Err(@errMsg)
-    } else {
-      let ch = c_quic_client_conn_handle(epH);
-      if (ch <= 0) {
+    match handshakeRes {
+      Err(errMsg) -> {
         atomicStore(core.closed, 1);
-        Err(lastQuicErr("failed to allocate QUIC client connection handle"))
-      } else {
-        Ok(QuicConn {
-          connHandle: ch,
-          core: core,
-          ownsEndpoint: true,
-          closed: atomicNew(0),
-        })
-      }
+        Err(errMsg)
+      },
+      Ok(()) -> {
+        let ch = c_quic_client_conn_handle(epH);
+        if (ch <= 0) {
+          atomicStore(core.closed, 1);
+          Err(lastQuicErr("failed to allocate QUIC client connection handle"))
+        } else {
+          Ok(QuicConn {
+            connHandle: ch,
+            core: core,
+            ownsEndpoint: true,
+            closed: atomicNew(0),
+          })
+        }
+      },
     }
   }
 }
@@ -551,36 +548,29 @@ pub def quicConnOpenStream(conn: QuicConn): Result QuicStream String =
 /// Accept the next peer-initiated bidirectional QUIC stream (waits up to `timeoutMs`).
 pub def quicConnAcceptStream(conn: QuicConn, timeoutMs: Int): Result (Option QuicStream) String = {
   let deadline = monotonicMs() + (if (timeoutMs < 0) 0 else timeoutMs);
-  let done = cell false;
-  let res: Cell (Result (Option QuicStream) String) = cell Ok(None);
-  while (!@done) {
+  for () {
     if (atomicLoad(conn.closed) != 0 || atomicLoad(conn.core.closed) != 0) {
-      res <- Err("QUIC connection closed");
-      done <- true
+      Err("QUIC connection closed")
     } else {
       let sh = c_quic_conn_accept_stream(conn.connHandle);
       if (sh > 0) {
-        res <- Ok(Some(QuicStream {
+        Ok(Some(QuicStream {
           streamHandle: sh,
           core: conn.core,
           closed: atomicNew(0),
-        }));
-        done <- true
+        }))
       } else if (sh < 0) {
-        res <- Err(lastQuicErr("failed to accept QUIC stream"));
-        done <- true
+        Err(lastQuicErr("failed to accept QUIC stream"))
       } else if (i32ToInt(c_quic_conn_is_closed(conn.connHandle)) != 0) {
-        res <- Err("QUIC peer closed connection");
-        done <- true
+        Err("QUIC peer closed connection")
       } else if (monotonicMs() >= deadline) {
-        res <- Ok(None);
-        done <- true
+        Ok(None)
       } else {
-        sleepMs(3)
+        sleepMs(3);
+        continue()
       }
     }
-  };
-  @res
+  }
 }
 
 /// Return this established connection's 32 raw RFC 9266 tls-exporter bytes.
@@ -627,27 +617,22 @@ def quicStreamReadLoop(s: QuicStream, buf: local Ptr, cap: Int, isPeek: Bool): R
   if (cap <= 0) {
     Ok(0)
   } else {
-    let done = cell false;
-    let out: Cell (Result Int String) = cell Ok(0);
     let peekFlag = if (isPeek) intToI32(1) else intToI32(0);
-    while (!@done) {
+    for () {
       if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
-        out <- Err("QUIC stream closed");
-        done <- true
+        Err("QUIC stream closed")
       } else {
         let n = i32ToInt(c_quic_stream_read_ex(s.streamHandle, buf, intToI32(cap), peekFlag));
         if (n >= 0) {
-          out <- Ok(n);
-          done <- true
+          Ok(n)
         } else if (n == -2) {
-          sleepMs(2)
+          sleepMs(2);
+          continue()
         } else {
-          out <- Err(lastQuicErr("QUIC stream read failed"));
-          done <- true
+          Err(lastQuicErr("QUIC stream read failed"))
         }
       }
-    };
-    @out
+    }
   }
 
 /// Read up to `cap` bytes from a QUIC stream (`Ok(0)` on clean FIN EOF).
@@ -670,25 +655,21 @@ pub def quicStreamReadExactPtr(s: QuicStream, buf: local Ptr, count: Int): Resul
       Ok(())
     } else {
       withBytes(count - first, (tmp) -> {
-        let got = cell first;
-        let failed = cell false;
-        let err = cell "";
-        while (@got < count && !@failed) {
-          let base = @got;
-          let rem = count - base;
-          match quicStreamReadPtr(s, tmp, rem) {
-            Err(e) -> { err <- e; failed <- true },
-            Ok(n) ->
-              if (n == 0) {
-                err <- "unexpected EOF on QUIC stream";
-                failed <- true
-              } else {
-                copyBytes(buf, base, tmp, 0, n);
-                got <- base + n
-              },
-          }
-        };
-        if (@failed) Err(@err) else Ok(())
+        for (got = first) {
+          if (got < count) {
+            let rem = count - got;
+            match quicStreamReadPtr(s, tmp, rem) {
+              Err(e) -> Err(e),
+              Ok(n) ->
+                if (n == 0) {
+                  Err("unexpected EOF on QUIC stream")
+                } else {
+                  copyBytes(buf, got, tmp, 0, n);
+                  continue(got + n)
+                },
+            }
+          } else Ok(())
+        }
       })
     }
   }
@@ -707,29 +688,26 @@ pub def quicStreamWritePtr(s: QuicStream, buf: local Ptr, len: Int): Result Void
   if (len <= 0) {
     Ok(())
   } else {
-    let off = cell 0;
-    let failed = cell false;
-    let err = cell "";
-    while (@off < len && !@failed) {
-      if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
-        err <- "QUIC stream closed";
-        failed <- true
-      } else {
-        let rem = len - @off;
-        let n = i32ToInt(c_quic_stream_write(s.streamHandle, offset(buf, @off), intToI32(rem)));
-        if (n > 0) {
-          let _ = drainOutgoingDatagrams(s.core);
-          off <- @off + n
-        } else if (n == -2) {
-          let _ = drainOutgoingDatagrams(s.core);
-          sleepMs(2)
+    for (off = 0) {
+      if (off < len) {
+        if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
+          Err("QUIC stream closed")
         } else {
-          err <- lastQuicErr("QUIC stream write failed");
-          failed <- true
+          let rem = len - off;
+          let n = i32ToInt(c_quic_stream_write(s.streamHandle, offset(buf, off), intToI32(rem)));
+          if (n > 0) {
+            let _ = drainOutgoingDatagrams(s.core);
+            continue(off + n)
+          } else if (n == -2) {
+            let _ = drainOutgoingDatagrams(s.core);
+            sleepMs(2);
+            continue(off)
+          } else {
+            Err(lastQuicErr("QUIC stream write failed"))
+          }
         }
-      }
-    };
-    if (@failed) Err(@err) else Ok(())
+      } else Ok(())
+    }
   }
 
 /// Write a `String` payload onto a QUIC stream.
@@ -738,30 +716,27 @@ pub def quicStreamWrite(s: QuicStream, payload: String): Result Void String = {
   if (len <= 0) {
     Ok(())
   } else {
-    let off = cell 0;
-    let failed = cell false;
-    let err = cell "";
-    while (@off < len && !@failed) {
-      if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
-        err <- "QUIC stream closed";
-        failed <- true
-      } else {
-        let part = if (@off == 0) payload else strSlice(payload, @off, len);
-        let rem = strLen(part);
-        let n = i32ToInt(c_quic_stream_write_str(s.streamHandle, part, intToI32(rem)));
-        if (n > 0) {
-          let _ = drainOutgoingDatagrams(s.core);
-          off <- @off + n
-        } else if (n == -2) {
-          let _ = drainOutgoingDatagrams(s.core);
-          sleepMs(2)
+    for (off = 0) {
+      if (off < len) {
+        if (atomicLoad(s.closed) != 0 || atomicLoad(s.core.closed) != 0) {
+          Err("QUIC stream closed")
         } else {
-          err <- lastQuicErr("QUIC stream write failed");
-          failed <- true
+          let part = if (off == 0) payload else strSlice(payload, off, len);
+          let rem = strLen(part);
+          let n = i32ToInt(c_quic_stream_write_str(s.streamHandle, part, intToI32(rem)));
+          if (n > 0) {
+            let _ = drainOutgoingDatagrams(s.core);
+            continue(off + n)
+          } else if (n == -2) {
+            let _ = drainOutgoingDatagrams(s.core);
+            sleepMs(2);
+            continue(off)
+          } else {
+            Err(lastQuicErr("QUIC stream write failed"))
+          }
         }
-      }
-    };
-    if (@failed) Err(@err) else Ok(())
+      } else Ok(())
+    }
   }
 }
 

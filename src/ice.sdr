@@ -51,33 +51,29 @@ def bytesEqConstTime(a: Bytes, b: Bytes): Bool = {
   if (la != lb) {
     false
   } else {
-    let diff = cell 0;
-    let i = cell 0;
-    while (@i < la) {
-      diff <- @diff | (bytesGet(a, @i) ^ bytesGet(b, @i));
-      i <- @i + 1
+    let diff = for (i = 0, acc = 0) {
+      if (i < la) continue(i + 1, acc | (bytesGet(a, i) ^ bytesGet(b, i)))
+      else acc
     };
-    @diff == 0
+    diff == 0
   }
 }
 
 /// Standard IEEE 802.3 CRC32 (`0xEDB88320`) used by STUN FINGERPRINT.
 pub def crc32Ieee(b: Bytes, len: Int): Int = {
   let n = if (len < bytesLen(b)) len else bytesLen(b);
-  let crc = cell 0xFFFFFFFF;
-  let i = cell 0;
-  while (@i < n) {
-    let cur = cell u32(@crc ^ (bytesGet(b, @i) & 255));
-    let bit = cell 0;
-    while (@bit < 8) {
-      if ((@cur & 1) != 0) cur <- u32((@cur >> 1) ^ 0xEDB88320)
-      else cur <- u32(@cur >> 1);
-      bit <- @bit + 1
-    };
-    crc <- @cur;
-    i <- @i + 1
+  let crc = for (i = 0, c = 0xFFFFFFFF) {
+    if (i < n) {
+      let nextC = for (bit = 0, cur = u32(c ^ (bytesGet(b, i) & 255))) {
+        if (bit < 8) {
+          let step = if ((cur & 1) != 0) u32((cur >> 1) ^ 0xEDB88320) else u32(cur >> 1);
+          continue(bit + 1, step)
+        } else cur
+      };
+      continue(i + 1, nextC)
+    } else c
   };
-  u32(@crc ^ 0xFFFFFFFF)
+  u32(crc ^ 0xFFFFFFFF)
 }
 
 /// Pure-Sidra SHA-1 (RFC 3174) returning a 20-byte `Bytes` digest.
@@ -86,81 +82,75 @@ pub def sha1Bytes(msg: Bytes): Bytes = {
   let padded = bytesNew();
   bytesPushBytes(padded, msg);
   bytesPushByte(padded, 0x80);
-  while ((bytesLen(padded) % 64) != 56) {
-    bytesPushByte(padded, 0)
+  for () {
+    if ((bytesLen(padded) % 64) != 56) {
+      bytesPushByte(padded, 0);
+      continue()
+    } else ()
   };
   let bitLen = origLen * 8;
   pushU32Be(padded, u32(bitLen >> 32));
   pushU32Be(padded, u32(bitLen));
 
-  let h0 = cell 0x67452301;
-  let h1 = cell 0xEFCDAB89;
-  let h2 = cell 0x98BADCFE;
-  let h3 = cell 0x10325476;
-  let h4 = cell 0xC3D2E1F0;
-
   let w: Vec Int = vecNew();
-  let wi = cell 0;
-  while (@wi < 80) {
-    vecPush(w, 0);
-    wi <- @wi + 1
+  for (wi = 0) {
+    if (wi < 80) {
+      vecPush(w, 0);
+      continue(wi + 1)
+    } else ()
   };
   let total = bytesLen(padded);
-  let off = cell 0;
-  while (@off < total) {
-    let t = cell 0;
-    while (@t < 16) {
-      vecSet(w, @t, readU32Be(padded, @off + @t * 4));
-      t <- @t + 1
-    };
-    while (@t < 80) {
-      let x = vecGetOr(w, @t - 3, 0)
-        ^ vecGetOr(w, @t - 8, 0)
-        ^ vecGetOr(w, @t - 14, 0)
-        ^ vecGetOr(w, @t - 16, 0);
-      vecSet(w, @t, rotl32(x, 1));
-      t <- @t + 1
-    };
-
-    let a = cell @h0;
-    let b = cell @h1;
-    let c = cell @h2;
-    let d = cell @h3;
-    let e = cell @h4;
-
-    let j = cell 0;
-    while (@j < 80) {
-      let (f, k) = if (@j < 20) {
-        (u32((@b & @c) | (u32(@b ^ 0xFFFFFFFF) & @d)), 0x5A827999)
-      } else if (@j < 40) {
-        (u32(@b ^ @c ^ @d), 0x6ED9EBA1)
-      } else if (@j < 60) {
-        (u32((@b & @c) | (@b & @d) | (@c & @d)), 0x8F1BBCDC)
-      } else {
-        (u32(@b ^ @c ^ @d), 0xCA62C1D6)
+  let (h0, h1, h2, h3, h4) = for (
+    off = 0,
+    h0 = 0x67452301,
+    h1 = 0xEFCDAB89,
+    h2 = 0x98BADCFE,
+    h3 = 0x10325476,
+    h4 = 0xC3D2E1F0
+  ) {
+    if (off < total) {
+      for (t = 0) {
+        if (t < 16) {
+          vecSet(w, t, readU32Be(padded, off + t * 4));
+          continue(t + 1)
+        } else ()
       };
-      let temp = u32(rotl32(@a, 5) + f + @e + k + vecGetOr(w, @j, 0));
-      e <- @d;
-      d <- @c;
-      c <- rotl32(@b, 30);
-      b <- @a;
-      a <- temp;
-      j <- @j + 1
-    };
-    h0 <- u32(@h0 + @a);
-    h1 <- u32(@h1 + @b);
-    h2 <- u32(@h2 + @c);
-    h3 <- u32(@h3 + @d);
-    h4 <- u32(@h4 + @e);
-    off <- @off + 64
+      for (t = 16) {
+        if (t < 80) {
+          let x = vecGetOr(w, t - 3, 0)
+            ^ vecGetOr(w, t - 8, 0)
+            ^ vecGetOr(w, t - 14, 0)
+            ^ vecGetOr(w, t - 16, 0);
+          vecSet(w, t, rotl32(x, 1));
+          continue(t + 1)
+        } else ()
+      };
+
+      let (a, b, c, d, e) = for (j = 0, a = h0, b = h1, c = h2, d = h3, e = h4) {
+        if (j < 80) {
+          let (f, k) = if (j < 20) {
+            (u32((b & c) | (u32(b ^ 0xFFFFFFFF) & d)), 0x5A827999)
+          } else if (j < 40) {
+            (u32(b ^ c ^ d), 0x6ED9EBA1)
+          } else if (j < 60) {
+            (u32((b & c) | (b & d) | (c & d)), 0x8F1BBCDC)
+          } else {
+            (u32(b ^ c ^ d), 0xCA62C1D6)
+          };
+          let temp = u32(rotl32(a, 5) + f + e + k + vecGetOr(w, j, 0));
+          continue(j + 1, temp, a, rotl32(b, 30), c, d)
+        } else (a, b, c, d, e)
+      };
+      continue(off + 64, u32(h0 + a), u32(h1 + b), u32(h2 + c), u32(h3 + d), u32(h4 + e))
+    } else (h0, h1, h2, h3, h4)
   };
 
   let out = bytesNew();
-  pushU32Be(out, @h0);
-  pushU32Be(out, @h1);
-  pushU32Be(out, @h2);
-  pushU32Be(out, @h3);
-  pushU32Be(out, @h4);
+  pushU32Be(out, h0);
+  pushU32Be(out, h1);
+  pushU32Be(out, h2);
+  pushU32Be(out, h3);
+  pushU32Be(out, h4);
   out
 }
 
@@ -170,12 +160,13 @@ pub def hmacSha1(keyStr: String, msg: Bytes): Bytes = {
   let keyBlock = if (bytesLen(rawKey) > 64) sha1Bytes(rawKey) else rawKey;
   let ipad = bytesNew();
   let opad = bytesNew();
-  let i = cell 0;
-  while (@i < 64) {
-    let kb = if (@i < bytesLen(keyBlock)) bytesGet(keyBlock, @i) else 0;
-    bytesPushByte(ipad, kb ^ 0x36);
-    bytesPushByte(opad, kb ^ 0x5C);
-    i <- @i + 1
+  for (i = 0) {
+    if (i < 64) {
+      let kb = if (i < bytesLen(keyBlock)) bytesGet(keyBlock, i) else 0;
+      bytesPushByte(ipad, kb ^ 0x36);
+      bytesPushByte(opad, kb ^ 0x5C);
+      continue(i + 1)
+    } else ()
   };
   bytesPushBytes(ipad, msg);
   let inner = sha1Bytes(ipad);
@@ -212,11 +203,12 @@ pub def randomIceToken(length: Int): Result String String =
     let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
     let randB = dtlsRandomBytes(length)?;
     let out = bytesNew();
-    let i = cell 0;
-    while (@i < length) {
-      let idx = bytesGet(randB, @i) & 63;
-      bytesPushByte(out, strByteAt(alphabet, idx));
-      i <- @i + 1
+    for (i = 0) {
+      if (i < length) {
+        let idx = bytesGet(randB, i) & 63;
+        bytesPushByte(out, strByteAt(alphabet, idx));
+        continue(i + 1)
+      } else ()
     };
     Ok(bytesToString(out))
   }
@@ -246,10 +238,11 @@ def appendStunAttr(pkt: Bytes, attrType: Int, val: Bytes): Void = {
   pushU16Be(pkt, vlen);
   bytesPushBytes(pkt, val);
   let pad = (4 - (vlen % 4)) % 4;
-  let i = cell 0;
-  while (@i < pad) {
-    bytesPushByte(pkt, 0);
-    i <- @i + 1
+  for (i = 0) {
+    if (i < pad) {
+      bytesPushByte(pkt, 0);
+      continue(i + 1)
+    } else ()
   }
 }
 
@@ -342,10 +335,11 @@ pub def stunBuildBindingSuccessResponse(
         pushU16Be(attr, 2);
         pushU16Be(attr, (mappedPort & 0xffff) ^ 0x2112);
         // XOR against the magic cookie followed by the 96-bit transaction ID.
-        let i = cell 0;
-        while (@i < 16) {
-          bytesPushByte(attr, bytesGet(ip, @i) ^ bytesGet(pkt, 4 + @i));
-          i <- @i + 1
+        for (i = 0) {
+          if (i < 16) {
+            bytesPushByte(attr, bytesGet(ip, i) ^ bytesGet(pkt, 4 + i));
+            continue(i + 1)
+          } else ()
         };
         appendStunAttr(pkt, 0x0020, attr)
       },
@@ -376,100 +370,108 @@ pub def stunParsePacket(pkt: Bytes): Option StunPacket = {
     } else {
       let end = 20 + msgLen;
       let txId = bytesSlice(pkt, 8, 20);
-      let uname = cell "";
-      let mip = cell "";
-      let mport = cell 0;
-      let useCand = cell false;
-      let hasMi = cell false;
-      let miOff = cell -1;
-      let miMac = cell bytesNew();
-      let hasFp = cell false;
-      let valid = cell true;
-      let pos = cell 20;
-      while (@pos < end && @valid) {
-        if (@pos + 4 > end) {
-          valid <- false
-        } else {
-          let atype = readU16Be(pkt, @pos);
-          let alen = readU16Be(pkt, @pos + 2);
-          let vstart = @pos + 4;
-          let padded = (alen + 3) & 0xFFFFFFFC;
-          if (vstart + alen > end || vstart + padded > end) {
-            valid <- false
-          } else if (@hasFp) {
-            // RFC 8489 §14.7: FINGERPRINT MUST be the very last attribute.
-            valid <- false
+      for (
+        pos = 20,
+        uname = "",
+        mip = "",
+        mport = 0,
+        useCand = false,
+        hasMi = false,
+        miOff = -1,
+        miMac = bytesNew(),
+        hasFp = false
+      ) {
+        if (pos < end) {
+          if (pos + 4 > end) {
+            None
           } else {
-            if (atype == 0x0008) {
+            let atype = readU16Be(pkt, pos);
+            let alen = readU16Be(pkt, pos + 2);
+            let vstart = pos + 4;
+            let padded = (alen + 3) & 0xFFFFFFFC;
+            if (vstart + alen > end || vstart + padded > end) {
+              None
+            } else if (hasFp) {
+              // RFC 8489 §14.7: FINGERPRINT MUST be the very last attribute.
+              None
+            } else if (atype == 0x0008) {
               // Reject duplicate MESSAGE-INTEGRITY or wrong length
-              if (@hasMi || alen != 20) {
-                valid <- false
-              } else {
-                hasMi <- true;
-                miOff <- @pos;
-                miMac <- bytesSlice(pkt, vstart, vstart + 20)
-              }
+              if (hasMi || alen != 20) None
+              else continue(
+                vstart + padded,
+                uname, mip, mport, useCand,
+                true, pos, bytesSlice(pkt, vstart, vstart + 20), hasFp
+              )
             } else if (atype == 0x8028) {
               if (alen != 4 || vstart + 4 != end) {
-                valid <- false
+                None
               } else {
-                let expectedFp = u32(crc32Ieee(pkt, @pos) ^ 0x5354554E);
+                let expectedFp = u32(crc32Ieee(pkt, pos) ^ 0x5354554E);
                 let actualFp = readU32Be(pkt, vstart);
-                if (actualFp != expectedFp) valid <- false
-                else hasFp <- true
+                if (actualFp != expectedFp) None
+                else continue(
+                  vstart + padded,
+                  uname, mip, mport, useCand,
+                  hasMi, miOff, miMac, true
+                )
               }
-            } else if (!@hasMi) {
+            } else if (!hasMi) {
               // RFC 8489 §9.1.2: only semantic attributes BEFORE MESSAGE-INTEGRITY are authenticated.
-              if (atype == 0x0006) {
-                uname <- bytesToString(bytesSlice(pkt, vstart, vstart + alen))
+              let (nextUname, nextMip, nextMport, nextUseCand) = if (atype == 0x0006) {
+                (bytesToString(bytesSlice(pkt, vstart, vstart + alen)), mip, mport, useCand)
               } else if (atype == 0x0025) {
-                useCand <- true
+                (uname, mip, mport, true)
               } else if (atype == 0x0020 && alen >= 8) {
                 let family = bytesGet(pkt, vstart + 1);
                 if (family == 1) {
                   let xp = readU16Be(pkt, vstart + 2) ^ 0x2112;
                   let xip = u32(readU32Be(pkt, vstart + 4) ^ stunMagicCookie());
-                  mip <- formatIpv4Quad((xip >> 24) & 255, (xip >> 16) & 255, (xip >> 8) & 255, xip & 255);
-                  mport <- xp
+                  (uname, formatIpv4Quad((xip >> 24) & 255, (xip >> 16) & 255, (xip >> 8) & 255, xip & 255), xp, useCand)
                 } else if (family == 2 && alen == 20) {
                   let ip = bytesNew();
-                  let i = cell 0;
-                  while (@i < 16) {
-                    bytesPushByte(ip, bytesGet(pkt, vstart + 4 + @i) ^ bytesGet(pkt, 4 + @i));
-                    i <- @i + 1
+                  for (i = 0) {
+                    if (i < 16) {
+                      bytesPushByte(ip, bytesGet(pkt, vstart + 4 + i) ^ bytesGet(pkt, 4 + i));
+                      continue(i + 1)
+                    } else ()
                   };
-                  mip <- formatIpv6(ip);
-                  mport <- readU16Be(pkt, vstart + 2) ^ 0x2112
-                }
-              } else if (atype == 0x0001 && alen >= 8 && strLen(@mip) == 0) {
+                  (uname, formatIpv6(ip), readU16Be(pkt, vstart + 2) ^ 0x2112, useCand)
+                } else (uname, mip, mport, useCand)
+              } else if (atype == 0x0001 && alen >= 8 && strLen(mip) == 0) {
                 let family = bytesGet(pkt, vstart + 1);
                 if (family == 1) {
                   let p = readU16Be(pkt, vstart + 2);
                   let ip32 = readU32Be(pkt, vstart + 4);
-                  mip <- formatIpv4Quad((ip32 >> 24) & 255, (ip32 >> 16) & 255, (ip32 >> 8) & 255, ip32 & 255);
-                  mport <- p
-                }
-              }
-            };
-            pos <- vstart + padded
+                  (uname, formatIpv4Quad((ip32 >> 24) & 255, (ip32 >> 16) & 255, (ip32 >> 8) & 255, ip32 & 255), p, useCand)
+                } else (uname, mip, mport, useCand)
+              } else (uname, mip, mport, useCand);
+              continue(
+                vstart + padded,
+                nextUname, nextMip, nextMport, nextUseCand,
+                hasMi, miOff, miMac, hasFp
+              )
+            } else {
+              continue(
+                vstart + padded,
+                uname, mip, mport, useCand,
+                hasMi, miOff, miMac, hasFp
+              )
+            }
           }
+        } else {
+          Some(StunPacket {
+            msgType: msgType,
+            txId: txId,
+            username: uname,
+            mappedIp: mip,
+            mappedPort: mport,
+            useCandidate: useCand,
+            hasIntegrity: hasMi,
+            integrityOffset: miOff,
+            integrityMac: miMac,
+            hasFingerprint: hasFp,
+          })
         }
-      };
-      if (!@valid) {
-        None
-      } else {
-        Some(StunPacket {
-          msgType: msgType,
-          txId: txId,
-          username: @uname,
-          mappedIp: @mip,
-          mappedPort: @mport,
-          useCandidate: @useCand,
-          hasIntegrity: @hasMi,
-          integrityOffset: @miOff,
-          integrityMac: @miMac,
-          hasFingerprint: @hasFp,
-        })
       }
     }
   }
@@ -562,12 +564,13 @@ def stripPrefix(s: String, prefix: String): Option String =
 def asciiUpper(s: String): String = {
   let n = strLen(s);
   let b = bytesNew();
-  let i = cell 0;
-  while (@i < n) {
-    let c = strByteAt(s, @i) & 255;
-    if (c >= 97 && c <= 122) bytesPushByte(b, c - 32)
-    else bytesPushByte(b, c);
-    i <- @i + 1
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i) & 255;
+      if (c >= 97 && c <= 122) bytesPushByte(b, c - 32)
+      else bytesPushByte(b, c);
+      continue(i + 1)
+    } else ()
   };
   bytesToString(b)
 }
@@ -582,32 +585,26 @@ pub def normalizeSha256Fingerprint(raw: String): Option String = {
   if (strLen(up) != 95) {
     None
   } else {
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < 95 && @ok) {
-      let c = strByteAt(up, @i) & 255;
-      if ((@i % 3) == 2) {
-        if (c != 58) ok <- false
-      } else {
-        if (!isHexUpperChar(c)) ok <- false
-      };
-      i <- @i + 1
+    let ok = for (i = 0) {
+      if (i < 95) {
+        let c = strByteAt(up, i) & 255;
+        let valid = if ((i % 3) == 2) c == 58 else isHexUpperChar(c);
+        if (valid) continue(i + 1) else false
+      } else true
     };
-    if (@ok) Some(up) else None
+    if (ok) Some(up) else None
   }
 }
 
 def splitWords(s: String): Vec String = {
   let out: Vec String = vecNew();
-  let cur = cell strSplitChar(s, ' ');
-  let go = cell true;
-  while (@go) {
-    match @cur {
-      Nil -> go <- false,
+  for (cur = strSplitChar(s, ' ')) {
+    match cur {
+      Nil -> (),
       Cons(w, rest) -> {
-        cur <- rest;
         let tw = strTrim(w);
-        if (strLen(tw) > 0) vecPush(out, tw)
+        if (strLen(tw) > 0) vecPush(out, tw);
+        continue(rest)
       },
     }
   };
@@ -617,11 +614,12 @@ def splitWords(s: String): Vec String = {
 def joinWordsFrom(ws: Vec String, startIdx: Int): String = {
   let n = vecLen(ws);
   let b = bytesNew();
-  let i = cell startIdx;
-  while (@i < n) {
-    if (@i > startIdx) bytesPushByte(b, 32);
-    bytesPushStr(b, vecGetOr(ws, @i, ""));
-    i <- @i + 1
+  for (i = startIdx) {
+    if (i < n) {
+      if (i > startIdx) bytesPushByte(b, 32);
+      bytesPushStr(b, vecGetOr(ws, i, ""));
+      continue(i + 1)
+    } else ()
   };
   bytesToString(b)
 }
@@ -658,46 +656,44 @@ def isValidSetupRole(s: String): Bool =
 
 def vecStrContains(v: Vec String, target: String): Bool = {
   let n = vecLen(v);
-  let i = cell 0;
-  let hit = cell false;
-  while (@i < n && !@hit) {
-    if (vecGetOr(v, @i, "") == target) hit <- true;
-    i <- @i + 1
-  };
-  @hit
+  for (i = 0) {
+    if (i < n) {
+      if (vecGetOr(v, i, "") == target) true else continue(i + 1)
+    } else false
+  }
 }
 
 def findSectionByMid(sections: Vec SdpMediaSection, mid: String): Option SdpMediaSection = {
   let n = vecLen(sections);
-  let i = cell 0;
-  let found = cell None;
-  while (@i < n && match @found { Some(_) -> false, None -> true }) {
-    let s = vecGetOr(sections, @i, SdpMediaSection {
-      media: "", port: 0, proto: "", fmts: "", firstFmt: "", mid: "",
-      isDataChannel: false, bundleOnly: false, hasRtcpMux: false, firstRtpmap: "",
-      iceUfrag: "", icePwd: "", fingerprint: "", setup: "", candidates: vecNew(),
-    });
-    if (s.mid == mid) found <- Some(s);
-    i <- @i + 1
+  let empty = SdpMediaSection {
+    media: "", port: 0, proto: "", fmts: "", firstFmt: "", mid: "",
+    isDataChannel: false, bundleOnly: false, hasRtcpMux: false, firstRtpmap: "",
+    iceUfrag: "", icePwd: "", fingerprint: "", setup: "", candidates: vecNew(),
   };
-  @found
+  for (i = 0) {
+    if (i < n) {
+      let s = vecGetOr(sections, i, empty);
+      if (s.mid == mid) Some(s) else continue(i + 1)
+    } else None
+  }
 }
 
 def appendUniqueCandidates(dst: Vec IceCandidate, src: Vec IceCandidate): Void = {
   let sn = vecLen(src);
-  let si = cell 0;
-  while (@si < sn) {
-    let c = vecGetOr(src, @si, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
-    let dn = vecLen(dst);
-    let di = cell 0;
-    let exists = cell false;
-    while (@di < dn && !@exists) {
-      let e = vecGetOr(dst, @di, IceCandidate { ip: "", port: 0, typ: "", priority: 0 });
-      if (e.ip == c.ip && e.port == c.port) exists <- true;
-      di <- @di + 1
-    };
-    if (!@exists) vecPush(dst, c);
-    si <- @si + 1
+  let empty = IceCandidate { ip: "", port: 0, typ: "", priority: 0 };
+  for (si = 0) {
+    if (si < sn) {
+      let c = vecGetOr(src, si, empty);
+      let dn = vecLen(dst);
+      let exists = for (di = 0) {
+        if (di < dn) {
+          let e = vecGetOr(dst, di, empty);
+          if (e.ip == c.ip && e.port == c.port) true else continue(di + 1)
+        } else false
+      };
+      if (!exists) vecPush(dst, c);
+      continue(si + 1)
+    } else ()
   }
 }
 
@@ -788,13 +784,10 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
       }
     };
 
-  let cur = cell strSplitChar(sdp, '\n');
-  let go = cell true;
-  while (@go) {
-    match @cur {
-      Nil -> go <- false,
+  for (cur = strSplitChar(sdp, '\n')) {
+    match cur {
+      Nil -> (),
       Cons(rawLine, rest) -> {
-        cur <- rest;
         let line = strTrim(rawLine);
         match stripPrefix(line, "m=") {
           Some(mval) -> {
@@ -906,7 +899,8 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
               None -> (),
             }
           },
-        }
+        };
+        continue(rest)
       },
     }
   };
@@ -923,27 +917,28 @@ pub def parseWebRtcOffer(sdp: String): Result WebRtcOffer String = {
     let hasBundle = cell false;
     let bTagMid = cell @dataMid;
     let bgCount = vecLen(bundleGroups);
-    let bi = cell 0;
-    while (@bi < bgCount) {
-      let grp = vecGetOr(bundleGroups, @bi, vecNew());
-      if (vecLen(grp) > 0 && vecStrContains(grp, @dataMid)) {
-        hasBundle <- true;
-        let firstMid = vecGetOr(grp, 0, @dataMid);
-        if (firstMid != @dataMid) {
-          match findSectionByMid(sections, firstMid) {
-            Some(tagSec) if (tagSec.port != 0) -> {
-              bTagMid <- firstMid;
-              if (strLen(@dataUfrag) == 0) dataUfrag <- tagSec.iceUfrag;
-              if (strLen(@dataPwd) == 0) dataPwd <- tagSec.icePwd;
-              if (strLen(@dataFp) == 0) dataFp <- tagSec.fingerprint;
-              if (strLen(@dataSetup) == 0) dataSetup <- tagSec.setup;
-              appendUniqueCandidates(@dataCands, tagSec.candidates)
-            },
-            _ -> (),
+    for (bi = 0) {
+      if (bi < bgCount) {
+        let grp = vecGetOr(bundleGroups, bi, vecNew());
+        if (vecLen(grp) > 0 && vecStrContains(grp, @dataMid)) {
+          hasBundle <- true;
+          let firstMid = vecGetOr(grp, 0, @dataMid);
+          if (firstMid != @dataMid) {
+            match findSectionByMid(sections, firstMid) {
+              Some(tagSec) if (tagSec.port != 0) -> {
+                bTagMid <- firstMid;
+                if (strLen(@dataUfrag) == 0) dataUfrag <- tagSec.iceUfrag;
+                if (strLen(@dataPwd) == 0) dataPwd <- tagSec.icePwd;
+                if (strLen(@dataFp) == 0) dataFp <- tagSec.fingerprint;
+                if (strLen(@dataSetup) == 0) dataSetup <- tagSec.setup;
+                appendUniqueCandidates(@dataCands, tagSec.candidates)
+              },
+              _ -> (),
+            }
           }
-        }
-      };
-      bi <- @bi + 1
+        };
+        continue(bi + 1)
+      } else ()
     };
     if (strLen(@dataSetup) == 0) dataSetup <- "actpass";
 
@@ -1071,50 +1066,51 @@ pub def buildWebRtcAnswerWithHosts(
   bytesPushStr(b, "a=msid-semantic: WMS" + crlf);
 
   let secCount = vecLen(offer.sections);
-  let i = cell 0;
-  while (@i < secCount) {
-    let sec = vecGetOr(offer.sections, @i, SdpMediaSection {
-      media: "application", port: 9, proto: "UDP/DTLS/SCTP", fmts: "webrtc-datachannel",
-      firstFmt: "webrtc-datachannel", mid: offer.mid, isDataChannel: true, bundleOnly: false,
-      hasRtcpMux: false, firstRtpmap: "", iceUfrag: "", icePwd: "", fingerprint: "", setup: "",
-      candidates: vecNew(),
-    });
-    if (sec.isDataChannel) {
-      bytesPushStr(b, "m=application 9 " + sec.proto + " webrtc-datachannel" + crlf);
-      bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
-      bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
-      bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
-      bytesPushStr(b, "a=ice-options:trickle" + crlf);
-      bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
-      bytesPushStr(b, "a=setup:" + setupRole + crlf);
-      bytesPushStr(b, "a=mid:" + sec.mid + crlf);
-      bytesPushStr(b, "a=sctp-port:" + intToStr(offer.sctpPort) + crlf);
-      bytesPushStr(b, "a=max-message-size:262144" + crlf);
-      appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
-    } else if (keepBundleTag && sec.mid == offer.bundleTagMid) {
-      // RFC 9143 max-bundle / balanced: keep Offerer BUNDLE-tag section a=inactive on shared transport
-      let fmt = if (strLen(sec.firstFmt) > 0) sec.firstFmt else "0";
-      bytesPushStr(b, "m=" + sec.media + " 9 " + sec.proto + " " + fmt + crlf);
-      bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
-      bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
-      bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
-      bytesPushStr(b, "a=ice-options:trickle" + crlf);
-      bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
-      bytesPushStr(b, "a=setup:" + setupRole + crlf);
-      bytesPushStr(b, "a=mid:" + sec.mid + crlf);
-      if (sec.hasRtcpMux) bytesPushStr(b, "a=rtcp-mux" + crlf);
-      if (strLen(sec.firstRtpmap) > 0) bytesPushStr(b, sec.firstRtpmap + crlf);
-      bytesPushStr(b, "a=inactive" + crlf);
-      appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
-    } else {
-      // Reject unsupported non-BUNDLE-tag media sections with port 0 while preserving order & mid.
-      let fmts = if (strLen(sec.fmts) > 0) sec.fmts else "0";
-      bytesPushStr(b, "m=" + sec.media + " 0 " + sec.proto + " " + fmts + crlf);
-      bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
-      bytesPushStr(b, "a=mid:" + sec.mid + crlf);
-      bytesPushStr(b, "a=inactive" + crlf)
-    };
-    i <- @i + 1
+  for (i = 0) {
+    if (i < secCount) {
+      let sec = vecGetOr(offer.sections, i, SdpMediaSection {
+        media: "application", port: 9, proto: "UDP/DTLS/SCTP", fmts: "webrtc-datachannel",
+        firstFmt: "webrtc-datachannel", mid: offer.mid, isDataChannel: true, bundleOnly: false,
+        hasRtcpMux: false, firstRtpmap: "", iceUfrag: "", icePwd: "", fingerprint: "", setup: "",
+        candidates: vecNew(),
+      });
+      if (sec.isDataChannel) {
+        bytesPushStr(b, "m=application 9 " + sec.proto + " webrtc-datachannel" + crlf);
+        bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
+        bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
+        bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
+        bytesPushStr(b, "a=ice-options:trickle" + crlf);
+        bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
+        bytesPushStr(b, "a=setup:" + setupRole + crlf);
+        bytesPushStr(b, "a=mid:" + sec.mid + crlf);
+        bytesPushStr(b, "a=sctp-port:" + intToStr(offer.sctpPort) + crlf);
+        bytesPushStr(b, "a=max-message-size:262144" + crlf);
+        appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
+      } else if (keepBundleTag && sec.mid == offer.bundleTagMid) {
+        // RFC 9143 max-bundle / balanced: keep Offerer BUNDLE-tag section a=inactive on shared transport
+        let fmt = if (strLen(sec.firstFmt) > 0) sec.firstFmt else "0";
+        bytesPushStr(b, "m=" + sec.media + " 9 " + sec.proto + " " + fmt + crlf);
+        bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
+        bytesPushStr(b, "a=ice-ufrag:" + localUfrag + crlf);
+        bytesPushStr(b, "a=ice-pwd:" + localPwd + crlf);
+        bytesPushStr(b, "a=ice-options:trickle" + crlf);
+        bytesPushStr(b, "a=fingerprint:sha-256 " + localFp + crlf);
+        bytesPushStr(b, "a=setup:" + setupRole + crlf);
+        bytesPushStr(b, "a=mid:" + sec.mid + crlf);
+        if (sec.hasRtcpMux) bytesPushStr(b, "a=rtcp-mux" + crlf);
+        if (strLen(sec.firstRtpmap) > 0) bytesPushStr(b, sec.firstRtpmap + crlf);
+        bytesPushStr(b, "a=inactive" + crlf);
+        appendAnswerCandidates(b, hostIp, hostPort, srflx, crlf, direct)
+      } else {
+        // Reject unsupported non-BUNDLE-tag media sections with port 0 while preserving order & mid.
+        let fmts = if (strLen(sec.fmts) > 0) sec.fmts else "0";
+        bytesPushStr(b, "m=" + sec.media + " 0 " + sec.proto + " " + fmts + crlf);
+        bytesPushStr(b, "c=IN IP4 0.0.0.0" + crlf);
+        bytesPushStr(b, "a=mid:" + sec.mid + crlf);
+        bytesPushStr(b, "a=inactive" + crlf)
+      };
+      continue(i + 1)
+    } else ()
   };
   Ok(bytesToString(b))
 }
@@ -1153,26 +1149,21 @@ pub def parseStunHostPort(raw: String): Option (String, Int) = {
 
 def endpointInList(eps: Vec (String, Int), ip: String, port: Int): Bool = {
   let n = vecLen(eps);
-  let i = cell 0;
-  let found = cell false;
-  while (@i < n && !@found) {
-    let (eip, ept) = vecGetOr(eps, @i, ("", 0));
-    if (eip == ip && ept == port) found <- true;
-    i <- @i + 1
-  };
-  @found
+  for (i = 0) {
+    if (i < n) {
+      let (eip, ept) = vecGetOr(eps, i, ("", 0));
+      if (eip == ip && ept == port) true else continue(i + 1)
+    } else false
+  }
 }
 
 def vecEndpointsToList(eps: Vec (String, Int)): List (String, Int) = {
-  let out = cell Nil;
-  let i = cell 0;
   let n = vecLen(eps);
-  while (@i < n) {
-    let ep = vecGetOr(eps, @i, ("", 0));
-    out <- Cons(ep, @out);
-    i <- @i + 1
+  let out = for (i = 0, acc: List (String, Int) = Nil) {
+    if (i < n) continue(i + 1, Cons(vecGetOr(eps, i, ("", 0)), acc))
+    else acc
   };
-  listRev(@out)
+  listRev(out)
 }
 
 /// Return `true` when multiple distinct `(ip, port)` reflexive mappings were observed on the
@@ -1193,102 +1184,102 @@ def iceGatherSrflxCore(sock: UdpSocket, stunServers: Vec String, timeoutMs: Int,
       Ok(txId) -> {
         let req = stunBuildDiscoveryRequest(txId);
         let resolvedCh = chanNew(if (n < 4) 4 else n);
-        let pendingRes = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-          let entry = vecGetOr(stunServers, @i, "");
-          match parseStunHostPort(entry) {
-            Some((host, port)) -> {
-              pendingRes <- @pendingRes + 1;
-              let dnsBudget = if (budget > 700) 700 else budget;
-              let _ = spawn(() -> {
-                let res = match resolveStunHost(host, dnsBudget) {
-                  Ok(ip) -> Some((ip, port)),
-                  Err(_) -> None,
-                };
-                let _ = chanSend(resolvedCh, res);
-                ()
-              });
-              ()
-            },
-            None -> (),
-          };
-          i <- @i + 1
+        let initPending = for (i = 0, pending = 0) {
+          if (i < n) {
+            let entry = vecGetOr(stunServers, i, "");
+            match parseStunHostPort(entry) {
+              Some((host, port)) -> {
+                let dnsBudget = if (budget > 700) 700 else budget;
+                let _ = spawn(() -> {
+                  let res = match resolveStunHost(host, dnsBudget) {
+                    Ok(ip) -> Some((ip, port)),
+                    Err(_) -> None,
+                  };
+                  let _ = chanSend(resolvedCh, res);
+                  ()
+                });
+                continue(i + 1, pending + 1)
+              },
+              None -> continue(i + 1, pending),
+            }
+          } else pending
         };
-        if (@pendingRes == 0) {
+        if (initPending == 0) {
           chanClose(resolvedCh);
           Nil
         } else {
           let queried: Vec (String, Int) = vecNew();
           let responded: Vec (String, Int) = vecNew();
           let mappings: Vec (String, Int) = vecNew();
-          let firstRespAt = cell 0;
-          let retried = cell false;
-          let done = cell false;
-          while (!@done && monotonicMs() < deadline) {
-            let drained = cell true;
-            while (@drained) {
-              match chanTryRecv(resolvedCh) {
-                Some(Some((ip, port))) -> {
-                  pendingRes <- @pendingRes - 1;
-                  if (!endpointInList(queried, ip, port)) {
-                    vecPush(queried, (ip, port));
-                    let _ = udpSendTo(sock, ip, port, req);
-                    ()
-                  }
-                },
-                Some(None) -> pendingRes <- @pendingRes - 1,
-                None -> drained <- false,
-              }
-            };
-            if (@pendingRes <= 0 && vecLen(queried) == 0) {
-              done <- true
-            } else if (vecLen(mappings) >= maxMappings) {
-              done <- true
-            } else {
-              let now = monotonicMs();
-              let effDeadline = if (@firstRespAt > 0) {
-                let g = @firstRespAt + (if (graceMs < 0) 0 else graceMs);
-                if (g < deadline) g else deadline
-              } else deadline;
-              if (@firstRespAt > 0 && (graceMs <= 0 || now >= effDeadline || (@pendingRes <= 0 && vecLen(responded) >= vecLen(queried)))) {
-                done <- true
-              } else {
-                if (!@retried && now - started >= 350 && vecLen(queried) > 0) {
-                  retried <- true;
-                  let qi = cell 0;
-                  while (@qi < vecLen(queried)) {
-                    let (qip, qport) = vecGetOr(queried, @qi, ("", 0));
-                    if (strLen(qip) > 0 && qport > 0 && !endpointInList(responded, qip, qport)) {
-                      let _ = udpSendTo(sock, qip, qport, req);
+          for (pendingRes = initPending, firstRespAt = 0, retried = false) {
+            if (monotonicMs() >= deadline) ()
+            else {
+              let nextPending = for (pend = pendingRes) {
+                match chanTryRecv(resolvedCh) {
+                  Some(Some((ip, port))) -> {
+                    if (!endpointInList(queried, ip, port)) {
+                      vecPush(queried, (ip, port));
+                      let _ = udpSendTo(sock, ip, port, req);
                       ()
                     };
-                    qi <- @qi + 1
-                  }
-                };
-                let rem = effDeadline - now;
-                if (rem <= 0) {
-                  done <- true
+                    continue(pend - 1)
+                  },
+                  Some(None) -> continue(pend - 1),
+                  None -> pend,
+                }
+              };
+              if (nextPending <= 0 && vecLen(queried) == 0) {
+                ()
+              } else if (vecLen(mappings) >= maxMappings) {
+                ()
+              } else {
+                let now = monotonicMs();
+                let effDeadline = if (firstRespAt > 0) {
+                  let g = firstRespAt + (if (graceMs < 0) 0 else graceMs);
+                  if (g < deadline) g else deadline
+                } else deadline;
+                if (firstRespAt > 0 && (graceMs <= 0 || now >= effDeadline || (nextPending <= 0 && vecLen(responded) >= vecLen(queried)))) {
+                  ()
                 } else {
-                  let slice = if (rem > 25) 25 else rem;
-                  match udpRecvTimeout(sock, 1500, slice) {
-                    Ok(Some(dg)) if (!dg.truncated && endpointInList(queried, dg.ip, dg.port)) ->
-                      match stunParsePacket(dg.payload) {
-                        Some(sp) if (sp.msgType == 0x0101
-                          && bytesEqConstTime(sp.txId, txId)
-                          && strLen(sp.mappedIp) > 0
-                          && sp.mappedPort > 0) -> {
-                          if (!endpointInList(responded, dg.ip, dg.port)) {
-                            vecPush(responded, (dg.ip, dg.port))
+                  let nextRetried =
+                    if (!retried && now - started >= 350 && vecLen(queried) > 0) {
+                      for (qi = 0) {
+                        if (qi < vecLen(queried)) {
+                          let (qip, qport) = vecGetOr(queried, qi, ("", 0));
+                          if (strLen(qip) > 0 && qport > 0 && !endpointInList(responded, qip, qport)) {
+                            let _ = udpSendTo(sock, qip, qport, req);
+                            ()
                           };
-                          if (!endpointInList(mappings, sp.mappedIp, sp.mappedPort)) {
-                            vecPush(mappings, (sp.mappedIp, sp.mappedPort))
-                          };
-                          if (@firstRespAt == 0) firstRespAt <- monotonicMs()
+                          continue(qi + 1)
+                        } else ()
+                      };
+                      true
+                    } else retried;
+                  let rem = effDeadline - now;
+                  if (rem <= 0) {
+                    ()
+                  } else {
+                    let slice = if (rem > 25) 25 else rem;
+                    let nextFirstRespAt = match udpRecvTimeout(sock, 1500, slice) {
+                      Ok(Some(dg)) if (!dg.truncated && endpointInList(queried, dg.ip, dg.port)) ->
+                        match stunParsePacket(dg.payload) {
+                          Some(sp) if (sp.msgType == 0x0101
+                            && bytesEqConstTime(sp.txId, txId)
+                            && strLen(sp.mappedIp) > 0
+                            && sp.mappedPort > 0) -> {
+                            if (!endpointInList(responded, dg.ip, dg.port)) {
+                              vecPush(responded, (dg.ip, dg.port))
+                            };
+                            if (!endpointInList(mappings, sp.mappedIp, sp.mappedPort)) {
+                              vecPush(mappings, (sp.mappedIp, sp.mappedPort))
+                            };
+                            if (firstRespAt == 0) monotonicMs() else firstRespAt
+                          },
+                          _ -> firstRespAt,
                         },
-                        _ -> (),
-                      },
-                    _ -> (),
+                      _ -> firstRespAt,
+                    };
+                    continue(nextPending, nextFirstRespAt, nextRetried)
                   }
                 }
               }

@@ -96,16 +96,12 @@ def parseHexU16(s: String): Option Int = {
   let n = strLen(s);
   if (n == 0 || n > 4) None
   else {
-    let acc = cell 0;
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < n && @ok) {
-      let v = hexVal(strByteAt(s, @i) & 255);
-      if (v < 0) ok <- false
-      else acc <- (@acc << 4) | v;
-      i <- @i + 1
-    };
-    if (@ok) Some(@acc) else None
+    for (i = 0, acc = 0) {
+      if (i < n) {
+        let v = hexVal(strByteAt(s, i) & 255);
+        if (v < 0) None else continue(i + 1, (acc << 4) | v)
+      } else Some(acc)
+    }
   }
 }
 
@@ -119,15 +115,15 @@ def pushHexU16(b: Bytes, v: Int): Void = {
   if (x == 0) {
     bytesPushByte(b, 48)
   } else {
-    let started = cell false;
-    let shift = cell 12;
-    while (@shift >= 0) {
-      let nib = (x >> @shift) & 15;
-      if (@started || nib != 0 || @shift == 0) {
-        bytesPushByte(b, hexDigitChar(nib));
-        started <- true
-      };
-      shift <- @shift - 4
+    for (shift = 12, started = false) {
+      if (shift >= 0) {
+        let nib = (x >> shift) & 15;
+        let nextStarted = if (started || nib != 0 || shift == 0) {
+          bytesPushByte(b, hexDigitChar(nib));
+          true
+        } else started;
+        continue(shift - 4, nextStarted)
+      } else ()
     }
   }
 }
@@ -139,13 +135,12 @@ def stripIpv6Decorators(raw: String): String = {
     strSlice(s0, 1, n0 - 1)
   else s0;
   let n1 = strLen(s1);
-  let i = cell 0;
-  let pct = cell -1;
-  while (@i < n1 && @pct < 0) {
-    if ((strByteAt(s1, @i) & 255) == 37) pct <- @i;
-    i <- @i + 1
+  let pct = for (i = 0) {
+    if (i < n1) {
+      if ((strByteAt(s1, i) & 255) == 37) i else continue(i + 1)
+    } else -1
   };
-  if (@pct >= 0) strSlice(s1, 0, @pct) else s1
+  if (pct >= 0) strSlice(s1, 0, pct) else s1
 }
 
 def parseIpv6Side(side: String): Option (Vec Int) = {
@@ -153,32 +148,31 @@ def parseIpv6Side(side: String): Option (Vec Int) = {
   if (strLen(side) == 0) {
     Some(out)
   } else {
-    let parts = strSplitChar(side, ':');
-    let cur = cell parts;
-    let ok = cell true;
-    while (@ok && match @cur { Nil -> false, _ -> true }) {
-      match @cur {
-        Nil -> (),
-        Cons(tok, rest) -> {
-          cur <- rest;
+    let ok = for (cur = strSplitChar(side, ':')) {
+      match cur {
+        Nil -> true,
+        Cons(tok, rest) ->
           if (match rest { Nil -> true, _ -> false } && match parseIpv4Quad(tok) { Some(_) -> true, None -> false }) {
             match parseIpv4Quad(tok) {
               Some((a, b, c, d)) -> {
                 vecPush(out, ((a & 255) << 8) | (b & 255));
-                vecPush(out, ((c & 255) << 8) | (d & 255))
+                vecPush(out, ((c & 255) << 8) | (d & 255));
+                continue(rest)
               },
-              None -> ok <- false,
+              None -> false,
             }
           } else {
             match parseHexU16(tok) {
-              Some(g) -> vecPush(out, g),
-              None -> ok <- false,
+              Some(g) -> {
+                vecPush(out, g);
+                continue(rest)
+              },
+              None -> false,
             }
-          }
-        },
+          },
       }
     };
-    if (@ok) Some(out) else None
+    if (ok) Some(out) else None
   }
 }
 
@@ -189,38 +183,37 @@ pub def parseIpv6(ip: String): Option Bytes = {
   if (n < 2) {
     None
   } else {
-    let dblPos = cell -1;
-    let dblCount = cell 0;
-    let i = cell 0;
-    while (@i + 1 < n) {
-      if ((strByteAt(s, @i) & 255) == 58 && (strByteAt(s, @i + 1) & 255) == 58) {
-        if (@dblPos < 0) dblPos <- @i;
-        dblCount <- @dblCount + 1;
-        i <- @i + 2
-      } else {
-        i <- @i + 1
-      }
+    let (dblPos, dblCount) = for (i = 0, pos = -1, cnt = 0) {
+      if (i + 1 < n) {
+        if ((strByteAt(s, i) & 255) == 58 && (strByteAt(s, i + 1) & 255) == 58) {
+          let nextPos = if (pos < 0) i else pos;
+          continue(i + 2, nextPos, cnt + 1)
+        } else {
+          continue(i + 1, pos, cnt)
+        }
+      } else (pos, cnt)
     };
-    if (@dblCount > 1) {
+    if (dblCount > 1) {
       None
-    } else if (@dblPos < 0) {
+    } else if (dblPos < 0) {
       match parseIpv6Side(s) {
         Some(groups) if (vecLen(groups) == 8) -> {
           let b = bytesNew();
-          let k = cell 0;
-          while (@k < 8) {
-            let g = vecGetOr(groups, @k, 0);
-            bytesPushByte(b, (g >> 8) & 255);
-            bytesPushByte(b, g & 255);
-            k <- @k + 1
+          for (k = 0) {
+            if (k < 8) {
+              let g = vecGetOr(groups, k, 0);
+              bytesPushByte(b, (g >> 8) & 255);
+              bytesPushByte(b, g & 255);
+              continue(k + 1)
+            } else ()
           };
           Some(b)
         },
         _ -> None,
       }
     } else {
-      let lhs = strSlice(s, 0, @dblPos);
-      let rhs = strSlice(s, @dblPos + 2, n);
+      let lhs = strSlice(s, 0, dblPos);
+      let rhs = strSlice(s, dblPos + 2, n);
       match (parseIpv6Side(lhs), parseIpv6Side(rhs)) {
         (Some(lg), Some(rg)) -> {
           let total = vecLen(lg) + vecLen(rg);
@@ -228,26 +221,29 @@ pub def parseIpv6(ip: String): Option Bytes = {
             None
           } else {
             let b = bytesNew();
-            let li = cell 0;
-            while (@li < vecLen(lg)) {
-              let g = vecGetOr(lg, @li, 0);
-              bytesPushByte(b, (g >> 8) & 255);
-              bytesPushByte(b, g & 255);
-              li <- @li + 1
+            for (li = 0) {
+              if (li < vecLen(lg)) {
+                let g = vecGetOr(lg, li, 0);
+                bytesPushByte(b, (g >> 8) & 255);
+                bytesPushByte(b, g & 255);
+                continue(li + 1)
+              } else ()
             };
             let zeros = 8 - total;
-            let zi = cell 0;
-            while (@zi < zeros) {
-              bytesPushByte(b, 0);
-              bytesPushByte(b, 0);
-              zi <- @zi + 1
+            for (zi = 0) {
+              if (zi < zeros) {
+                bytesPushByte(b, 0);
+                bytesPushByte(b, 0);
+                continue(zi + 1)
+              } else ()
             };
-            let ri = cell 0;
-            while (@ri < vecLen(rg)) {
-              let g = vecGetOr(rg, @ri, 0);
-              bytesPushByte(b, (g >> 8) & 255);
-              bytesPushByte(b, g & 255);
-              ri <- @ri + 1
+            for (ri = 0) {
+              if (ri < vecLen(rg)) {
+                let g = vecGetOr(rg, ri, 0);
+                bytesPushByte(b, (g >> 8) & 255);
+                bytesPushByte(b, g & 255);
+                continue(ri + 1)
+              } else ()
             };
             Some(b)
           }
@@ -281,44 +277,42 @@ pub def formatIpv6(raw: Bytes): String =
     formatIpv4Quad(bytesGet(raw, 12), bytesGet(raw, 13), bytesGet(raw, 14), bytesGet(raw, 15))
   } else {
     let g: Vec Int = vecNew();
-    let i = cell 0;
-    while (@i < 8) {
-      let hi = bytesGet(raw, @i * 2) & 255;
-      let lo = bytesGet(raw, @i * 2 + 1) & 255;
-      vecPush(g, (hi << 8) | lo);
-      i <- @i + 1
+    for (i = 0) {
+      if (i < 8) {
+        let hi = bytesGet(raw, i * 2) & 255;
+        let lo = bytesGet(raw, i * 2 + 1) & 255;
+        vecPush(g, (hi << 8) | lo);
+        continue(i + 1)
+      } else ()
     };
-    let bestStart = cell -1;
-    let bestLen = cell 0;
-    let curStart = cell -1;
-    let curLen = cell 0;
-    let j = cell 0;
-    while (@j < 8) {
-      if (vecGetOr(g, @j, 1) == 0) {
-        if (@curStart < 0) curStart <- @j;
-        curLen <- @curLen + 1;
-        if (@curLen > @bestLen) { bestStart <- @curStart; bestLen <- @curLen }
-      } else {
-        curStart <- -1;
-        curLen <- 0
-      };
-      j <- @j + 1
+    let (bestStart, bestLen) = for (j = 0, bs = -1, bl = 0, cs = -1, cl = 0) {
+      if (j < 8) {
+        if (vecGetOr(g, j, 1) == 0) {
+          let ncs = if (cs < 0) j else cs;
+          let ncl = cl + 1;
+          let (nbs, nbl) = if (ncl > bl) (ncs, ncl) else (bs, bl);
+          continue(j + 1, nbs, nbl, ncs, ncl)
+        } else {
+          continue(j + 1, bs, bl, -1, 0)
+        }
+      } else (bs, bl)
     };
-    let useComp = @bestLen >= 2;
+    let useComp = bestLen >= 2;
     let out = bytesNew();
-    let k = cell 0;
-    while (@k < 8) {
-      if (useComp && @k == @bestStart) {
-        bytesPushByte(out, 58);
-        bytesPushByte(out, 58);
-        k <- @k + @bestLen
-      } else {
-        if (@k > 0 && !(useComp && @k == @bestStart + @bestLen)) {
-          bytesPushByte(out, 58)
-        };
-        pushHexU16(out, vecGetOr(g, @k, 0));
-        k <- @k + 1
-      }
+    for (k = 0) {
+      if (k < 8) {
+        if (useComp && k == bestStart) {
+          bytesPushByte(out, 58);
+          bytesPushByte(out, 58);
+          continue(k + bestLen)
+        } else {
+          if (k > 0 && !(useComp && k == bestStart + bestLen)) {
+            bytesPushByte(out, 58)
+          };
+          pushHexU16(out, vecGetOr(g, k, 0));
+          continue(k + 1)
+        }
+      } else ()
     };
     bytesToString(out)
   }
@@ -334,18 +328,23 @@ def withAddr4Ptr(a: Int, b: Int, c: Int, d: Int, f: (local Ptr) ->[local] r / e)
 
 def withAddr16Ptr(addr16: Bytes, f: (local Ptr) ->[local] r / e): r / e =
   withStack(16, (p) -> {
-    let k = cell 0;
-    while (@k < 16) {
-      setByte(p, @k, bytesGet(addr16, @k) & 255);
-      k <- @k + 1
+    for (k = 0) {
+      if (k < 16) {
+        setByte(p, k, bytesGet(addr16, k) & 255);
+        continue(k + 1)
+      } else ()
     };
     f(p)
   })
 
 def withMappedV4Addr16Ptr(a: Int, b: Int, c: Int, d: Int, f: (local Ptr) ->[local] r / e): r / e =
   withStack(16, (p) -> {
-    let i = cell 0;
-    while (@i < 10) { setByte(p, @i, 0); i <- @i + 1 };
+    for (i = 0) {
+      if (i < 10) {
+        setByte(p, i, 0);
+        continue(i + 1)
+      } else ()
+    };
     setByte(p, 10, 255);
     setByte(p, 11, 255);
     setByte(p, 12, a & 255);
@@ -357,10 +356,11 @@ def withMappedV4Addr16Ptr(a: Int, b: Int, c: Int, d: Int, f: (local Ptr) ->[loca
 
 def readBytes16FromPtr(p: local Ptr, off: Int): Bytes = {
   let raw = bytesNew();
-  let i = cell 0;
-  while (@i < 16) {
-    bytesPushByte(raw, byteAt(p, off + @i) & 255);
-    i <- @i + 1
+  for (i = 0) {
+    if (i < 16) {
+      bytesPushByte(raw, byteAt(p, off + i) & 255);
+      continue(i + 1)
+    } else ()
   };
   raw
 }
@@ -466,21 +466,19 @@ pub def udpSynthesizeNat64(ipv4: String): Option String =
         let maxEnt = 16;
         withBytes(maxEnt * 17, (buf) -> {
           let n = i32ToInt(c_udp_getaddrinfo_ips(ipv4, 6i32, if (isDarwin()) 1i32 else 0i32, buf, intToI32(maxEnt)));
-          let found = cell None;
-          let i = cell 0;
-          while (@i < n && match @found { None -> true, Some(_) -> false }) {
-            let base = @i * 17;
-            let fam = byteAt(buf, base) & 255;
-            if (fam == 6) {
-              let raw = readBytes16FromPtr(buf, base + 1);
-              let formatted = formatIpv6(raw);
-              if (!isIpv4MappedBytes(raw) && isUsableResolvedIpv6(raw) && formatted != "::1") {
-                found <- Some(formatted)
-              }
-            };
-            i <- @i + 1
-          };
-          @found
+          for (i = 0) {
+            if (i < n) {
+              let base = i * 17;
+              let fam = byteAt(buf, base) & 255;
+              if (fam == 6) {
+                let raw = readBytes16FromPtr(buf, base + 1);
+                let formatted = formatIpv6(raw);
+                if (!isIpv4MappedBytes(raw) && isUsableResolvedIpv6(raw) && formatted != "::1") {
+                  Some(formatted)
+                } else continue(i + 1)
+              } else continue(i + 1)
+            } else None
+          }
         })
       },
   }
@@ -630,23 +628,21 @@ pub def udpPrimaryIpv4(): String = {
   let maxEnt = 64;
   withBytes(maxEnt * 20, (buf) -> {
     let n = i32ToInt(c_udp_list_if_addrs(4i32, buf, intToI32(maxEnt)));
-    let found = cell "";
-    let i = cell 0;
-    while (@i < n && strLen(@found) == 0) {
-      let base = @i * 20;
-      let fam = byteAt(buf, base) & 255;
-      if (fam == 4) {
-        let a = byteAt(buf, base + 4) & 255;
-        let b = byteAt(buf, base + 5) & 255;
-        let c = byteAt(buf, base + 6) & 255;
-        let d = byteAt(buf, base + 7) & 255;
-        if (isUsableHostIpv4(a, b)) {
-          found <- formatIpv4Quad(a, b, c, d)
-        }
-      };
-      i <- @i + 1
+    let found = for (i = 0) {
+      if (i < n) {
+        let base = i * 20;
+        let fam = byteAt(buf, base) & 255;
+        if (fam == 4) {
+          let a = byteAt(buf, base + 4) & 255;
+          let b = byteAt(buf, base + 5) & 255;
+          let c = byteAt(buf, base + 6) & 255;
+          let d = byteAt(buf, base + 7) & 255;
+          if (isUsableHostIpv4(a, b)) formatIpv4Quad(a, b, c, d)
+          else continue(i + 1)
+        } else continue(i + 1)
+      } else ""
     };
-    if (strLen(@found) > 0) @found else "127.0.0.1"
+    if (strLen(found) > 0) found else "127.0.0.1"
   })
 }
 
@@ -707,16 +703,12 @@ def parseHexStr(s: String): Option Int = {
   let n = strLen(t);
   if (n == 0 || n > 8) None
   else {
-    let acc = cell 0;
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < n && @ok) {
-      let v = hexVal(strByteAt(t, @i) & 255);
-      if (v < 0) ok <- false
-      else acc <- (@acc << 4) | v;
-      i <- @i + 1
-    };
-    if (@ok) Some(@acc) else None
+    for (i = 0, acc = 0) {
+      if (i < n) {
+        let v = hexVal(strByteAt(t, i) & 255);
+        if (v < 0) None else continue(i + 1, (acc << 4) | v)
+      } else Some(acc)
+    }
   }
 }
 
@@ -725,16 +717,18 @@ def parseProcIfInet6Addr(hex32: String): Option String =
     None
   } else {
     let raw = bytesNew();
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < 32 && @ok) {
-      let hi = hexVal(strByteAt(hex32, @i) & 255);
-      let lo = hexVal(strByteAt(hex32, @i + 1) & 255);
-      if (hi < 0 || lo < 0) ok <- false
-      else bytesPushByte(raw, (hi << 4) | lo);
-      i <- @i + 2
+    let ok = for (i = 0) {
+      if (i < 32) {
+        let hi = hexVal(strByteAt(hex32, i) & 255);
+        let lo = hexVal(strByteAt(hex32, i + 1) & 255);
+        if (hi < 0 || lo < 0) false
+        else {
+          bytesPushByte(raw, (hi << 4) | lo);
+          continue(i + 2)
+        }
+      } else true
     };
-    if (@ok) Some(formatIpv6(raw)) else None
+    if (ok) Some(formatIpv6(raw)) else None
   }
 
 /// Parse Linux `/proc/net/if_inet6` content into `(canonicalIpv6, flags)` pairs.
@@ -797,50 +791,50 @@ def interfaceHosts(family: Int): List String = {
   } else Nil;
   withBytes(maxEnt * 20, (buf) -> {
     let n = i32ToInt(c_udp_list_if_addrs(intToI32(family), buf, intToI32(maxEnt)));
-    let found4 = cell Nil;
-    let found6: Cell (List (String, Bool)) = cell Nil;
-    let i = cell 0;
-    while (@i < n && (if (family == 4) len(@found4) < 4 else true)) {
-      let base = @i * 20;
-      let af = byteAt(buf, base) & 255;
-      let fl = byteAt(buf, base + 1) & 255;
-      let allowed = (fl & 4) != 0;
-      if (allowed) {
-        if (family == 4 && af == 4) {
-          let a = byteAt(buf, base + 4) & 255;
-          let b = byteAt(buf, base + 5) & 255;
-          let c = byteAt(buf, base + 6) & 255;
-          let d = byteAt(buf, base + 7) & 255;
-          if (a < 224 && isUsableHostIpv4(a, b)) {
-            let ip = formatIpv4Quad(a, b, c, d);
-            if (!any(@found4, v -> v == ip)) found4 <- Cons(ip, @found4)
-          }
-        } else if (isV6Query && af == 6) {
-          let first = byteAt(buf, base + 4) & 255;
-          let matchesFamily = (family == 6 && (first & 224) == 32)
-            || (family == 7 && (first & 254) == 252);
-          if (matchesFamily) {
-            let ip = formatIpv6(readBytes16FromPtr(buf, base + 4));
-            if (!any(@found6, ((v, _)) -> v == ip)) {
-              let (usable, isTemp) = if (isLinux()) {
-                match lookupLinuxIpv6Flags(linuxFlags, ip) {
-                  Some(fl6) -> (linuxIpv6FlagsUsable(fl6), linuxIpv6FlagsTemporary(fl6)),
-                  None -> (true, false),
-                }
-              } else {
-                ((fl & 2) != 0, (fl & 1) != 0)
-              };
-              if (usable) found6 <- Cons((ip, isTemp), @found6)
-            }
-          }
-        }
-      };
-      i <- @i + 1
+    let (found4, found6) = for (i = 0, found4: List String = Nil, found6: List (String, Bool) = Nil) {
+      if (i < n && (if (family == 4) len(found4) < 4 else true)) {
+        let base = i * 20;
+        let af = byteAt(buf, base) & 255;
+        let fl = byteAt(buf, base + 1) & 255;
+        let allowed = (fl & 4) != 0;
+        if (allowed) {
+          if (family == 4 && af == 4) {
+            let a = byteAt(buf, base + 4) & 255;
+            let b = byteAt(buf, base + 5) & 255;
+            let c = byteAt(buf, base + 6) & 255;
+            let d = byteAt(buf, base + 7) & 255;
+            if (a < 224 && isUsableHostIpv4(a, b)) {
+              let ip = formatIpv4Quad(a, b, c, d);
+              if (!any(found4, v -> v == ip)) continue(i + 1, Cons(ip, found4), found6)
+              else continue(i + 1, found4, found6)
+            } else continue(i + 1, found4, found6)
+          } else if (isV6Query && af == 6) {
+            let first = byteAt(buf, base + 4) & 255;
+            let matchesFamily = (family == 6 && (first & 224) == 32)
+              || (family == 7 && (first & 254) == 252);
+            if (matchesFamily) {
+              let ip = formatIpv6(readBytes16FromPtr(buf, base + 4));
+              if (!any(found6, ((v, _)) -> v == ip)) {
+                let (usable, isTemp) = if (isLinux()) {
+                  match lookupLinuxIpv6Flags(linuxFlags, ip) {
+                    Some(fl6) -> (linuxIpv6FlagsUsable(fl6), linuxIpv6FlagsTemporary(fl6)),
+                    None -> (true, false),
+                  }
+                } else {
+                  ((fl & 2) != 0, (fl & 1) != 0)
+                };
+                if (usable) continue(i + 1, found4, Cons((ip, isTemp), found6))
+                else continue(i + 1, found4, found6)
+              } else continue(i + 1, found4, found6)
+            } else continue(i + 1, found4, found6)
+          } else continue(i + 1, found4, found6)
+        } else continue(i + 1, found4, found6)
+      } else (found4, found6)
     };
     if (family == 4) {
-      listRev(@found4)
+      listRev(found4)
     } else {
-      let entries = listRev(@found6);
+      let entries = listRev(found6);
       let preferred = if (family == 6) udpOutboundIpv6() else "";
       takeFirstN(rankIpv6HostCandidates(entries, preferred), 4)
     }
@@ -863,24 +857,23 @@ def primaryV6(ula: Bool): String = match interfaceHosts(if (ula) 7 else 6) {
 
 def encodeDnsQName(host: String): Bytes = {
   let out = bytesNew();
-  let cur = cell strSplitChar(host, '.');
-  let go = cell true;
-  while (@go) {
-    match @cur {
-      Nil -> go <- false,
+  for (cur = strSplitChar(host, '.')) {
+    match cur {
+      Nil -> (),
       Cons(lbl, rest) -> {
-        cur <- rest;
         let n = strLen(lbl);
         if (n > 0 && n <= 63) {
           bytesPushByte(out, n);
-          let i = cell 0;
-          while (@i < n) {
-            let ch = strByteAt(lbl, @i) & 255;
-            let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
-            bytesPushByte(out, lc);
-            i <- @i + 1
+          for (i = 0) {
+            if (i < n) {
+              let ch = strByteAt(lbl, i) & 255;
+              let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+              bytesPushByte(out, lc);
+              continue(i + 1)
+            } else ()
           }
-        }
+        };
+        continue(rest)
       },
     }
   };
@@ -890,24 +883,23 @@ def encodeDnsQName(host: String): Bytes = {
 
 def canonicalHostLower(host: String): String = {
   let out = bytesNew();
-  let cur = cell strSplitChar(host, '.');
-  let go = cell true;
-  while (@go) {
-    match @cur {
-      Nil -> go <- false,
+  for (cur = strSplitChar(host, '.')) {
+    match cur {
+      Nil -> (),
       Cons(lbl, rest) -> {
-        cur <- rest;
         let n = strLen(lbl);
         if (n > 0) {
           if (bytesLen(out) > 0) bytesPushByte(out, 46);
-          let i = cell 0;
-          while (@i < n) {
-            let ch = strByteAt(lbl, @i) & 255;
-            let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
-            bytesPushByte(out, lc);
-            i <- @i + 1
+          for (i = 0) {
+            if (i < n) {
+              let ch = strByteAt(lbl, i) & 255;
+              let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+              bytesPushByte(out, lc);
+              continue(i + 1)
+            } else ()
           }
-        }
+        };
+        continue(rest)
       },
     }
   };
@@ -925,10 +917,11 @@ def buildDnsQuery(txId: Int, qname: Bytes, kind: Int): Bytes = {
   bytesPushByte(b, 0); bytesPushByte(b, 0);
   bytesPushByte(b, 0); bytesPushByte(b, 0);
   let qn = bytesLen(qname);
-  let i = cell 0;
-  while (@i < qn) {
-    bytesPushByte(b, bytesGet(qname, @i));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < qn) {
+      bytesPushByte(b, bytesGet(qname, i));
+      continue(i + 1)
+    } else ()
   };
   bytesPushByte(b, 0); bytesPushByte(b, kind); // A or AAAA
   bytesPushByte(b, 0); bytesPushByte(b, 1); // QCLASS=IN
@@ -938,49 +931,39 @@ def buildDnsQuery(txId: Int, qname: Bytes, kind: Int): Bytes = {
 // Decode a DNS compressed name at `startOff`, returning `Some((canonicalLowerName, nextOffsetAfterName))`.
 def decodeDnsName(pkt: Bytes, startOff: Int): Option (String, Int) = {
   let n = bytesLen(pkt);
-  let off = cell startOff;
-  let nextOff = cell -1;
-  let jumped = cell false;
-  let hops = cell 0;
   let out = bytesNew();
-  let ok = cell true;
-  let done = cell false;
-  while (@ok && !@done) {
-    if (@off < 0 || @off >= n || @hops > 16 || bytesLen(out) > 255) {
-      ok <- false
+  let nextOff = for (off = startOff, savedNext = -1, jumped = false, hops = 0) {
+    if (off < 0 || off >= n || hops > 16 || bytesLen(out) > 255) {
+      -1
     } else {
-      let b = bytesGet(pkt, @off) & 255;
+      let b = bytesGet(pkt, off) & 255;
       if (b == 0) {
-        if (!@jumped) nextOff <- @off + 1;
-        done <- true
+        if (!jumped) off + 1 else savedNext
       } else if ((b & 192) == 192) {
-        if (@off + 1 >= n) {
-          ok <- false
+        if (off + 1 >= n) {
+          -1
         } else {
-          let ptr = ((b & 63) << 8) | (bytesGet(pkt, @off + 1) & 255);
-          if (!@jumped) {
-            nextOff <- @off + 2;
-            jumped <- true
-          };
-          off <- ptr;
-          hops <- @hops + 1
+          let ptr = ((b & 63) << 8) | (bytesGet(pkt, off + 1) & 255);
+          let ns = if (!jumped) off + 2 else savedNext;
+          continue(ptr, ns, true, hops + 1)
         }
-      } else if ((b & 192) != 0 || @off + 1 + b > n) {
-        ok <- false
+      } else if ((b & 192) != 0 || off + 1 + b > n) {
+        -1
       } else {
         if (bytesLen(out) > 0) bytesPushByte(out, 46);
-        let i = cell 0;
-        while (@i < b) {
-          let ch = bytesGet(pkt, @off + 1 + @i) & 255;
-          let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
-          bytesPushByte(out, lc);
-          i <- @i + 1
+        for (i = 0) {
+          if (i < b) {
+            let ch = bytesGet(pkt, off + 1 + i) & 255;
+            let lc = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+            bytesPushByte(out, lc);
+            continue(i + 1)
+          } else ()
         };
-        off <- @off + 1 + b
+        continue(off + 1 + b, savedNext, jumped, hops)
       }
     }
   };
-  if (@ok && @nextOff >= 0) Some((bytesToString(out), @nextOff)) else None
+  if (nextOff >= 0) Some((bytesToString(out), nextOff)) else None
 }
 
 def dnsQuestionMatches(pkt: Bytes, expectedQName: Bytes, kind: Int): Option Int = {
@@ -989,15 +972,15 @@ def dnsQuestionMatches(pkt: Bytes, expectedQName: Bytes, kind: Int): Option Int 
   if (12 + qlen + 4 > n) {
     None
   } else {
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < qlen && @ok) {
-      let a = bytesGet(pkt, 12 + @i) & 255;
-      let la = if (a >= 65 && a <= 90) a + 32 else a;
-      if (la != (bytesGet(expectedQName, @i) & 255)) ok <- false;
-      i <- @i + 1
+    let ok = for (i = 0) {
+      if (i < qlen) {
+        let a = bytesGet(pkt, 12 + i) & 255;
+        let la = if (a >= 65 && a <= 90) a + 32 else a;
+        if (la != (bytesGet(expectedQName, i) & 255)) false
+        else continue(i + 1)
+      } else true
     };
-    if (!@ok) {
+    if (!ok) {
       None
     } else {
       let qtype = (bytesGet(pkt, 12 + qlen) << 8) | bytesGet(pkt, 12 + qlen + 1);
@@ -1029,85 +1012,84 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
           // Collect all valid IN A and CNAME records first so out-of-order CNAME chains resolve cleanly.
           let cnames: Vec (String, String) = vecNew();
           let aRecs: Vec (String, String) = vecNew();
-          let off = cell ansStart;
-          let a = cell 0;
-          while (@a < anCount && @off < n) {
-            match decodeDnsName(pkt, @off) {
-              None -> off <- n,
-              Some((ownerName, nameEnd)) ->
-                if (nameEnd + 10 > n) {
-                  off <- n
-                } else {
-                  let rtype = (bytesGet(pkt, nameEnd) << 8) | bytesGet(pkt, nameEnd + 1);
-                  let rclass = (bytesGet(pkt, nameEnd + 2) << 8) | bytesGet(pkt, nameEnd + 3);
-                  let rdlen = (bytesGet(pkt, nameEnd + 8) << 8) | bytesGet(pkt, nameEnd + 9);
-                  let rdataOff = nameEnd + 10;
-                  if (rdataOff + rdlen > n) {
-                    off <- n
+          for (a = 0, off = ansStart) {
+            if (a < anCount && off < n) {
+              match decodeDnsName(pkt, off) {
+                None -> (),
+                Some((ownerName, nameEnd)) ->
+                  if (nameEnd + 10 > n) {
+                    ()
                   } else {
-                    if (rclass == 1) {
-                      if (rtype == 5) {
-                        match decodeDnsName(pkt, rdataOff) {
-                          Some((cnameTarget, _)) if (strLen(cnameTarget) > 0) ->
-                            vecPush(cnames, (ownerName, cnameTarget)),
-                          _ -> (),
+                    let rtype = (bytesGet(pkt, nameEnd) << 8) | bytesGet(pkt, nameEnd + 1);
+                    let rclass = (bytesGet(pkt, nameEnd + 2) << 8) | bytesGet(pkt, nameEnd + 3);
+                    let rdlen = (bytesGet(pkt, nameEnd + 8) << 8) | bytesGet(pkt, nameEnd + 9);
+                    let rdataOff = nameEnd + 10;
+                    if (rdataOff + rdlen > n) {
+                      ()
+                    } else {
+                      if (rclass == 1) {
+                        if (rtype == 5) {
+                          match decodeDnsName(pkt, rdataOff) {
+                            Some((cnameTarget, _)) if (strLen(cnameTarget) > 0) ->
+                              vecPush(cnames, (ownerName, cnameTarget)),
+                            _ -> (),
+                          }
+                        } else if (kind == 28 && rtype == 28 && rdlen == 16) {
+                          let raw = bytesNew();
+                          for (j = 0) {
+                            if (j < 16) {
+                              bytesPushByte(raw, bytesGet(pkt, rdataOff + j));
+                              continue(j + 1)
+                            } else ()
+                          };
+                          vecPush(aRecs, (ownerName, formatIpv6(raw)))
+                        } else if (kind == 1 && rtype == 1 && rdlen == 4) {
+                          let ip0 = bytesGet(pkt, rdataOff);
+                          let ip1 = bytesGet(pkt, rdataOff + 1);
+                          let ip2 = bytesGet(pkt, rdataOff + 2);
+                          let ip3 = bytesGet(pkt, rdataOff + 3);
+                          if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
+                            vecPush(aRecs, (ownerName, formatIpv4Quad(ip0, ip1, ip2, ip3)))
+                          }
                         }
-                      } else if (kind == 28 && rtype == 28 && rdlen == 16) {
-                        let raw = bytesNew();
-                        let j = cell 0;
-                        while (@j < 16) {
-                          bytesPushByte(raw, bytesGet(pkt, rdataOff + @j));
-                          j <- @j + 1
-                        };
-                        vecPush(aRecs, (ownerName, formatIpv6(raw)))
-                      } else if (kind == 1 && rtype == 1 && rdlen == 4) {
-                        let ip0 = bytesGet(pkt, rdataOff);
-                        let ip1 = bytesGet(pkt, rdataOff + 1);
-                        let ip2 = bytesGet(pkt, rdataOff + 2);
-                        let ip3 = bytesGet(pkt, rdataOff + 3);
-                        if (!(ip0 == 198 && (ip1 == 18 || ip1 == 19))) {
-                          vecPush(aRecs, (ownerName, formatIpv4Quad(ip0, ip1, ip2, ip3)))
-                        }
-                      }
-                    };
-                    off <- rdataOff + rdlen
-                  }
-                },
-            };
-            a <- @a + 1
+                      };
+                      continue(a + 1, rdataOff + rdlen)
+                    }
+                  },
+              }
+            } else ()
           };
 
           // Follow bounded CNAME chain (<= 8 hops) starting from queried canonical owner name
-          let curName = cell canonicalHostLower(expectedHost);
-          let found = cell None;
-          let hop = cell 0;
-          while (@hop < 9 && match @found { Some(_) -> false, None -> true }) {
-            // Look for A record matching curName
-            let an = vecLen(aRecs);
-            let ai = cell 0;
-            while (@ai < an && match @found { Some(_) -> false, None -> true }) {
-              let (own, ip) = vecGetOr(aRecs, @ai, ("", ""));
-              if (own == @curName) found <- Some(ip);
-              ai <- @ai + 1
-            };
-            if (match @found { Some(_) -> false, None -> true }) {
-              // Advance one CNAME hop if available
-              let cn = vecLen(cnames);
-              let ci = cell 0;
-              let nextCname = cell None;
-              while (@ci < cn && match @nextCname { Some(_) -> false, None -> true }) {
-                let (own, tgt) = vecGetOr(cnames, @ci, ("", ""));
-                if (own == @curName) nextCname <- Some(tgt);
-                ci <- @ci + 1
+          for (hop = 0, curName = canonicalHostLower(expectedHost)) {
+            if (hop < 9) {
+              // Look for A record matching curName
+              let an = vecLen(aRecs);
+              let hit = for (ai = 0) {
+                if (ai < an) {
+                  let (own, ip) = vecGetOr(aRecs, ai, ("", ""));
+                  if (own == curName) Some(ip) else continue(ai + 1)
+                } else None
               };
-              match @nextCname {
-                Some(tgt) -> curName <- tgt,
-                None -> hop <- 9,
+              match hit {
+                Some(ip) -> Some(ip),
+                None -> {
+                  // Advance one CNAME hop if available
+                  let cn = vecLen(cnames);
+                  let nextCname = for (ci = 0) {
+                    if (ci < cn) {
+                      let (own, tgt) = vecGetOr(cnames, ci, ("", ""));
+                      if (own == curName) Some(tgt) else continue(ci + 1)
+                    } else None
+                  };
+                  match nextCname {
+                    Some(tgt) -> continue(hop + 1, tgt),
+                    None -> None,
+                  }
+                },
               }
-            };
-            hop <- @hop + 1
-          };
-          @found
+            } else None
+          }
         },
       }
     }
@@ -1117,14 +1099,11 @@ def parseDnsAResponse(pkt: Bytes, expectedTxId: Int, expectedHost: String, expec
 def systemResolvers(): Vec String = {
   let out: Vec String = vecNew();
   match readFile("/etc/resolv.conf") {
-    Ok(content) -> {
-      let cur = cell strSplitChar(content, '\n');
-      let go = cell true;
-      while (@go) {
-        match @cur {
-          Nil -> go <- false,
+    Ok(content) ->
+      for (cur = strSplitChar(content, '\n')) {
+        match cur {
+          Nil -> (),
           Cons(rawL, rest) -> {
-            cur <- rest;
             let ln = strTrim(rawL);
             if (strStartsWith(ln, "nameserver ")) {
               let ip = strTrim(strSlice(ln, 11, strLen(ln)));
@@ -1134,11 +1113,11 @@ def systemResolvers(): Vec String = {
                 None if (vecLen(out) < 3 && isIpv6Addr(ip)) -> vecPush(out, ip),
                 _ -> (),
               }
-            }
+            };
+            continue(rest)
           },
         }
-      }
-    },
+      },
     Err(_) -> (),
   };
   if (vecLen(out) == 0) {
@@ -1150,13 +1129,11 @@ def systemResolvers(): Vec String = {
 
 def vecContainsStr(v: Vec String, target: String): Bool = {
   let n = vecLen(v);
-  let i = cell 0;
-  let found = cell false;
-  while (@i < n && !@found) {
-    if (vecGetOr(v, @i, "") == target) found <- true;
-    i <- @i + 1
-  };
-  @found
+  for (i = 0) {
+    if (i < n) {
+      if (vecGetOr(v, i, "") == target) true else continue(i + 1)
+    } else false
+  }
 }
 
 def isUsableResolvedIpv4(a: Int, b: Int): Bool =
@@ -1181,31 +1158,27 @@ def systemResolveOnce(host: String, wantFam: Int): Option String = {
   let maxEnt = 16;
   withBytes(maxEnt * 17, (buf) -> {
     let n = i32ToInt(c_udp_getaddrinfo_ips(host, intToI32(wantFam), 0i32, buf, intToI32(maxEnt)));
-    let v4 = cell None;
-    let v6 = cell None;
-    let i = cell 0;
-    while (@i < n) {
-      let base = @i * 17;
-      let fam = byteAt(buf, base) & 255;
-      if (fam == 4 && (wantFam == 0 || wantFam == 4) && match @v4 { None -> true, Some(_) -> false }) {
-        let a = byteAt(buf, base + 1) & 255;
-        let b = byteAt(buf, base + 2) & 255;
-        let c = byteAt(buf, base + 3) & 255;
-        let d = byteAt(buf, base + 4) & 255;
-        if (isUsableResolvedIpv4(a, b)) {
-          v4 <- Some(formatIpv4Quad(a, b, c, d))
-        }
-      } else if (fam == 6 && (wantFam == 0 || wantFam == 6) && match @v6 { None -> true, Some(_) -> false }) {
-        let raw = readBytes16FromPtr(buf, base + 1);
-        if (isUsableResolvedIpv6(raw)) {
-          v6 <- Some(formatIpv6(raw))
-        }
-      };
-      i <- @i + 1
+    let (v4, v6) = for (i = 0, v4: Option String = None, v6: Option String = None) {
+      if (i < n) {
+        let base = i * 17;
+        let fam = byteAt(buf, base) & 255;
+        if (fam == 4 && (wantFam == 0 || wantFam == 4) && match v4 { None -> true, Some(_) -> false }) {
+          let a = byteAt(buf, base + 1) & 255;
+          let b = byteAt(buf, base + 2) & 255;
+          let c = byteAt(buf, base + 3) & 255;
+          let d = byteAt(buf, base + 4) & 255;
+          if (isUsableResolvedIpv4(a, b)) continue(i + 1, Some(formatIpv4Quad(a, b, c, d)), v6)
+          else continue(i + 1, v4, v6)
+        } else if (fam == 6 && (wantFam == 0 || wantFam == 6) && match v6 { None -> true, Some(_) -> false }) {
+          let raw = readBytes16FromPtr(buf, base + 1);
+          if (isUsableResolvedIpv6(raw)) continue(i + 1, v4, Some(formatIpv6(raw)))
+          else continue(i + 1, v4, v6)
+        } else continue(i + 1, v4, v6)
+      } else (v4, v6)
     };
-    if (wantFam == 4) @v4
-    else if (wantFam == 6) @v6
-    else match @v4 { Some(ip) -> Some(ip), None -> @v6 }
+    if (wantFam == 4) v4
+    else if (wantFam == 6) v6
+    else match v4 { Some(ip) -> Some(ip), None -> v6 }
   })
 }
 
@@ -1217,16 +1190,19 @@ def systemResolveTimed(host: String, wantFam: Int, timeoutMs: Int): Option Strin
     ()
   });
   let deadline = monotonicMs() + (if (timeoutMs <= 0) 800 else timeoutMs);
-  let out = cell None;
-  let done = cell false;
-  while (!@done && monotonicMs() < deadline) {
-    match chanTryRecv(ch) {
-      Some(v) -> { out <- v; done <- true },
-      None -> sleepMs(5),
-    }
+  let out = for () {
+    if (monotonicMs() < deadline) {
+      match chanTryRecv(ch) {
+        Some(v) -> v,
+        None -> {
+          sleepMs(5);
+          continue()
+        },
+      }
+    } else None
   };
   chanClose(ch);
-  @out
+  out
 }
 
 /// Resolve a hostname (or IPv4 literal) to an IPv4 string, preferring the OS resolver (compatible with iOS/cellular)
@@ -1306,32 +1282,34 @@ def dnsLookup(host: String, timeoutMs: Int, kind: Int): Result String String = {
   let query = buildDnsQuery(txId, qname, kind);
   let resolvers = systemResolvers();
   let rn = vecLen(resolvers);
-  let ri = cell 0;
-  while (@ri < rn) {
-    let rip = vecGetOr(resolvers, @ri, "");
-    if (strLen(rip) > 0) {
-      let _ = udpSendTo(sock, rip, 53, query);
-      ()
-    };
-    ri <- @ri + 1
+  for (ri = 0) {
+    if (ri < rn) {
+      let rip = vecGetOr(resolvers, ri, "");
+      if (strLen(rip) > 0) {
+        let _ = udpSendTo(sock, rip, 53, query);
+        ()
+      };
+      continue(ri + 1)
+    } else ()
   };
   let budget = if (timeoutMs <= 0) 1500 else timeoutMs;
   let deadline = monotonicMs() + budget;
-  let found = cell None;
-  while (monotonicMs() < deadline && match @found { Some(_) -> false, None -> true }) {
-    let rem = deadline - monotonicMs();
-    let slice = if (rem > 100) 100 else (if (rem < 1) 1 else rem);
-    match udpRecvTimeout(sock, 1500, slice) {
-      Ok(Some(dg)) if (!dg.truncated && dg.port == 53 && vecContainsStr(resolvers, dg.ip)) ->
-        match parseDnsAResponse(dg.payload, txId, host, qname, kind) {
-          Some(ip) -> found <- Some(ip),
-          None -> (),
-        },
-      _ -> (),
-    }
+  let found = for () {
+    if (monotonicMs() < deadline) {
+      let rem = deadline - monotonicMs();
+      let slice = if (rem > 100) 100 else (if (rem < 1) 1 else rem);
+      match udpRecvTimeout(sock, 1500, slice) {
+        Ok(Some(dg)) if (!dg.truncated && dg.port == 53 && vecContainsStr(resolvers, dg.ip)) ->
+          match parseDnsAResponse(dg.payload, txId, host, qname, kind) {
+            Some(ip) -> Some(ip),
+            None -> continue(),
+          },
+        _ -> continue(),
+      }
+    } else None
   };
   udpClose(sock);
-  match @found {
+  match found {
     Some(ip) -> Ok(ip),
     None -> Err("DNS lookup failed for " + host),
   }

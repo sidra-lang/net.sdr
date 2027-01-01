@@ -10,15 +10,14 @@ use net.http.HttpHeader
 
 verified def formatExtraHeaders(headers: List HttpHeader): String = {
   let out = bufNew();
-  let cur = cellNew(headers);
-  while (match cellGet(cur) { Nil -> false, _ -> true }) {
-    match cellGet(cur) {
+  for (cur = headers) {
+    match cur {
       Cons(HttpHeader(k, v), rest) -> {
         bufPushStr(out, k);
         bufPushStr(out, ": ");
         bufPushStr(out, v);
         bufPushStr(out, "\r\n");
-        cellSet(cur, rest)
+        continue(rest)
       },
       Nil -> (),
     }
