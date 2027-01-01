@@ -53,18 +53,21 @@
 #undef OCSP_RESPONSE
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -142,6 +145,159 @@ static pthread_mutex_t g_tls_reactor_mu = PTHREAD_MUTEX_INITIALIZER;
 static int sdr_tls_ensure_wsa(void)      { return 1; }
 static void sdr_tls_lock_reactor(void)   { pthread_mutex_lock(&g_tls_reactor_mu); }
 static void sdr_tls_unlock_reactor(void) { pthread_mutex_unlock(&g_tls_reactor_mu); }
+
+static int sdr_tls_reject_password(char *buf, int size, int rwflag, void *arg);
+
+// Load all PEM certificates from `dir_path` directly into `ctx`'s `X509_STORE`.
+// Direct `opendir` + `PEM_read_X509` + `X509_STORE_add_cert` handles Android's
+// MD5 (`subject_hash_old`) hashed CA filenames cleanly under OpenSSL 3 (whose
+// `X509_LOOKUP_hash_dir` uses SHA-1 `X509_NAME_hash`), and also registers the
+// directory via `SSL_CTX_load_verify_locations` + `X509_LOOKUP_hash_dir`.
+static int sdr_tls_load_pem_dir_into_store(SSL_CTX *ctx, const char *dir_path)
+{
+    if (!ctx || !dir_path || !*dir_path) return -1;
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return -1;
+
+    DIR *dp = opendir(dir_path);
+    if (!dp) return -1;
+
+    int loaded = 0;
+    struct dirent *ent = NULL;
+    char full[1024];
+    while ((ent = readdir(dp)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        FILE *fp = fopen(full, "rb");
+        if (!fp) continue;
+        for (;;) {
+            X509 *cert = PEM_read_X509(fp, NULL, sdr_tls_reject_password, NULL);
+            if (!cert) break;
+            if (X509_STORE_add_cert(store, cert) == 1) {
+                loaded++;
+            } else {
+                // Duplicate cert in store is harmless; still counts as present.
+                unsigned long err = ERR_peek_last_error();
+                if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                    loaded++;
+                }
+                ERR_clear_error();
+            }
+            X509_free(cert);
+        }
+        ERR_clear_error();
+        fclose(fp);
+    }
+    closedir(dp);
+
+    (void)SSL_CTX_load_verify_locations(ctx, NULL, dir_path);
+    X509_LOOKUP *lookup = X509_STORE_add_lookup(store, X509_LOOKUP_hash_dir());
+    if (lookup) {
+        (void)X509_LOOKUP_add_dir(lookup, dir_path, X509_FILETYPE_PEM);
+    }
+    ERR_clear_error();
+    return loaded;
+}
+
+#if defined(__ANDROID__)
+static pthread_mutex_t g_android_ca_mu = PTHREAD_MUTEX_INITIALIZER;
+static X509 **g_android_ca_certs = NULL;
+static size_t g_android_ca_count = 0;
+static const char *g_android_ca_dir = NULL;
+static int g_android_ca_loaded = 0;
+
+static void sdr_tls_read_android_ca_dir_cache(const char *dir_path)
+{
+    DIR *dp = opendir(dir_path);
+    if (!dp) return;
+    size_t cap = 256;
+    X509 **arr = (X509 **)malloc(cap * sizeof(X509 *));
+    if (!arr) {
+        closedir(dp);
+        return;
+    }
+    size_t count = 0;
+    struct dirent *ent = NULL;
+    char full[1024];
+    while ((ent = readdir(dp)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        FILE *fp = fopen(full, "rb");
+        if (!fp) continue;
+        for (;;) {
+            X509 *cert = PEM_read_X509(fp, NULL, sdr_tls_reject_password, NULL);
+            if (!cert) break;
+            if (count == cap) {
+                size_t ncap = cap * 2;
+                X509 **narr = (X509 **)realloc(arr, ncap * sizeof(X509 *));
+                if (!narr) {
+                    X509_free(cert);
+                    break;
+                }
+                arr = narr;
+                cap = ncap;
+            }
+            arr[count++] = cert;
+        }
+        ERR_clear_error();
+        fclose(fp);
+    }
+    closedir(dp);
+    if (count > 0) {
+        g_android_ca_certs = arr;
+        g_android_ca_count = count;
+        g_android_ca_dir = dir_path;
+    } else {
+        free(arr);
+    }
+}
+
+static int sdr_tls_load_android_roots(SSL_CTX *ctx)
+{
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return 0;
+
+    pthread_mutex_lock(&g_android_ca_mu);
+    if (!g_android_ca_loaded) {
+        // Android 14+ Conscrypt APEX CA store takes priority; fall back to legacy system store.
+        sdr_tls_read_android_ca_dir_cache("/apex/com.android.conscrypt/cacerts");
+        if (g_android_ca_count == 0) {
+            sdr_tls_read_android_ca_dir_cache("/system/etc/security/cacerts");
+        }
+        g_android_ca_loaded = 1;
+    }
+    int added = 0;
+    for (size_t i = 0; i < g_android_ca_count; i++) {
+        if (X509_STORE_add_cert(store, g_android_ca_certs[i]) == 1) {
+            added++;
+        } else {
+            unsigned long err = ERR_peek_last_error();
+            if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                added++;
+            }
+            ERR_clear_error();
+        }
+    }
+    const char *dir_used = g_android_ca_dir;
+    pthread_mutex_unlock(&g_android_ca_mu);
+
+    if (dir_used) {
+        (void)SSL_CTX_load_verify_locations(ctx, NULL, dir_used);
+        X509_LOOKUP *lookup = X509_STORE_add_lookup(store, X509_LOOKUP_hash_dir());
+        if (lookup) {
+            (void)X509_LOOKUP_add_dir(lookup, dir_used, X509_FILETYPE_PEM);
+        }
+    }
+    ERR_clear_error();
+    return added;
+}
+#endif
 #endif
 
 // ---- Singleton GC handle storage for Sidra `TlsReactor` ----
@@ -288,6 +444,7 @@ static int64_t sdr_tls_create_nb_socket(int family, int socktype, int protocol, 
 
 static int sdr_tls_configure_nb_sock(int64_t fd64, int set_nodelay, int *out_err)
 {
+    (void)out_err;
     int fd = (int)fd64;
 #ifndef SOCK_CLOEXEC
     int flags = fcntl(fd, F_GETFD);
@@ -736,7 +893,7 @@ void sdr_tls_ctx_free(int64_t ctx_handle)
     }
 }
 
-int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_buf, int32_t err_cap)
+int64_t sdr_tls_client_session_new_ca_dir(const char *host, int32_t verify, const char *ca_dir, char *err_buf, int32_t err_cap)
 {
     sdr_tls_copy_str(err_buf, err_cap, "");
     char clean[256];
@@ -757,14 +914,36 @@ int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_b
     }
     sdr_tls_configure_pq_groups(ctx);
     if (verify != 0) {
-        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths failed");
-            SSL_CTX_free(ctx);
-            return 0;
-        }
+        if (ca_dir && ca_dir[0] != '\0') {
 #if defined(_WIN32)
-        sdr_tls_load_windows_roots(ctx);
+            if (SSL_CTX_load_verify_locations(ctx, NULL, ca_dir) != 1) {
+                sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_load_verify_locations failed");
+                SSL_CTX_free(ctx);
+                return 0;
+            }
+#else
+            if (sdr_tls_load_pem_dir_into_store(ctx, ca_dir) <= 0) {
+                sdr_tls_copy_str(err_buf, err_cap, "failed to load CA certificates from directory");
+                SSL_CTX_free(ctx);
+                return 0;
+            }
 #endif
+        } else {
+            if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+                sdr_tls_fmt_ssl_err(err_buf, err_cap, "SSL_CTX_set_default_verify_paths failed");
+                SSL_CTX_free(ctx);
+                return 0;
+            }
+#if defined(_WIN32)
+            sdr_tls_load_windows_roots(ctx);
+#elif defined(__ANDROID__)
+            if (sdr_tls_load_android_roots(ctx) <= 0) {
+                sdr_tls_copy_str(err_buf, err_cap, "failed to load Android system CA certificates");
+                SSL_CTX_free(ctx);
+                return 0;
+            }
+#endif
+        }
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     } else {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
@@ -825,6 +1004,11 @@ int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_b
     s->is_server = 0;
     ERR_clear_error();
     return (int64_t)(intptr_t)s;
+}
+
+int64_t sdr_tls_client_session_new(const char *host, int32_t verify, char *err_buf, int32_t err_cap)
+{
+    return sdr_tls_client_session_new_ca_dir(host, verify, NULL, err_buf, err_cap);
 }
 
 // Consumes one `SSL_CTX` reference owned by the caller (frees it on failure too).

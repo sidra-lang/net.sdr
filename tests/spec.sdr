@@ -2165,7 +2165,7 @@ use net.tls.{
   TlsStream, tlsListen, tlsAccept, tlsAcceptBlocking, tlsHandshake, tlsDiscard,
   tlsListenerPort, tlsListenerClose, tlsRead, tlsReadPtr, tlsReadExactPtr, tlsPeekPtr,
   tlsWrite, tlsPollRead, tlsSetReadTimeout, tlsSetWriteTimeout, tlsShutdownTransport, tlsClose,
-  tlsConnectInsecure, tlsConnectWithTimeout, tlsConnectStream,
+  tlsConnectInsecure, tlsConnectWithTimeout, tlsConnectWithCaDir, tlsConnectStream,
 }
 use sys.proc.{run, command, Exited, Output}
 use sys.fs.{mkdirAll, removeDirAll, writeFile}
@@ -3433,6 +3433,67 @@ def testP2pIpv6Nat64MultiStun(): Result Void String = {
   Ok(())
 }
 
+def testTlsCaDirVerification(): Result Void String = {
+  let dir = "build/tls-cadir-test-" + intToStr(monotonicMs());
+  let caDir = dir + "/cacerts";
+  let emptyDir = dir + "/empty";
+  mkdirAll(caDir)?;
+  mkdirAll(emptyDir)?;
+  // Use an arbitrary Android subject_hash_old-style filename (`deadbeef.0`) that does NOT
+  // match OpenSSL 3's SHA-1 hash_dir lookup, proving direct PEM directory loading works.
+  let cert = caDir + "/deadbeef.0";
+  let key = dir + "/key.pem";
+  let config = dir + "/test.cnf";
+  writeFile(config, "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3_req\n[dn]\nCN=127.0.0.1\n[v3_req]\nbasicConstraints=CA:TRUE\nsubjectAltName=IP:127.0.0.1\n")?;
+  match run(command("openssl", ["req", "-config", config, "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-keyout", key, "-out", cert]))? {
+    Output { status: Exited(0), stdout: _, stderr: _ } -> (),
+    Output { status: _, stdout: _, stderr: err } -> Err("test CA cert generation failed: " + err)?,
+  };
+  let srv = tlsListen("127.0.0.1", 0, cert, key)?;
+  let port = tlsListenerPort(srv);
+
+  // 1. Default system trust must reject self-signed cert
+  let srvReject = spawn(() -> {
+    match tlsAccept(srv, 3000) {
+      Ok(Some(p)) -> {
+        let _ = tlsHandshake(p, 2000);
+        ()
+      },
+      _ -> (),
+    }
+  });
+  let badRes = tlsConnectWithTimeout("127.0.0.1", port, 3000);
+  let _ = await(srvReject);
+  match badRes {
+    Ok(s) -> { tlsClose(s); tlsListenerClose(srv); let _ = removeDirAll(dir); Err("self-signed cert unexpectedly trusted")? },
+    Err(_) -> (),
+  };
+
+  // 2. Empty CA dir must fail cleanly
+  match tlsConnectWithCaDir("127.0.0.1", port, emptyDir, 2000) {
+    Ok(s) -> { tlsClose(s); tlsListenerClose(srv); let _ = removeDirAll(dir); Err("empty CA dir unexpectedly trusted")? },
+    Err(_) -> (),
+  };
+
+  // 3. Verified handshake against Android-style hashed PEM dir (`deadbeef.0`) must succeed
+  let srvOk = spawn(() -> {
+    let peer = match tlsAccept(srv, 3000)? { Some(p) -> Ok(p), None -> Err("accept timeout") }?;
+    let st = tlsHandshake(peer, 3000)?;
+    tlsWrite(st, "ca-dir-ok")?;
+    tlsClose(st);
+    Ok(())
+  });
+  let cli = tlsConnectWithCaDir("127.0.0.1", port, caDir, 3000)?;
+  let msg = tlsRead(cli, 32)?;
+  tlsClose(cli);
+  let _ = await(srvOk)?;
+  tlsListenerClose(srv);
+  let _ = removeDirAll(dir);
+  assertTrue("CA dir verified TLS read", msg == "ca-dir-ok")?;
+  printLn("  [PASS] net.tls CA dir verification (Android subject_hash_old PEM dir)");
+  Ok(())
+}
+
 def runAllTests(): Result Void String = {
   testLoopbackWs()?;
   testHttpHelpers()?;
@@ -3447,6 +3508,7 @@ def runAllTests(): Result Void String = {
   testQuicStunDemuxAndMultiStream()?;
   testP2pIpv6Nat64MultiStun()?;
   testTlsListener()?;
+  testTlsCaDirVerification()?;
   testFiberConcurrentTlsHttpWs()?;
   testTlsRound2Regressions()?;
   testTlsRound3ConcurrencyAndReactor()?;
