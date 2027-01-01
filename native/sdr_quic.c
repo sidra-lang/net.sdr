@@ -40,14 +40,17 @@
 #undef OCSP_RESPONSE
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #endif
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/quic.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -95,6 +98,55 @@ static void q_mu_init(sdr_quic_mu_t *m)    { pthread_mutex_init(m, NULL); }
 static void q_mu_destroy(sdr_quic_mu_t *m) { pthread_mutex_destroy(m); }
 static void q_mu_lock(sdr_quic_mu_t *m)    { pthread_mutex_lock(m); }
 static void q_mu_unlock(sdr_quic_mu_t *m)  { pthread_mutex_unlock(m); }
+
+#if defined(__ANDROID__)
+static int q_reject_password(char *buf, int size, int rwflag, void *arg) {
+    (void)buf; (void)size; (void)rwflag; (void)arg;
+    return 0;
+}
+
+static int q_load_android_dir(SSL_CTX *ctx, X509_STORE *store, const char *dir_path) {
+    DIR *dp = opendir(dir_path);
+    if (!dp) return 0;
+    int loaded = 0;
+    struct dirent *ent = NULL;
+    char full[1024];
+    while ((ent = readdir(dp)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        FILE *fp = fopen(full, "rb");
+        if (!fp) continue;
+        for (;;) {
+            X509 *cert = PEM_read_X509(fp, NULL, q_reject_password, NULL);
+            if (!cert) break;
+            if (X509_STORE_add_cert(store, cert) == 1) loaded++;
+            else ERR_clear_error();
+            X509_free(cert);
+        }
+        ERR_clear_error();
+        fclose(fp);
+    }
+    closedir(dp);
+    if (loaded > 0) {
+        (void)SSL_CTX_load_verify_locations(ctx, NULL, dir_path);
+        X509_LOOKUP *lookup = X509_STORE_add_lookup(store, X509_LOOKUP_hash_dir());
+        if (lookup) (void)X509_LOOKUP_add_dir(lookup, dir_path, X509_FILETYPE_PEM);
+    }
+    ERR_clear_error();
+    return loaded;
+}
+
+static void q_load_android_roots(SSL_CTX *ctx) {
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) return;
+    if (q_load_android_dir(ctx, store, "/apex/com.android.conscrypt/cacerts") <= 0) {
+        (void)q_load_android_dir(ctx, store, "/system/etc/security/cacerts");
+    }
+}
+#endif
 #endif
 
 static SDR_QUIC_TLS char g_quic_err[512];
@@ -579,6 +631,8 @@ int64_t sdr_quic_client_new(const char *alpn, const char *remote_ip, int32_t rem
         SSL_CTX_set_default_verify_paths(ep->ctx);
 #if defined(_WIN32)
         q_load_windows_roots(ep->ctx);
+#elif defined(__ANDROID__)
+        q_load_android_roots(ep->ctx);
 #endif
         SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, NULL);
     }

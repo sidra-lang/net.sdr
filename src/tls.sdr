@@ -65,6 +65,7 @@ extern "sdr_tls_server_ctx_new" def c_tls_server_ctx_new(chain: String, key: Str
 extern "sdr_tls_ctx_up_ref" def c_tls_ctx_up_ref(ctx: Int): Int32
 extern "sdr_tls_ctx_free" def c_tls_ctx_free(ctx: Int): Void
 extern "sdr_tls_client_session_new" def c_tls_client_session_new(host: String, verify: Int32, errBuf: local Ptr, errCap: Int32): Int
+extern "sdr_tls_client_session_new_ca_dir" def c_tls_client_session_new_ca_dir(host: String, verify: Int32, caDir: String, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_server_session_new" def c_tls_server_session_new(ctx: Int, errBuf: local Ptr, errCap: Int32): Int
 extern "sdr_tls_session_free" def c_tls_session_free(sess: Int): Void
 
@@ -924,28 +925,35 @@ pub def tlsConnectStream(tcp: TcpStream, host: String, verify: Bool, timeoutMs: 
   }
 }
 
-def tlsDial(host: String, port: Int, verify: Bool, timeoutMs: Int): Result TlsStream String = {
+def tlsDial(host: String, port: Int, verify: Bool, caDir: String, timeoutMs: Int): Result TlsStream String = {
   let initTo = clampTimeoutMs(timeoutMs);
   let absDl = deadlineAfterMs(initTo);
   if (strLen(host) == 0 || port <= 0 || port > 65535) {
     Err("invalid host or port")
   } else {
-    let tr = dialRawNbFd(host, port, absDl)?;
     let errBuf = bytesZeroed(512);
     let sess = bytesWithPtr(errBuf, (p, _) ->
-      c_tls_client_session_new(host, if (verify) 1i32 else 0i32, p, 512i32)
+      if (strLen(caDir) > 0) c_tls_client_session_new_ca_dir(host, if (verify) 1i32 else 0i32, caDir, p, 512i32)
+      else c_tls_client_session_new(host, if (verify) 1i32 else 0i32, p, 512i32)
     );
     if (sess == 0) {
-      transportClose(tr);
       Err(readCStringBytes(errBuf, 512, "TLS client setup failed"))
     } else {
-      let stream = makeTlsStream(tr, sess, initTo, initTo);
-      match driveHandshake(stream, absDl) {
+      match dialRawNbFd(host, port, absDl) {
         Err(e) -> {
-          tlsClose(stream);
+          c_tls_session_free(sess);
           Err(e)
         },
-        Ok(()) -> Ok(stream),
+        Ok(tr) -> {
+          let stream = makeTlsStream(tr, sess, initTo, initTo);
+          match driveHandshake(stream, absDl) {
+            Err(e) -> {
+              tlsClose(stream);
+              Err(e)
+            },
+            Ok(()) -> Ok(stream),
+          }
+        },
       }
     }
   }
@@ -960,12 +968,19 @@ pub def tlsConnect(host: String, port: Int): Result TlsStream String =
 /// `timeoutMs > 0` bounds the combined TCP connect + TLS handshake deadline and
 /// becomes the stream's default per-operation idle read/write timeout.
 pub def tlsConnectWithTimeout(host: String, port: Int, timeoutMs: Int): Result TlsStream String =
-  tlsDial(host, port, true, timeoutMs)
+  tlsDial(host, port, true, "", timeoutMs)
+
+/// Connect to `host:port` over TLS 1.2/1.3 verifying against PEM root certificates in `caDir`
+/// (loads every PEM certificate file in `caDir` directly, matching Android's `subject_hash_old`
+/// Conscrypt APEX / system cacerts directories).
+pub def tlsConnectWithCaDir(host: String, port: Int, caDir: String, timeoutMs: Int): Result TlsStream String =
+  if (strLen(caDir) == 0) Err("invalid CA directory")
+  else tlsDial(host, port, true, caDir, timeoutMs)
 
 /// Connect to `host:port` over TLS 1.2/1.3 without peer certificate verification (for self-signed tests).
 /// Supports IPv4, IPv6 (`::1`, `[::1]`), and `AF_UNSPEC` hostnames.
 pub def tlsConnectInsecure(host: String, port: Int, timeoutMs: Int): Result TlsStream String =
-  tlsDial(host, port, false, timeoutMs)
+  tlsDial(host, port, false, "", timeoutMs)
 
 // ---- Stream Timeouts, Shutdown & Close ----
 
