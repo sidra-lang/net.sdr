@@ -134,13 +134,14 @@ def hexDigitUpper(v: Int): Int =
 
 def formatFingerprint(mdBuf: local Ptr, mdLen: Int): String = {
   let b = bytesNew();
-  let i = cell 0;
-  while (@i < mdLen) {
-    if (@i > 0) bytesPushByte(b, 58);
-    let v = byteAt(mdBuf, @i) & 255;
-    bytesPushByte(b, hexDigitUpper((v >> 4) & 15));
-    bytesPushByte(b, hexDigitUpper(v & 15));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < mdLen) {
+      if (i > 0) bytesPushByte(b, 58);
+      let v = byteAt(mdBuf, i) & 255;
+      bytesPushByte(b, hexDigitUpper((v >> 4) & 15));
+      bytesPushByte(b, hexDigitUpper(v & 15));
+      continue(i + 1)
+    } else ()
   };
   bytesToString(b)
 }
@@ -623,38 +624,35 @@ pub def dtlsHandleTimeout(sess: DtlsSession): Void = {
 def splitDtlsRecordsToDatagrams(raw: Bytes): Result (Vec Bytes) String = {
   let out: Vec Bytes = vecNew();
   let total = bytesLen(raw);
-  let pos = cell 0;
-  let cur = cell bytesNew();
-  let errMsg = cell "";
-  while (@pos < total && strLen(@errMsg) == 0) {
-    let rem = total - @pos;
-    if (rem < 13) {
-      errMsg <- "incomplete DTLS output record header"
-    } else {
-      let bodyLen = (bytesGet(raw, @pos + 11) << 8) | bytesGet(raw, @pos + 12);
-      let full = 13 + bodyLen;
-      if (full > rem || full <= 13) {
-        errMsg <- "incomplete or malformed DTLS output record"
-      } else if (full > 1200) {
-        errMsg <- "DTLS output record exceeds 1200-byte MTU"
+  for (pos = 0, cur = bytesNew()) {
+    if (pos < total) {
+      let rem = total - pos;
+      if (rem < 13) {
+        Err("incomplete DTLS output record header")
       } else {
-        if (bytesLen(@cur) > 0 && bytesLen(@cur) + full > 1200) {
-          vecPush(out, @cur);
-          cur <- bytesNew()
-        };
-        bytesPushSlice(@cur, raw, @pos, full);
-        if (bytesLen(@cur) > 1200) {
-          errMsg <- "DTLS coalesced datagram exceeds 1200-byte MTU"
-        };
-        pos <- @pos + full
+        let bodyLen = (bytesGet(raw, pos + 11) << 8) | bytesGet(raw, pos + 12);
+        let full = 13 + bodyLen;
+        if (full > rem || full <= 13) {
+          Err("incomplete or malformed DTLS output record")
+        } else if (full > 1200) {
+          Err("DTLS output record exceeds 1200-byte MTU")
+        } else {
+          let nextCur = if (bytesLen(cur) > 0 && bytesLen(cur) + full > 1200) {
+            vecPush(out, cur);
+            bytesNew()
+          } else cur;
+          bytesPushSlice(nextCur, raw, pos, full);
+          if (bytesLen(nextCur) > 1200) {
+            Err("DTLS coalesced datagram exceeds 1200-byte MTU")
+          } else {
+            continue(pos + full, nextCur)
+          }
+        }
       }
+    } else {
+      if (bytesLen(cur) > 0) vecPush(out, cur);
+      Ok(out)
     }
-  };
-  if (strLen(@errMsg) > 0) {
-    Err(@errMsg)
-  } else {
-    if (bytesLen(@cur) > 0) vecPush(out, @cur);
-    Ok(out)
   }
 }
 
@@ -674,11 +672,12 @@ pub def dtlsDrainChecked(sess: DtlsSession): Result (Vec Bytes) String = {
           let cap = if (pending > 65536) 65536 else pending;
           let raw = bytesNew();
           withBytes(cap, (buf) -> {
-            let keep = cell true;
-            while (@keep) {
+            for () {
               let n = i32ToInt(c_BIO_read(wbio, buf, intToI32(cap)));
-              if (n > 0) bytesPushPtr(raw, buf, n)
-              else keep <- false
+              if (n > 0) {
+                bytesPushPtr(raw, buf, n);
+                continue()
+              } else ()
             }
           });
           if (bytesLen(raw) == 0) Ok(vecNew())

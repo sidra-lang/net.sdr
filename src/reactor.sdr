@@ -64,23 +64,14 @@ pub def reactorFaultPlanNew(
     failWait: atomicNew(failWait),
   }
 
-def takeFault(counter: AtomicInt): Bool = {
-  let done = cell false;
-  let triggered = cell false;
-  while (!@done) {
+def takeFault(counter: AtomicInt): Bool =
+  for () {
     let v = atomicLoad(counter);
-    if (v == 0) {
-      done <- true
-    } else if (v < 0) {
-      triggered <- true;
-      done <- true
-    } else if (atomicCas(counter, v, v - 1)) {
-      triggered <- true;
-      done <- true
-    }
-  };
-  @triggered
-}
+    if (v == 0) false
+    else if (v < 0) true
+    else if (atomicCas(counter, v, v - 1)) true
+    else continue()
+  }
 
 data ReactorTransport {
   RealPoller { poller: Poller, waker: Waker },
@@ -237,13 +228,12 @@ def retireEntry(rt: ReactorTransport, e: FdEntry, excludeWaiterId: Int): Void = 
 
 def failAllEntries(r: IoReactor): Void = {
   let st = mvarTake(r.state);
-  let cur = cell st.entries;
-  while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-    match @cur {
+  for (cur = st.entries) {
+    match cur {
       Nil -> (),
       Cons(e, rest) -> {
-        cur <- rest;
-        retireEntry(r.transport, e, -1)
+        retireEntry(r.transport, e, -1);
+        continue(rest)
       },
     }
   };
@@ -262,113 +252,102 @@ def isClosedErr(e: IoError): Bool = match e {
 
 def reactorLoop(r: IoReactor): Void = {
   let evs = pollEventsNew(256);
-  let consecErrs = cell 0;
-  while (atomicLoad(r.broken) == 0) {
-    let st = mvarTake(r.state);
+  for (consecErrs = 0) {
     if (atomicLoad(r.broken) != 0) {
-      mvarPut(r.state, st)
+      ()
     } else {
-      let now = monotonicMs();
-      let keptRev: Cell (List FdEntry) = cell Nil;
-      let hasMin = cell false;
-      let minDeadline = cell 0;
-      let cur = cell st.entries;
-      while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-        match @cur {
-          Nil -> (),
-          Cons(e0, rest) -> {
-            cur <- rest;
-            let rw1 = match e0.readWaiter {
-              Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
-                let _ = chanSend(w.ch, -6);
-                None
-              },
-              other -> other,
-            };
-            let ww1 = match e0.writeWaiter {
-              Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
-                let _ = chanSend(w.ch, -6);
-                None
-              },
-              other -> other,
-            };
-            let cand = FdEntry { ..e0, readWaiter: rw1, writeWaiter: ww1 };
-            match syncEntryPoller(r.transport, cand) {
-              Err(_) -> retireEntry(r.transport, cand, -1),
-              Ok(e1) ->
-                if (entryWantMask(e1) > 0) {
-                  match e1.readWaiter {
-                    Some(w) if (w.deadlineMs > 0) -> {
-                      if (!@hasMin || w.deadlineMs < @minDeadline) {
-                        hasMin <- true;
-                        minDeadline <- w.deadlineMs
-                      }
-                    },
-                    _ -> (),
-                  };
-                  match e1.writeWaiter {
-                    Some(w) if (w.deadlineMs > 0) -> {
-                      if (!@hasMin || w.deadlineMs < @minDeadline) {
-                        hasMin <- true;
-                        minDeadline <- w.deadlineMs
-                      }
-                    },
-                    _ -> (),
-                  };
-                  keptRev <- Cons(e1, @keptRev)
-                },
-            }
-          },
-        }
-      };
-      mvarPut(r.state, ReactorState { ..st, entries: listRev(@keptRev) });
-
-      // Recompute remaining wait against fresh clock right before blocking in pollWait;
-      // if the earliest deadline already elapsed during the scan, resweep immediately.
-      let shouldWait = if (@hasMin) {
-        @minDeadline - monotonicMs() > 0
+      let st = mvarTake(r.state);
+      if (atomicLoad(r.broken) != 0) {
+        mvarPut(r.state, st);
+        continue(consecErrs)
       } else {
-        true
-      };
-      if (shouldWait) {
-        let waitTimeout = if (@hasMin) {
-          let rem = @minDeadline - monotonicMs();
-          AfterMs(if (rem < 1) 1 else rem)
-        } else {
-          BlockForever
-        };
-        match rtWait(r.transport, evs, waitTimeout) {
-          Ok(cnt) -> {
-            consecErrs <- 0;
-            if (cnt > 0 && atomicLoad(r.broken) == 0) {
-              // Single-pass O(events + entries) batch dispatch
-              let hitMap: Map Int Int = mapNew();
-              let idx = cell 0;
-              while (@idx < cnt) {
-                let ev = pollEventAt(evs, @idx);
-                let tok = pollTokenValue(ev.token);
-                let rdBit = if (ev.readable || ev.readClosed || ev.error) 1 else 0;
-                let wrBit = if (ev.writable || ev.writeClosed || ev.error) 2 else 0;
-                let bits = rdBit | wrBit;
-                if (bits != 0) {
-                  let prev = match mapGet(hitMap, tok) {
-                    Some(m) -> m,
-                    None -> 0,
-                  };
-                  mapInsert(hitMap, tok, prev | bits)
-                };
-                idx <- @idx + 1
+        let now = monotonicMs();
+        let (keptRev, hasMin, minDeadline) = for (cur = st.entries, keptRev: List FdEntry = Nil, hasMin = false, minDeadline = 0) {
+          match cur {
+            Nil -> (keptRev, hasMin, minDeadline),
+            Cons(e0, rest) -> {
+              let rw1 = match e0.readWaiter {
+                Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
+                  let _ = chanSend(w.ch, -6);
+                  None
+                },
+                other -> other,
               };
-              let st2 = mvarTake(r.state);
-              let nextRev: Cell (List FdEntry) = cell Nil;
-              let it = cell st2.entries;
-              while (match @it { Nil -> false, Cons(_, _) -> true }) {
-                match @it {
-                  Nil -> (),
-                  Cons(e, rest) -> {
-                    it <- rest;
-                    match mapGet(hitMap, e.token) {
-                      None -> nextRev <- Cons(e, @nextRev),
+              let ww1 = match e0.writeWaiter {
+                Some(w) if (w.deadlineMs > 0 && now >= w.deadlineMs) -> {
+                  let _ = chanSend(w.ch, -6);
+                  None
+                },
+                other -> other,
+              };
+              let cand = FdEntry { ..e0, readWaiter: rw1, writeWaiter: ww1 };
+              match syncEntryPoller(r.transport, cand) {
+                Err(_) -> {
+                  retireEntry(r.transport, cand, -1);
+                  continue(rest, keptRev, hasMin, minDeadline)
+                },
+                Ok(e1) ->
+                  if (entryWantMask(e1) > 0) {
+                    let (hm1, md1) = match e1.readWaiter {
+                      Some(w) if (w.deadlineMs > 0 && (!hasMin || w.deadlineMs < minDeadline)) -> (true, w.deadlineMs),
+                      _ -> (hasMin, minDeadline),
+                    };
+                    let (hm2, md2) = match e1.writeWaiter {
+                      Some(w) if (w.deadlineMs > 0 && (!hm1 || w.deadlineMs < md1)) -> (true, w.deadlineMs),
+                      _ -> (hm1, md1),
+                    };
+                    continue(rest, Cons(e1, keptRev), hm2, md2)
+                  } else {
+                    continue(rest, keptRev, hasMin, minDeadline)
+                  },
+              }
+            },
+          }
+        };
+        mvarPut(r.state, ReactorState { ..st, entries: listRev(keptRev) });
+
+        // Recompute remaining wait against fresh clock right before blocking in pollWait;
+        // if the earliest deadline already elapsed during the scan, resweep immediately.
+        let shouldWait = if (hasMin) {
+          minDeadline - monotonicMs() > 0
+        } else {
+          true
+        };
+        if (shouldWait) {
+          let waitTimeout = if (hasMin) {
+            let rem = minDeadline - monotonicMs();
+            AfterMs(if (rem < 1) 1 else rem)
+          } else {
+            BlockForever
+          };
+          match rtWait(r.transport, evs, waitTimeout) {
+            Ok(cnt) -> {
+              if (cnt > 0 && atomicLoad(r.broken) == 0) {
+                // Single-pass O(events + entries) batch dispatch
+                let hitMap: Map Int Int = mapNew();
+                for (idx = 0) {
+                  if (idx < cnt) {
+                    let ev = pollEventAt(evs, idx);
+                    let tok = pollTokenValue(ev.token);
+                    let rdBit = if (ev.readable || ev.readClosed || ev.error) 1 else 0;
+                    let wrBit = if (ev.writable || ev.writeClosed || ev.error) 2 else 0;
+                    let bits = rdBit | wrBit;
+                    if (bits != 0) {
+                      let prev = match mapGet(hitMap, tok) {
+                        Some(m) -> m,
+                        None -> 0,
+                      };
+                      mapInsert(hitMap, tok, prev | bits)
+                    };
+                    continue(idx + 1)
+                  } else ()
+                };
+                let st2 = mvarTake(r.state);
+                let nextRev = for (it = st2.entries, acc: List FdEntry = Nil) {
+                  match it {
+                    Nil -> acc,
+                    Cons(e, rest) -> match mapGet(hitMap, e.token) {
+                      None -> continue(rest, Cons(e, acc)),
                       Some(mask) -> {
                         let rdHit = (mask & 1) != 0;
                         let wrHit = (mask & 2) != 0;
@@ -386,37 +365,42 @@ def reactorLoop(r: IoReactor): Void = {
                         } else e.writeWaiter;
                         let cand2 = FdEntry { ..e, readWaiter: rw, writeWaiter: ww };
                         match syncEntryPoller(r.transport, cand2) {
-                          Err(_) -> retireEntry(r.transport, cand2, -1),
+                          Err(_) -> {
+                            retireEntry(r.transport, cand2, -1);
+                            continue(rest, acc)
+                          },
                           Ok(e2) ->
-                            if (entryWantMask(e2) > 0) {
-                              nextRev <- Cons(e2, @nextRev)
-                            },
+                            if (entryWantMask(e2) > 0) continue(rest, Cons(e2, acc))
+                            else continue(rest, acc),
                         }
                       },
-                    }
-                  },
-                }
+                    },
+                  }
+                };
+                mvarPut(r.state, ReactorState { ..st2, entries: listRev(nextRev) })
               };
-              mvarPut(r.state, ReactorState { ..st2, entries: listRev(@nextRev) })
-            }
-          },
-          Err(err) ->
-            if (isClosedErr(err) || atomicLoad(r.broken) != 0) {
-              let _ = atomicAdd(r.broken, 1);
-              failAllEntries(r)
-            } else if (isTransientIntr(err)) {
-              ()
-            } else {
-              let errs = @consecErrs + 1;
-              consecErrs <- errs;
-              if (errs >= 3) {
-                let _ = atomicAdd(r.broken, 1);
-                failAllEntries(r)
-              } else {
-                sleepMs(1)
-              }
+              continue(0)
             },
-        }
+            Err(err) ->
+              if (isClosedErr(err) || atomicLoad(r.broken) != 0) {
+                let _ = atomicAdd(r.broken, 1);
+                failAllEntries(r);
+                continue(consecErrs)
+              } else if (isTransientIntr(err)) {
+                continue(consecErrs)
+              } else {
+                let errs = consecErrs + 1;
+                if (errs >= 3) {
+                  let _ = atomicAdd(r.broken, 1);
+                  failAllEntries(r);
+                  continue(errs)
+                } else {
+                  sleepMs(1);
+                  continue(errs)
+                }
+              },
+          }
+        } else continue(consecErrs)
       }
     }
   };
@@ -494,16 +478,14 @@ pub def reactorIsBroken(r: IoReactor): Bool =
 /// Return the number of currently registered active entries on `r`.
 pub def reactorEntryCount(r: IoReactor): Int = {
   let st = mvarTake(r.state);
-  let n = cell 0;
-  let cur = cell st.entries;
-  while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-    match @cur {
-      Nil -> (),
-      Cons(_, rest) -> { n <- @n + 1; cur <- rest },
+  let n = for (cur = st.entries, n = 0) {
+    match cur {
+      Nil -> n,
+      Cons(_, rest) -> continue(rest, n + 1),
     }
   };
   mvarPut(r.state, st);
-  @n
+  n
 }
 
 /// Shut down `r` cleanly and idempotently:
@@ -527,39 +509,36 @@ pub def reactorClose(r: IoReactor): Void = {
 /// Remove a specific waiter `waiterId` on `key` after a `wake` failure, re-syncing or retiring the entry.
 def rollbackWaiter(r: IoReactor, key: Int, waiterId: Int): Bool = {
   let st = mvarTake(r.state);
-  let removed = cell false;
-  let nextRev: Cell (List FdEntry) = cell Nil;
-  let cur = cell st.entries;
-  while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-    match @cur {
-      Nil -> (),
-      Cons(e, rest) -> {
-        cur <- rest;
+  let (nextRev, removed) = for (cur = st.entries, nextRev: List FdEntry = Nil, removed = false) {
+    match cur {
+      Nil -> (nextRev, removed),
+      Cons(e, rest) ->
         if (e.key == key) {
-          let rw = match e.readWaiter {
-            Some(w) if (w.id == waiterId) -> { removed <- true; None },
-            other -> other,
+          let (rw, rem1) = match e.readWaiter {
+            Some(w) if (w.id == waiterId) -> (None, true),
+            other -> (other, removed),
           };
-          let ww = match e.writeWaiter {
-            Some(w) if (w.id == waiterId) -> { removed <- true; None },
-            other -> other,
+          let (ww, rem2) = match e.writeWaiter {
+            Some(w) if (w.id == waiterId) -> (None, true),
+            other -> (other, rem1),
           };
           let cand = FdEntry { ..e, readWaiter: rw, writeWaiter: ww };
           match syncEntryPoller(r.transport, cand) {
-            Err(_) -> retireEntry(r.transport, cand, waiterId),
+            Err(_) -> {
+              retireEntry(r.transport, cand, waiterId);
+              continue(rest, nextRev, rem2)
+            },
             Ok(e1) ->
-              if (entryWantMask(e1) > 0) {
-                nextRev <- Cons(e1, @nextRev)
-              },
+              if (entryWantMask(e1) > 0) continue(rest, Cons(e1, nextRev), rem2)
+              else continue(rest, nextRev, rem2),
           }
         } else {
-          nextRev <- Cons(e, @nextRev)
-        }
-      },
+          continue(rest, Cons(e, nextRev), removed)
+        },
     }
   };
-  mvarPut(r.state, ReactorState { ..st, entries: listRev(@nextRev) });
-  @removed
+  mvarPut(r.state, ReactorState { ..st, entries: listRev(nextRev) });
+  removed
 }
 
 /// Park the calling Fiber (or OS thread) on `handle`'s owning `IoReactor` until its source is
@@ -590,17 +569,11 @@ pub def reactorWait(
     } else {
       let wid = st.nextWaiterId;
       let waiter = FdWaiter { id: wid, ch: ch, deadlineMs: deadlineMs };
-      let found = cell false;
-      let regFailed = cell false;
-      let nextRev: Cell (List FdEntry) = cell Nil;
-      let cur = cell st.entries;
-      while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-        match @cur {
-          Nil -> (),
-          Cons(e, rest) -> {
-            cur <- rest;
+      let (found, regFailed0, nextRev0) = for (cur = st.entries, found = false, regFailed = false, nextRev: List FdEntry = Nil) {
+        match cur {
+          Nil -> (found, regFailed, nextRev),
+          Cons(e, rest) ->
             if (e.key == key) {
-              found <- true;
               let cand = if (isWrite) {
                 match e.writeWaiter { Some(old) -> { let _ = chanSend(old.ch, -1); () }, None -> () };
                 FdEntry { ..e, writeWaiter: Some(waiter) }
@@ -609,22 +582,21 @@ pub def reactorWait(
                 FdEntry { ..e, readWaiter: Some(waiter) }
               };
               match syncEntryPoller(r.transport, cand) {
-                Ok(eArmed) -> nextRev <- Cons(eArmed, @nextRev),
+                Ok(eArmed) -> continue(rest, true, regFailed, Cons(eArmed, nextRev)),
                 Err(_) -> {
                   // Entry owned this registration (`armedMask != 0`) and PAL may have
                   // retired it on failed modify; retire and wake sibling waiter immediately!
                   retireEntry(r.transport, cand, wid);
-                  regFailed <- true
+                  continue(rest, true, true, nextRev)
                 },
               }
             } else {
-              nextRev <- Cons(e, @nextRev)
-            }
-          },
+              continue(rest, found, regFailed, Cons(e, nextRev))
+            },
         }
       };
-      let nextTok = if (@found) st.nextToken else st.nextToken + 1;
-      if (!@found) {
+      let nextTok = if (found) st.nextToken else st.nextToken + 1;
+      let (regFailed, nextRev) = if (!found) {
         let candNew = FdEntry {
           key: key,
           src: src,
@@ -634,20 +606,20 @@ pub def reactorWait(
           writeWaiter: if (isWrite) Some(waiter) else None,
         };
         match syncEntryPoller(r.transport, candNew) {
-          Ok(eArmed) -> nextRev <- Cons(eArmed, @nextRev),
+          Ok(eArmed) -> (regFailed0, Cons(eArmed, nextRev0)),
           Err(_) -> {
             // Never call `rtRemove` here: `candNew` never acquired ownership of `src`,
             // so removing `src` would destroy another handle's live kernel registration!
-            regFailed <- true
+            (true, nextRev0)
           },
         }
-      };
+      } else (regFailed0, nextRev0);
       mvarPut(r.state, ReactorState {
         nextToken: nextTok,
         nextWaiterId: wid + 1,
-        entries: listRev(@nextRev),
+        entries: listRev(nextRev),
       });
-      if (@regFailed) {
+      if (regFailed) {
         -1
       } else {
         match rtWake(r.transport) {
@@ -678,27 +650,24 @@ pub def reactorCancel(handle: ReactorHandle): Void = {
   let r = handle.reactor;
   let key = handle.key;
   let st = mvarTake(r.state);
-  let nextRev: Cell (List FdEntry) = cell Nil;
-  let cur = cell st.entries;
-  while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-    match @cur {
-      Nil -> (),
-      Cons(e, rest) -> {
-        cur <- rest;
+  let nextRev = for (cur = st.entries, acc: List FdEntry = Nil) {
+    match cur {
+      Nil -> acc,
+      Cons(e, rest) ->
         if (e.key == key) {
           if (e.armedMask != 0) {
             let _ = rtRemove(r.transport, e.src);
             ()
           };
           match e.readWaiter { Some(w) -> { let _ = chanSend(w.ch, -1); () }, None -> () };
-          match e.writeWaiter { Some(w) -> { let _ = chanSend(w.ch, -1); () }, None -> () }
+          match e.writeWaiter { Some(w) -> { let _ = chanSend(w.ch, -1); () }, None -> () };
+          continue(rest, acc)
         } else {
-          nextRev <- Cons(e, @nextRev)
-        }
-      },
+          continue(rest, Cons(e, acc))
+        },
     }
   };
-  mvarPut(r.state, ReactorState { ..st, entries: listRev(@nextRev) });
+  mvarPut(r.state, ReactorState { ..st, entries: listRev(nextRev) });
   let _ = rtWake(r.transport);
   ()
 }
