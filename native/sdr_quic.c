@@ -45,6 +45,13 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
+#endif
 #endif
 
 #include <openssl/bio.h>
@@ -145,6 +152,91 @@ static void q_load_android_roots(SSL_CTX *ctx) {
     if (q_load_android_dir(ctx, store, "/apex/com.android.conscrypt/cacerts") <= 0) {
         (void)q_load_android_dir(ctx, store, "/system/etc/security/cacerts");
     }
+}
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+static int q_append_x509_cf(X509 *cert, CFMutableArrayRef arr) {
+    if (!cert || !arr) return 0;
+    unsigned char *der = NULL;
+    int len = i2d_X509(cert, &der);
+    if (len <= 0 || !der) return 0;
+    CFDataRef data = CFDataCreate(NULL, der, (CFIndex)len);
+    OPENSSL_free(der);
+    if (!data) return 0;
+    SecCertificateRef sec_cert = SecCertificateCreateWithData(NULL, data);
+    CFRelease(data);
+    if (!sec_cert) return 0;
+    CFArrayAppendValue(arr, sec_cert);
+    CFRelease(sec_cert);
+    return 1;
+}
+
+static int q_apple_sectrust_verify_cb(X509_STORE_CTX *xsc, void *arg) {
+    (void)arg;
+    if (!xsc) return 0;
+    X509 *leaf = X509_STORE_CTX_get0_cert(xsc);
+    if (!leaf) {
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+        return 0;
+    }
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(xsc);
+    const char *host = param ? X509_VERIFY_PARAM_get0_host(param, 0) : NULL;
+    char *ip_alloc = (!host && param) ? X509_VERIFY_PARAM_get1_ip_asc(param) : NULL;
+    const char *check_name = host ? host : ip_alloc;
+    if (!check_name || !check_name[0]) {
+        if (ip_alloc) OPENSSL_free(ip_alloc);
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_HOSTNAME_MISMATCH);
+        return 0;
+    }
+    CFMutableArrayRef certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (!certs || !q_append_x509_cf(leaf, certs)) {
+        if (certs) CFRelease(certs);
+        if (ip_alloc) OPENSSL_free(ip_alloc);
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    STACK_OF(X509) *chain = X509_STORE_CTX_get0_untrusted(xsc);
+    if (chain) {
+        int count = sk_X509_num(chain);
+        for (int i = 0; i < count; i++) {
+            X509 *c = sk_X509_value(chain, i);
+            if (c && X509_cmp(c, leaf) != 0) (void)q_append_x509_cf(c, certs);
+        }
+    }
+    CFStringRef cf_host = CFStringCreateWithCString(NULL, check_name, kCFStringEncodingUTF8);
+    if (ip_alloc) OPENSSL_free(ip_alloc);
+    if (!cf_host) {
+        CFRelease(certs);
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    SecPolicyRef policy = SecPolicyCreateSSL(true, cf_host);
+    CFRelease(cf_host);
+    if (!policy) {
+        CFRelease(certs);
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    SecTrustRef trust = NULL;
+    OSStatus st = SecTrustCreateWithCertificates(certs, policy, &trust);
+    CFRelease(policy);
+    CFRelease(certs);
+    if (st != errSecSuccess || !trust) {
+        if (trust) CFRelease(trust);
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    CFErrorRef err = NULL;
+    bool ok = SecTrustEvaluateWithError(trust, &err);
+    if (err) CFRelease(err);
+    CFRelease(trust);
+    if (!ok) {
+        X509_STORE_CTX_set_error(xsc, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    X509_STORE_CTX_set_error(xsc, X509_V_OK);
+    return 1;
 }
 #endif
 #endif
@@ -628,11 +720,15 @@ int64_t sdr_quic_client_new(const char *alpn, const char *remote_ip, int32_t rem
     if (ep->expected_fp[0] != '\0') {
         SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, verify_any_cb);
     } else {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        SSL_CTX_set_cert_verify_callback(ep->ctx, q_apple_sectrust_verify_cb, NULL);
+#else
         SSL_CTX_set_default_verify_paths(ep->ctx);
 #if defined(_WIN32)
         q_load_windows_roots(ep->ctx);
 #elif defined(__ANDROID__)
         q_load_android_roots(ep->ctx);
+#endif
 #endif
         SSL_CTX_set_verify(ep->ctx, SSL_VERIFY_PEER, NULL);
     }

@@ -26,9 +26,9 @@ c_sources = ["native/sdr_tls.c", "native/sdr_quic.c", "native/sdr_udp.c"]
 [[target.ios.when]]
 sdk = "iphoneos"
 c_flags = ["-I$SIDRA_HOME/deps/openssl-ios/iphoneos/include"]
-link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphoneos/lib", "-lssl", "-lcrypto"]
+link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphoneos/lib", "-lssl", "-lcrypto", "-framework", "Security", "-framework", "CoreFoundation"]
 
 [[target.ios.when]]
 sdk = "iphonesimulator"
 c_flags = ["-I$SIDRA_HOME/deps/openssl-ios/iphonesimulator/include"]
-link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphonesimulator/lib", "-lssl", "-lcrypto"]
+link_flags = ["-L$SIDRA_HOME/deps/openssl-ios/iphonesimulator/lib", "-lssl", "-lcrypto", "-framework", "Security", "-framework", "CoreFoundation"]
